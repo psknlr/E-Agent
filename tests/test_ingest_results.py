@@ -285,6 +285,21 @@ class ClassificationTests(unittest.TestCase):
         self.assertIs(result.outcome, OutcomeClass.NO_TARGET_PRODUCT_DETECTED)
         self.assertTrue(any("pre-registered limit" in r for r in result.reasons))
 
+    def test_a_combination_variants_mutations_round_trip(self):
+        # Regression (E#3): select_batch writes the mutations column with
+        # proposal.label(), which is "/"-joined (e.g. "A94G/F147L"), while the
+        # parser split on ";" alone -- collapsing a combination variant into one
+        # token and losing every mutation after the first. Both separators must
+        # round-trip so a variant's lineage is not silently truncated.
+        parsed, _ = parse_assay_rows([
+            row("V1", kind="variant", parent_candidate_id="C1",
+                mutations="A94G/F147L"),
+            row("V2", kind="variant", parent_candidate_id="C1",
+                mutations="A94G;F147L"),
+        ])
+        self.assertEqual(parsed[0].mutations, ("A94G", "F147L"))
+        self.assertEqual(parsed[1].mutations, ("A94G", "F147L"))
+
     def test_indirect_signal_cannot_make_a_positive(self):
         criterion = PositiveCriterion.from_template(tier1_template())
         parsed, _ = parse_assay_rows([row(

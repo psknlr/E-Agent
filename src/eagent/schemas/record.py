@@ -264,10 +264,6 @@ class ExperimentRecord(BaseModel):
             )
         if self.is_variant and not self.parent_sequence_sha256:
             raise ValueError("a variant record must name its parent sequence hash")
-        if (self.kcat_s is not None or self.km_mM is not None) \
-                and self.conversion_pct is not None and self.specific_activity is None:
-            # Not fatal, but worth refusing silently-derived constants.
-            pass
         return self
 
     @property

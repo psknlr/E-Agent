@@ -167,6 +167,28 @@ class TestPdbReading(unittest.TestCase):
         self.assertFalse(ca[0].element_inferred)
         self.assertTrue(any("elements:" in n for n in self.s.quality_notes()))
 
+    def test_a_hydrogen_named_like_a_metal_is_not_read_as_the_metal(self) -> None:
+        # Regression: a 4-character wwPDB v3 hydrogen name whose first two
+        # characters spell a two-letter element -- HG11/HG21/HG23 (Val, Thr,
+        # Ile, Leu gamma hydrogens) -> HG mercury, HE21 -> HE helium -- was read
+        # as that metal when the element columns were absent, giving a hydrogen
+        # a metal's van der Waals radius and a possible spurious catalytic-metal
+        # call in the pocket.
+        from eagent.science.structure_io import _element_from_pdb_name
+        for name in ("HG11", "HG12", "HG21", "HG23", "HE21", "HD11"):
+            self.assertEqual(_element_from_pdb_name(name), "H", name)
+            # even on a HETATM record (a modified residue's hydrogen), the
+            # position suffix marks it as hydrogen, not a bare metal symbol.
+            self.assertEqual(_element_from_pdb_name(name, is_hetatm=True), "H", name)
+        # A cysteine/serine gamma hydrogen "HG" on an ATOM record is hydrogen...
+        self.assertEqual(_element_from_pdb_name("HG"), "H")
+        # ...while a bare HG on a HETATM record is a mercury ion, still read right.
+        self.assertEqual(_element_from_pdb_name("HG", is_hetatm=True), "HG")
+        # Genuine metals are untouched: a zinc ion still infers zinc, and the
+        # C-alpha (leading blank) is still carbon rather than calcium.
+        self.assertEqual(_element_from_pdb_name("ZN", is_hetatm=True), "ZN")
+        self.assertEqual(_element_from_pdb_name(" CA "), "C")
+
     def test_missing_occupancy_is_none_not_one(self) -> None:
         water = self.s.select(resname="HOH")
         self.assertEqual(len(water), 1)

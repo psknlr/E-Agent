@@ -472,8 +472,15 @@ def parse_assay_rows(
                 kind=_as_str(raw.get("kind")) or "candidate",
                 role=_as_str(raw.get("role")) or "",
                 parent_candidate_id=_as_str(raw.get("parent_candidate_id")) or "",
-                mutations=tuple(m for m in
-                                (_as_str(raw.get("mutations")) or "").split(";") if m),
+                # Mutations round-trip from select_batch, which writes them with
+                # proposal.label() -- "/"-joined, e.g. "A94G/F147L". Splitting on
+                # ";" alone collapsed every combination variant into a single
+                # token, losing every mutation after the first; "/" and ";" are
+                # both accepted so the column round-trips whichever a plate used.
+                mutations=tuple(
+                    m.strip() for m in
+                    (_as_str(raw.get("mutations")) or "").replace("/", ";").split(";")
+                    if m.strip()),
                 cofactor=_as_str(raw.get("cofactor")) or "",
                 cofactor_state=_as_str(raw.get("cofactor_state")) or "unknown",
                 replicate=_as_int(raw.get("replicate")),

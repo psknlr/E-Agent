@@ -104,13 +104,15 @@ class TestPrimitives(unittest.TestCase):
             angle((0, 0, 0), (0, 0, 0), (1, 0, 0))
 
     def test_dihedral_values_and_sign(self) -> None:
-        # Frame: a on +y, b at origin, c on +x. Placing d at
-        # (1, cos t, sin t) gives a torsion of exactly -t degrees.
+        # Frame: a on +y, b at origin, c on +x. Looking from b toward c, d at
+        # (1, 0, +1) sits 90 degrees clockwise from a, which is +90 degrees
+        # under the IUPAC / Biopython convention the function now follows (it
+        # previously returned the negation of this -- see geometry.dihedral).
         a, b, c = (0, 1, 0), (0, 0, 0), (1, 0, 0)
         self.assertAlmostEqual(dihedral(a, b, c, (1, 1, 0)), 0.0)          # syn
         self.assertAlmostEqual(abs(dihedral(a, b, c, (1, -1, 0))), 180.0)  # anti
-        self.assertAlmostEqual(dihedral(a, b, c, (1, 0, 1)), -90.0)
-        self.assertAlmostEqual(dihedral(a, b, c, (1, 0, -1)), 90.0)
+        self.assertAlmostEqual(dihedral(a, b, c, (1, 0, 1)), 90.0)
+        self.assertAlmostEqual(dihedral(a, b, c, (1, 0, -1)), -90.0)
         # Mirroring the last atom flips the sign: this is the face swap that
         # distinguishes the two product enantiomers.
         self.assertAlmostEqual(

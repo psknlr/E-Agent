@@ -335,6 +335,26 @@ class GatedFlowTests(unittest.TestCase):
             self.assertIn(Stage.SELECT_BATCH, controller.path)
             self.assertEqual(len(registry.get("select_batch").calls), 1)
 
+    def test_select_batch_reauthorises_when_a_repair_changed_the_batch(self):
+        # Regression (F#2 part B): _stage_select_batch guarded with the payload
+        # cached at batch approval. REPAIR_INPUTS -> SELECT_BATCH does not pass
+        # back through approval, so a repair that re-sized the batch let the
+        # grant for the pre-repair batch release the post-repair one. The guard
+        # now recomputes the payload from current state, so a changed batch
+        # misses the grant and re-requests approval.
+        with tempfile.TemporaryDirectory() as tmp:
+            sizes = iter([96, 48])          # approval sees 96; a repair re-sizes to 48
+            hooks = ControllerHooks(
+                batch_payload=lambda c: {"n_constructs": next(sizes)})
+            controller = make_controller(Path(tmp), hooks=hooks)
+            approved = controller._batch_gate_payload()          # sizes -> 96
+            controller._batch_payload = dict(approved)           # as approval cached it
+            controller.queue.request(BATCH_GATE, payload=approved)
+            controller.queue.grant(BATCH_GATE, actor="s.lead", reason="ok")
+            controller.stage = Stage.SELECT_BATCH
+            # Selection recomputes (sizes -> 48); the grant for 96 must not open it.
+            self.assertIs(controller._stage_select_batch(), Stage.AWAITING_HUMAN)
+
     def test_a_task_flag_alone_never_reaches_batch_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = make_ctx(Path(tmp))
@@ -386,6 +406,30 @@ class HitBranchTests(unittest.TestCase):
         self.assertIs(controller.outcome, RunOutcome.COMPLETED)
         self.assertIn(Stage.LOCAL_ENGINEERING, controller.path)
         self.assertEqual(len(self.registry.get("propose_mutations").calls), 1)
+
+    def test_resumed_ingest_reads_the_restored_hit_not_a_no_hit(self):
+        # Regression: on resume, execute() skips ingest_results (its data is
+        # restorable) and returns None after restoring its result into
+        # self.results. The handler routed None straight to DIAGNOSE_NO_HIT
+        # without reading the restored result, so a round that found a hit
+        # became a no-hit round after a restart -- the exact failure the restore
+        # in execute() was written to prevent but which was never read back.
+        controller = make_controller(Path(self._tmp), granted=[CRITERIA_GATE])
+        controller.stage = Stage.INGEST_RESULTS
+        controller.results["ingest_results"] = ok(
+            "ingest_results", outcome_counts={"confirmed_target_product": 2,
+                                              "no_target_product_detected": 90})
+        controller.execute = lambda stage: None          # simulate a resume skip
+        self.assertIs(controller._stage_ingest_results(), Stage.LOCAL_ENGINEERING)
+
+    def test_resumed_ingest_with_nothing_restored_still_diagnoses_no_hit(self):
+        # The other side of the fix: a skip with no restored result (which
+        # cannot normally happen, but must fail safe) still routes to the no-hit
+        # diagnosis rather than crashing or engineering on nothing.
+        controller = make_controller(Path(self._tmp), granted=[CRITERIA_GATE])
+        controller.stage = Stage.INGEST_RESULTS
+        controller.execute = lambda stage: None
+        self.assertIs(controller._stage_ingest_results(), Stage.DIAGNOSE_NO_HIT)
 
     def test_no_hit_goes_to_failure_cause_diagnosis(self):
         controller = self._run(ok(

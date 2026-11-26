@@ -35,7 +35,7 @@ from eagent.harness.approval import (
     batch_cost_payload,
     guard_batch_selection,
 )
-from eagent.provenance import RunManifest
+from eagent.provenance import RunManifest, sha256_obj
 from eagent.schemas import Approval, TaskSpec
 
 
@@ -202,26 +202,48 @@ class PersistenceTests(unittest.TestCase):
 class BatchBlockTests(unittest.TestCase):
     """No path reaches batch selection without a recorded grant."""
 
+    #: The gate always binds to a specific batch; these tests pass one so they
+    #: exercise the real contract rather than the payload-less path, which is
+    #: refused outright (see test_an_abstract_authorisation_is_refused).
+    PAYLOAD = {"n_constructs": 96}
+
     def test_blocks_before_any_request_is_raised(self):
         manifest = RunManifest(run_id="R1", task_id="T1")
         with self.assertRaises(ApprovalRequiredError) as caught:
-            guard_batch_selection(manifest)
+            guard_batch_selection(manifest, payload=self.PAYLOAD)
         self.assertIn("no request has been raised", str(caught.exception))
 
     def test_blocks_while_the_request_is_pending(self):
         with tempfile.TemporaryDirectory() as tmp:
             queue, manifest = make_queue(Path(tmp))
-            queue.request(BATCH_GATE, payload={"n_constructs": 96})
+            queue.request(BATCH_GATE, payload=self.PAYLOAD)
             with self.assertRaises(ApprovalRequiredError) as caught:
-                guard_batch_selection(manifest, queue)
+                guard_batch_selection(manifest, queue, payload=self.PAYLOAD)
             self.assertIn("waiting for a decision", str(caught.exception))
 
     def test_opens_once_a_named_person_grants_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             queue, manifest = make_queue(Path(tmp))
-            req = queue.request(BATCH_GATE, payload={"n_constructs": 96})
+            req = queue.request(BATCH_GATE, payload=self.PAYLOAD)
             queue.grant(req.request_id, actor="s.lead")
-            guard_batch_selection(manifest, queue)   # must not raise
+            guard_batch_selection(manifest, queue, payload=self.PAYLOAD)   # opens
+
+    def test_an_abstract_authorisation_is_refused(self):
+        # Regression (F#2): with payload=None the match accepted any
+        # actor-signed grant ever recorded on the gate, so a grant for one
+        # batch -- or a grant the controller never sized, as when it reaches
+        # select_batch with _batch_payload unset -- opened the gate for a
+        # different, unreviewed batch. A missing payload now fails closed, and a
+        # grant for one batch does not open the gate for another.
+        with tempfile.TemporaryDirectory() as tmp:
+            queue, manifest = make_queue(Path(tmp))
+            req = queue.request(BATCH_GATE, payload=self.PAYLOAD)
+            queue.grant(req.request_id, actor="s.lead")
+            with self.assertRaises(ApprovalRequiredError) as caught:
+                guard_batch_selection(manifest, queue)           # no payload
+            self.assertIn("abstract", str(caught.exception))
+            with self.assertRaises(ApprovalRequiredError):       # a different batch
+                guard_batch_selection(manifest, queue, payload={"n_constructs": 48})
 
     def test_a_task_file_flag_does_not_open_the_gate(self):
         """The whole point: ``synthesis_authorized: true`` is not a decision."""
@@ -230,22 +252,25 @@ class BatchBlockTests(unittest.TestCase):
         manifest = RunManifest(run_id="R1", task_id=task.task_id)
         self.assertTrue(task.approval.state(BATCH_GATE))
         with self.assertRaises(ApprovalRequiredError):
-            guard_batch_selection(manifest)
+            guard_batch_selection(manifest, payload=self.PAYLOAD)
 
     def test_an_approval_with_no_actor_does_not_open_the_gate(self):
         manifest = RunManifest(run_id="R1", task_id="T1")
-        manifest.record_approval(BATCH_GATE, "approve", "", "")
+        # Recorded against the very batch being guarded, so the only thing that
+        # keeps the gate shut is the missing actor, not a payload mismatch.
+        manifest.record_approval(BATCH_GATE, "approve", "", "",
+                                 payload_sha256=sha256_obj(dict(self.PAYLOAD)))
         self.assertTrue(manifest.approved(BATCH_GATE))
         with self.assertRaises(ApprovalRequiredError):
-            guard_batch_selection(manifest)
+            guard_batch_selection(manifest, payload=self.PAYLOAD)
 
     def test_a_denial_is_reported_with_who_denied_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             queue, manifest = make_queue(Path(tmp))
-            req = queue.request(BATCH_GATE)
+            req = queue.request(BATCH_GATE, payload=self.PAYLOAD)
             queue.deny(req.request_id, actor="s.lead", reason="no budget")
             with self.assertRaises(ApprovalRequiredError) as caught:
-                guard_batch_selection(manifest, queue)
+                guard_batch_selection(manifest, queue, payload=self.PAYLOAD)
             self.assertIn("s.lead", str(caught.exception))
 
     def test_a_grant_for_another_gate_does_not_open_this_one(self):
@@ -254,7 +279,7 @@ class BatchBlockTests(unittest.TestCase):
             req = queue.request(REACTION_GATE)
             queue.grant(req.request_id, actor="r.chemist")
             with self.assertRaises(ApprovalRequiredError):
-                guard_batch_selection(manifest, queue)
+                guard_batch_selection(manifest, queue, payload=self.PAYLOAD)
 
 
 class CostPayloadTests(unittest.TestCase):

@@ -775,6 +775,7 @@ class Maturity(str, enum.Enum):
     TESTED_NEGATIVE = "tested_negative"            # tried, product not detected
     EXPRESSION_LIMITED = "expression_limited"      # never expressed; ability unknown
     REVERSE_DIRECTION_ONLY = "reverse_direction_only"
+    CONFIRMED_DIRECTION_UNRESOLVED = "confirmed_direction_unresolved"
     NO_RELIABLE_DATA = "no_reliable_data"          # only annotation or in-silico
     UNTESTED = "untested"                          # no record at all
 
@@ -798,6 +799,10 @@ _MATURITY_CLAIM: dict[Maturity, str] = {
     Maturity.REVERSE_DIRECTION_ONLY:
         "activity reported only in the reverse direction; it does not support "
         "the target direction",
+    Maturity.CONFIRMED_DIRECTION_UNRESOLVED:
+        "a target product was confirmed, but the assay direction is unresolved "
+        "or conflicting; it supports the target direction only once the "
+        "direction is confirmed, and is not 'no reliable data'",
     Maturity.NO_RELIABLE_DATA:
         "only annotation-level or computational entries; essentially no "
         "reliable experimental data",
@@ -865,6 +870,16 @@ class MatrixCell:
             return Maturity.ENGINEERED_ONLY
         if self.confirmed_reverse_direction > 0:
             return Maturity.REVERSE_DIRECTION_ONLY
+        if (self.confirmed_direction_unknown > 0
+                or self.confirmed_direction_conflict > 0):
+            # A confirmed target product whose assay direction the record does
+            # not pin down -- UNSPECIFIED is the default direction for many
+            # curated payloads -- or whose direction conflicts. There IS a
+            # confirmed turnover here, so reading the cell as no_reliable_data
+            # reports the chemotype as unexplored, the exact failure this matrix
+            # exists to prevent. The direction must be resolved before it counts
+            # toward the target direction, but it is not "no reliable data".
+            return Maturity.CONFIRMED_DIRECTION_UNRESOLVED
         if self.not_detected > 0 or self.other_product > 0:
             # A real negative outranks an expression failure: it tested the
             # chemistry, whereas a failed construct tested the construct.

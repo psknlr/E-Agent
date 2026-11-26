@@ -193,6 +193,25 @@ class TestFreeze(_Tmp):
         self.assertEqual(a.content_sha256, b.content_sha256)
         self.assertEqual(a.snapshot_id, b.snapshot_id)
 
+    def test_source_order_does_not_change_the_content_hash(self) -> None:
+        # Regression (D#4): payload() hashed sources and evidence_chains as
+        # unsorted lists, so re-freezing identical data with the sources in a
+        # different order produced a different content_sha256 -- breaking the
+        # documented "identical data -> identical content_sha256" invariant that
+        # answers "did the data change between rounds?".
+        self.write("alpha/d.tsv", "ec\tsequence\n1.1.1.1\tMKAV\n")
+        self.write("beta/d.tsv", "ec\tsequence\n2.2.2.2\tWYWY\n")
+
+        def spec(sid: str, fname: str) -> SourceSpec:
+            return SourceSpec(source_id=sid, paths=[fname], version="1.0",
+                              n_records_before=1, n_records_after=1)
+
+        specs = [spec("alpha", "alpha/d.tsv"), spec("beta", "beta/d.tsv")]
+        a = freeze(specs, self.wd, random_seed=7)
+        b = freeze(list(reversed(specs)), self.wd, random_seed=7)
+        self.assertEqual(a.content_sha256, b.content_sha256)
+        self.assertEqual(a.snapshot_id, b.snapshot_id)
+
     def test_missing_declared_file_is_refused(self) -> None:
         spec = self._spec(paths=["brenda/dump.tsv", "brenda/absent.tsv"])
         with self.assertRaises(ProvenanceError) as ctx:

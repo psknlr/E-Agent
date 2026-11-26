@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..errors import ProvenanceError
-from ..provenance import sha256_file, sha256_obj, utc_now
+from ..provenance import canonical_json, sha256_file, sha256_obj, utc_now
 
 __all__ = [
     "CleaningRule",
@@ -378,7 +378,12 @@ class SourceSnapshot:
             "source_id": self.source_id,
             "version": self.version,
             "retrieved_at": self.retrieved_at,
-            "files": [f.to_dict() for f in self.files],
+            # Files are a set, so their order carries no meaning and is sorted
+            # for a stable content hash. Cleaning rules are NOT sorted: their
+            # order is the record of how the data was cleaned, and two orders
+            # are two different cleanings.
+            "files": sorted((f.to_dict() for f in self.files),
+                            key=lambda d: (d["path"], d["sha256"])),
             "cleaning_rules": [r.to_dict() for r in self.cleaning_rules],
             "n_records_before": self.n_records_before,
             "n_records_after": self.n_records_after,
@@ -523,12 +528,19 @@ class DatasetSnapshot:
         identical data produce the same ``content_sha256``, so "the data did not
         change between rounds" is a one-line check.
         """
+        # sources and evidence_chains are sets of independent items whose order
+        # carries no meaning, so they are sorted (canonically) before hashing.
+        # A list in a different order otherwise produced a different
+        # content_sha256 for identical data, breaking the promise above. Each
+        # source's cleaning-rule order is left intact (see SourceSnapshot).
         return {
-            "sources": [s.to_dict() for s in self.sources],
+            "sources": sorted((s.to_dict() for s in self.sources),
+                              key=canonical_json),
             "model_versions": dict(sorted(self.model_versions.items())),
             "random_seed": self.random_seed,
             "selection_policy_id": self.selection_policy_id,
-            "evidence_chains": [c.to_dict() for c in self.evidence_chains],
+            "evidence_chains": sorted(
+                (c.to_dict() for c in self.evidence_chains), key=canonical_json),
         }
 
     def to_dict(self) -> dict[str, Any]:

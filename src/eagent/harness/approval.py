@@ -524,11 +524,24 @@ def guard_batch_selection(manifest: RunManifest,
 
     Raises :class:`~eagent.errors.ApprovalRequiredError`.
     """
-    wanted = sha256_obj(dict(payload)) if payload is not None else None
+    if payload is None:
+        # No abstract approval. Without a payload the match below accepts any
+        # actor-signed grant ever recorded on the gate, which is how an
+        # approval for one batch -- or a grant the controller never sized --
+        # releases a different, unreviewed batch. The gate exists to bind a
+        # grant to a specific batch at a specific cost, so a missing payload
+        # fails closed rather than matching everything.
+        raise ApprovalRequiredError(
+            gate,
+            "batch selection cannot be authorised in the abstract: the batch "
+            "payload (constructs, wells, cost) is required so the grant binds "
+            "to this batch. A caller reaching this gate without one has not "
+            "composed the batch it is asking to order.")
+    wanted = sha256_obj(dict(payload))
     decisions = [a for a in manifest.approvals
                  if a.get("gate") == gate
                  and str(a.get("actor") or "").strip()
-                 and (wanted is None or a.get("payload_sha256") == wanted)]
+                 and a.get("payload_sha256") == wanted]
     # The LATEST decision governs. Scanning for any grant ever recorded lets
     # an approval given for a small pilot release a later, different batch
     # that a human explicitly refused.

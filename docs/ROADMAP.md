@@ -579,6 +579,64 @@ unreviewed, protein roles unbound); anything about the 2026 Ssal-KRED ortholog
 extension, whose files were not received; and any kinetic claim beyond what the
 sources print.
 
+### The 2026-11 code-defect review
+
+A read of the harness, the science core, the tools, the data layer and the
+evaluation package, with a focused audit of each, found defects that changed a
+scientific conclusion or broke a stated guarantee. Each is now fixed with a
+regression test that fails without the fix, and the whole suite stays green.
+The nine that mattered most, by the failure each produced:
+
+- **A confirmed-hit round silently became a no-hit round on resume.** The
+  `ingest_results` handler routed a skipped-but-restored step to the no-hit
+  diagnosis without reading the restored result, so a restart turned a found
+  hit into "no catalyst found" (`harness/controller.py`).
+- **Unprovenanced rows counted as independent corroboration.**
+  `house_db.independent_evidence` reported `len(groups)` rather than the
+  linkable groups `lineage.count_independent` counts, so N rows with no
+  identity read as N independent measurements (`datalayer/house_db.py`).
+- **A seed set that collapsed to one supported seed mined a monoculture
+  unauthorised.** The single-seed gate ran on the input list; dropping the
+  unsupported seeds to one slipped past it with only a warning
+  (`tools/mine_sequences.py`).
+- **Geometry could select the wrong chain and report it at 100 % identity.**
+  `select_chain` ranked on (local identity, coverage) lexically, so a short
+  peptide matching a fragment beat the real enzyme chain; it now ranks on
+  identity × coverage (`tools/prepare_structures.py`).
+- **Every torsion was reported with the wrong sign.** `geometry.dihedral`
+  returned the negation of the IUPAC/Biopython convention and of its own
+  docstring, inverting any face-selection dihedral (`science/geometry.py`).
+- **The batch-order gate opened in the abstract, or on a stale grant.**
+  `guard_batch_selection` accepted any actor-signed approval when called
+  without a payload, and the controller checked the payload cached at approval
+  rather than the batch about to be ordered (`harness/approval.py`,
+  `harness/controller.py`).
+- **A cofactor of the wrong family passed as a state match.**
+  `assess_cofactor` compared oxidation state but not NAD vs NADP, so an
+  NAD-family cofactor was accepted for an NADP template
+  (`tools/prepare_structures.py`).
+- **A confirmed turnover with an unresolved assay direction read as "no
+  reliable data".** The evidence matrix put a `CONFIRMED_TARGET_PRODUCT` whose
+  direction is `UNSPECIFIED` -- the default for curated payloads -- into a
+  bucket `maturity()` never inspected, reporting the chemotype as unexplored
+  (`tools/retrieve_evidence.py`).
+- **A γ-methyl hydrogen was read as mercury.** With the element columns absent,
+  wwPDB v3 names like `HG11`/`HE21` resolved to the two-letter element, giving a
+  hydrogen a metal's radius and a possible spurious catalytic-metal call
+  (`science/structure_io.py`).
+
+Also fixed, each with a test: a grouped-calibration path that *crashed* rather
+than degrading to "reports no probability" when every training example shares
+one leakage group (`science/enzyme_substrate.py`); a re-ingest that silently
+rewrote a record's conditions, cofactor or direction while the guard checked
+only the result numbers (`datalayer/house_db.py`); a snapshot content hash that
+depended on source order, breaking "identical data → identical hash"
+(`datalayer/snapshot.py`); a confirmed hit recorded as insoluble, which drove
+the expressed-only hit rate above 1.0, now refused (`datalayer/house_db.py`);
+and a `/`-vs-`;` separator mismatch that collapsed a combination variant's
+mutations into one token on read-back (`tools/select_batch.py` ↔
+`tools/ingest_results.py`).
+
 ---
 
 ## 中文摘要

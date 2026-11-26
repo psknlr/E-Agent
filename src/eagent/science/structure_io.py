@@ -521,7 +521,7 @@ def _resolve_source(path_or_text: str | Path, what: str) -> tuple[str, str | Non
     )
 
 
-def _element_from_pdb_name(raw_name_field: str) -> str:
+def _element_from_pdb_name(raw_name_field: str, *, is_hetatm: bool = False) -> str:
     """Infer an element from a PDB atom-name field, using the column padding.
 
     The PDB atom name occupies columns 13-16. The convention is that a
@@ -541,9 +541,21 @@ def _element_from_pdb_name(raw_name_field: str) -> str:
     stripped = padded.strip()
     if not stripped:
         raise StructureParseError("atom record has an empty atom name field")
+    # A hydrogen whose wwPDB v3 name begins in column 13 -- HG11, HG21, HE21,
+    # HD12 and the like -- has first two characters that spell a two-letter
+    # element: HG is mercury, HE is helium. Reading it as the metal turns a
+    # gamma-methyl or epsilon hydrogen into a heavy atom with a metal's van der
+    # Waals radius, which can then surface as a spurious catalytic metal in the
+    # pocket -- the exact failure this module's docstring says it prevents. It
+    # is a hydrogen, not a metal, when it is on an ATOM record (standard polymer
+    # chains carry no metals) or when it carries a position suffix after the two
+    # letters (a metal ion is named by its bare symbol, never "HG11"). Only a
+    # bare two-letter symbol on a HETATM record is read as the element.
+    looks_like_hydrogen = head[:1] == "H" and (not is_hetatm or len(stripped) > 2)
     # Column 13 occupied by a letter and the first two characters form a known
     # two-letter symbol -> that symbol.
-    if padded[0] not in " " and head.isalpha() and head in TWO_LETTER_ELEMENTS:
+    if (padded[0] not in " " and head.isalpha() and head in TWO_LETTER_ELEMENTS
+            and not looks_like_hydrogen):
         return head
     # Hydrogens are often named 1HB, 2HG1 ... with a leading count digit.
     for ch in stripped:
@@ -665,7 +677,8 @@ def read_pdb(
             element = el_tok.upper()
             inferred = False
         else:
-            element = _element_from_pdb_name(name_field)
+            element = _element_from_pdb_name(name_field,
+                                             is_hetatm=(record == "HETATM"))
             inferred = True
             n_inferred_elements += 1
 

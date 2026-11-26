@@ -202,9 +202,15 @@ def dihedral(a: Atom | Point, b: Atom | Point, c: Atom | Point,
         raise GeometryError(
             "dihedral is undefined: three consecutive points are collinear"
         )
-    m1 = _cross(n1, _scale(b2, 1.0 / nb2))
+    b2hat = _scale(b2, 1.0 / nb2)
     x = _dot(n1, n2)
-    y = _dot(m1, n2)
+    # y is (b2hat x n1) . n2. The cross product was written n1 x b2hat, which is
+    # its negation, so this returned every torsion with the sign flipped --
+    # opposite to the IUPAC / Biopython (praxeolitic) convention *and* to this
+    # function's own docstring, under which d at +90 degrees clockwise from a
+    # must read +90 and not -90. An inverted torsion swaps the two prochiral
+    # faces, i.e. (R) for (S), wherever a dihedral measures face selection.
+    y = _dot(_cross(b2hat, n1), n2)
     return math.degrees(math.atan2(y, x))
 
 

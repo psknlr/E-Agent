@@ -1058,6 +1058,25 @@ class TestIngestGuards(unittest.TestCase):
                         round_id="r", conversion_pct=50.0,
                         detection={"confirms_product_identity": False})])
 
+    def test_a_confirmed_hit_recorded_as_insoluble_is_refused(self) -> None:
+        # Regression (D#8): a confirmed, product-identified turnover proves
+        # soluble protein existed, so a CONFIRMED_TARGET_PRODUCT recorded as
+        # insoluble is a contradiction -- it counts as a hit but not as
+        # expressed, pushing HitRate.rate_expressed_only above 1.0. Refused.
+        with self.assertRaises(FabricationGuardError) as ctx:
+            self.db.ingest_round([
+                _result("rec", self.sha, OutcomeClass.CONFIRMED_TARGET_PRODUCT,
+                        round_id="r", conversion_pct=70.0,
+                        measurement_type="conversion", measurement_value=70.0,
+                        measurement_unit="%", soluble_expression=False)])
+        self.assertIn("soluble_expression=false", str(ctx.exception))
+        with self.assertRaises(FabricationGuardError):
+            self.db.ingest_round([
+                _result("rec2", self.sha, OutcomeClass.CONFIRMED_TARGET_PRODUCT,
+                        round_id="r", conversion_pct=70.0,
+                        measurement_type="conversion", measurement_value=70.0,
+                        measurement_unit="%", expression_status="insoluble")])
+
     def test_a_negative_without_a_detection_limit_is_refused(self) -> None:
         with self.assertRaises(UnresolvedFieldError):
             self.db.ingest_round([
@@ -1157,6 +1176,36 @@ class TestIngestGuards(unittest.TestCase):
         self.assertIn("new record_id", str(ctx.exception))
         row = self.db.batch_outcomes("r").rows[0]
         self.assertIs(row.outcome, OutcomeClass.NO_TARGET_PRODUCT_DETECTED)
+
+    def test_conditions_cofactor_and_direction_cannot_be_rewritten_in_place(self) -> None:
+        # Regression: the guard checked only the result numbers, while the
+        # ON CONFLICT DO UPDATE also rewrote conditions, cofactor and direction.
+        # Re-ingesting a record_id with the same outcome and numbers but a
+        # different pH, cofactor or direction silently redefined which
+        # experiment the row is -- corrupting variant-versus-parent
+        # comparability and the assay fingerprint -- with no audit row.
+        base = _result("rec", self.sha, OutcomeClass.NO_TARGET_PRODUCT_DETECTED,
+                       round_id="r", soluble_expression=True,
+                       detection={"confirms_product_identity": False})
+        self.db.ingest_round([dict(base)])
+
+        with self.assertRaises(RecordOverwriteError) as ctx:
+            self.db.ingest_round([dict(base, conditions=COND_B)])   # pH 7.0 -> 8.0
+        self.assertIn("conditions", str(ctx.exception))
+        self.assertIn("pH", str(ctx.exception))
+
+        with self.assertRaises(RecordOverwriteError) as ctx:
+            self.db.ingest_round([dict(base, cofactor_species="NADH")])
+        self.assertIn("cofactor", str(ctx.exception))
+
+        with self.assertRaises(RecordOverwriteError):
+            self.db.ingest_round([dict(
+                base, reaction_direction=ReactionDirection.REVERSE_OF_TARGET)])
+
+        # The original reading survived every refused rewrite.
+        rows = self.db.batch_outcomes("r").rows
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0].outcome, OutcomeClass.NO_TARGET_PRODUCT_DETECTED)
 
     def test_deprecating_a_record_does_not_unlock_an_in_place_rewrite(self) -> None:
         """Regression: the deprecated escape destroyed the original reading.
@@ -1396,6 +1445,46 @@ class TestExportAndEvidence(unittest.TestCase):
             self.assertEqual(len(summary.groups[0]["record_ids"]), 2)
         else:  # pragma: no cover - only when the lineage module is absent
             self.assertIsNone(summary.n_independent)
+
+    def test_independent_evidence_does_not_count_unprovenanced_rows(self) -> None:
+        # Regression: `independent_evidence` set `n_independent = len(groups)`,
+        # counting *unlinkable* one-row groups as independent measurements. A
+        # target registered before its structure is resolved has no structural
+        # substrate identity, so a row carrying no activity id and no
+        # publication identifier can be shown neither independent of nor a copy
+        # of any other row -- `lineage.count_independent` returns 0 for exactly
+        # these rows, and the house-db wrapper must agree rather than report a
+        # row count. Two such rows were being reported as two independent
+        # confirmations: the precise manufactured corroboration the lineage
+        # layer exists to prevent.
+        db = HouseDB(":memory:")
+        db.register_substrate_target(
+            TARGET, substrate_ladder={"name": "acetophenone"},
+            product_ladder={"name": "1-phenylethanol"}, needs_curation=True,
+            curation_notes=["structures not yet resolved"])
+        db.create_round("r", TARGET)
+        db.ingest_round([
+            _result("own-1", db.upsert_candidate(sequence=_seq("a")),
+                    OutcomeClass.CONFIRMED_TARGET_PRODUCT, round_id="r",
+                    conversion_pct=60.0, measurement_type="conversion",
+                    measurement_value=60.0, measurement_unit="%",
+                    soluble_expression=True, evidence=[]),
+            _result("own-2", db.upsert_candidate(sequence=_seq("b")),
+                    OutcomeClass.CONFIRMED_TARGET_PRODUCT, round_id="r",
+                    conversion_pct=55.0, measurement_type="conversion",
+                    measurement_value=55.0, measurement_unit="%",
+                    soluble_expression=True, evidence=[]),
+        ])
+        summary = db.independent_evidence(round_id="r")
+        self.assertEqual(summary.n_rows, 2)
+        if not summary.available:  # pragma: no cover - lineage module absent
+            self.assertIsNone(summary.n_independent)
+            return
+        self.assertEqual(summary.n_independent, 0)
+        self.assertEqual(summary.n_unlinkable, 2)
+        self.assertEqual(set(summary.unlinkable_record_ids), {"own-1", "own-2"})
+        # Unprovenanced rows are not "copies" either; the discount count stays 0.
+        self.assertEqual(summary.n_discounted, 0)
 
 
 class TestEvidenceShimsCarryLineage(unittest.TestCase):

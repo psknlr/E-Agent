@@ -238,6 +238,29 @@ class TestCofactorState(unittest.TestCase):
         self.assertEqual(verdict.found_state, CofactorState.REDUCED)
         self.assertEqual(verdict.verdict, "cofactor_state_matches")
 
+    def test_wrong_cofactor_family_is_a_blocker_not_a_state_match(self) -> None:
+        # Regression (A#2): assess_cofactor compared only oxidation state, so an
+        # NAD-family cofactor (NAI = NADH, reduced) was reported as
+        # "cofactor_state_matches" for an NADP (NADPH) template -- the
+        # 2'-phosphate difference ignored, and geometry then measured against
+        # the wrong cofactor. It must be a blocker.
+        structure = read_pdb(_protein_pdb(ligands=(("NAI", 3),)), "s")
+        verdict = assess_cofactor(structure, _template())        # requires NADPH
+        self.assertTrue(verdict.is_blocker)
+        self.assertEqual(verdict.verdict, "cofactor_identity_mismatch")
+        self.assertEqual(verdict.found_code, "NAI")
+        self.assertIn("NADP", verdict.message)
+
+    def test_the_required_cofactor_family_is_chosen_over_a_wrong_one(self) -> None:
+        # When both families are present, the required-family holo is selected
+        # and matches, rather than a wrong-family component being picked first
+        # and flagged.
+        structure = read_pdb(_protein_pdb(ligands=(("NAI", 3), ("NDP", 3))), "s")
+        verdict = assess_cofactor(structure, _template())        # requires NADPH (NDP)
+        self.assertFalse(verdict.is_blocker)
+        self.assertEqual(verdict.found_code, "NDP")
+        self.assertEqual(verdict.verdict, "cofactor_state_matches")
+
     def test_unknown_component_is_not_guessed(self) -> None:
         structure = read_pdb(_protein_pdb(ligands=(("XYZ", 3),)), "s")
         verdict = assess_cofactor(structure, _template(codes=("XYZ",)))
@@ -311,6 +334,33 @@ class TestNumbering(unittest.TestCase):
         self.assertEqual(choice.chain_id, "B")
         with self.assertRaises(Exception):
             select_chain(structure, CAND, "Z")
+
+    def test_a_short_high_identity_peptide_chain_does_not_win(self) -> None:
+        # Regression: select_chain ranked (identity, coverage) lexicographically,
+        # and identity is local (over aligned columns). A six-residue peptide
+        # chain matching a fragment of the candidate therefore scored identity
+        # 1.0 at coverage 0.2 and beat the real enzyme chain -- a mutant at 28/30
+        # identity, full coverage -- because coverage only breaks a tie the
+        # peptide's identity of 1.0 never reaches. Every pocket residue and
+        # distance was then measured on the peptide and reported at 100 %
+        # identity. Ranking on identity x coverage picks the enzyme chain.
+        mutant = "W" + CAND[1:14] + "W" + CAND[15:]       # 2 substitutions, 28/30
+        peptide = CAND[10:16]                              # 6 residues, exact match
+        lines: list[str] = []
+        serial = 1
+        for i, letter in enumerate(mutant):
+            lines.append(_atom_line(serial, "CA", one_to_three(letter), "A",
+                                    FIRST_RESSEQ + i, 3.0 * i, 0.0, 0.0, "C"))
+            serial += 1
+        for i, letter in enumerate(peptide):
+            lines.append(_atom_line(serial, "CA", one_to_three(letter), "P",
+                                    500 + i, 3.0 * i, 50.0, 0.0, "C"))
+            serial += 1
+        structure = read_pdb("\n".join(lines) + "\nEND\n", "s")
+        _chain, _rmap, choice = select_chain(structure, CAND)
+        self.assertEqual(choice.chain_id, "A")
+        self.assertGreater(choice.coverage, 0.9)
+        self.assertLess(choice.identity or 0.0, 1.0)      # it is the mutant, not the peptide
 
 
 # ---------------------------------------------------------------------------

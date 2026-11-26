@@ -497,11 +497,38 @@ class TestMineSequencesInterface(unittest.TestCase):
         self.assertIs(result.status, Status.FAILED)
         self.assertEqual(result.blockers[0].code, "no_supported_seed")
 
-        _, mixed = self._run(seeds=[_seed("seedA"), _seed("seedB", supported=False)])
+        # Dropping still works when two or more supported seeds survive: the
+        # unsupported one is dropped with a WARN and the run proceeds.
+        _, mixed = self._run(seeds=[_seed("seedA"), _seed("seedB"),
+                                    _seed("seedC", supported=False)])
         self.assertTrue(mixed.status.usable)
         self.assertIn("seed_without_experimental_support",
                       {f.code for f in mixed.qc_flags})
         self.assertEqual(mixed.provenance.parameters["n_seeds_dropped_unsupported"], 1)
+
+    def test_a_seed_set_that_drops_to_one_is_refused_like_a_single_seed(self) -> None:
+        # Regression: the single-seed authorisation ran on the *input* set, so
+        # [supported, unsupported] cleared it (two seeds), then the unsupported
+        # seed was dropped, leaving a one-seed pool that ran with only a WARN --
+        # exactly the monoculture the gate exists to refuse, reached by a route
+        # the gate never saw. It must now be refused unless authorised.
+        _, dropped_to_one = self._run(
+            seeds=[_seed("seedA"), _seed("seedB", supported=False)])
+        self.assertIs(dropped_to_one.status, Status.FAILED)
+        self.assertEqual(dropped_to_one.blockers[0].code, "single_seed_after_drop")
+
+        # ...and the same collapse is allowed once the single-seed choice is
+        # authorised with a recorded justification, the same escape hatch an
+        # input single seed has.
+        _, authorised = self._run(
+            seeds=[_seed("seedA"), _seed("seedB", supported=False)],
+            allow_single_seed=True,
+            single_seed_justification="seedB is unpublished; seedA anchors the clade",
+        )
+        self.assertTrue(authorised.status.usable)
+        codes = {f.code for f in authorised.qc_flags}
+        self.assertIn("single_seed_mining", codes)
+        self.assertTrue(authorised.provenance.parameters["single_seed_mode"])
 
     # -- offline behaviour -------------------------------------------------
     def test_remote_database_is_refused_offline(self) -> None:

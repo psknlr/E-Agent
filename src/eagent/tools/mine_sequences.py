@@ -1905,6 +1905,33 @@ class MineSequences(ScientificInterface):
                 "pool with no experimental anchor",
                 code="no_supported_seed",
             )
+        if len(usable_seeds) == 1 and not (
+                allow_single_seed and single_seed_justification.strip()):
+            # The input cleared _check_seed_set because it carried two or more
+            # seeds, but dropping the unsupported ones left a single supported
+            # seed. That is a single-seed search reached by another route, and
+            # it carries the identical monoculture risk -- a pool of one
+            # scaffold's homologues whose diversity is an illusion -- so it
+            # needs the identical authorisation. Refusing here closes the gap
+            # between "one seed was supplied" (already refused) and "one seed
+            # survived", which otherwise ordered a round off an unreviewed
+            # monoculture with nothing but a WARN to mark it.
+            r = ToolResult.failure(
+                self.name,
+                f"{len(dropped_seeds)} of {len(seeds)} seeds were dropped for "
+                f"lacking experimental support, leaving a single supported seed "
+                f"({usable_seeds[0].accession}). One seed produces a pool of "
+                f"that seed's homologues, whose diversity is an illusion and "
+                f"whose failure modes are shared; this is refused for the same "
+                f"reason a single supplied seed is. Supply further "
+                f"experimentally supported seeds, or pass allow_single_seed=True "
+                f"with single_seed_justification=... to record the choice.",
+                code="single_seed_after_drop",
+            )
+            r.add_next("mine_sequences",
+                       "Re-run with additional experimentally supported seeds",
+                       {"allow_single_seed": False}, requires_human=True)
+            return r
 
         queries: list[SearchQuery] = [s.to_query() for s in usable_seeds]
         queries += [p.to_query() for p in profiles]

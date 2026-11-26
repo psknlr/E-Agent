@@ -59,7 +59,6 @@ import math
 import random
 from dataclasses import dataclass, field
 from operator import mul
-from operator import mul as mul_op
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..errors import EAgentError
@@ -385,16 +384,16 @@ def min_eigenvalue(matrix: Sequence[Sequence[float]], *, iterations: int = 200,
             value = sum(a * b for a, b in zip(v, apply(v)))
         return value
 
-    def mul(v: Sequence[float]) -> list[float]:
-        return [sum(map(mul_op, row, v)) for row in matrix]
+    def matvec(v: Sequence[float]) -> list[float]:
+        return [sum(map(mul, row, v)) for row in matrix]
 
     # Every eigenvalue lies in [-bound, bound], so both shifted matrices below
     # are positive semi-definite and power iteration reads their true maximum.
-    bound = abs(dominant(mul))
+    bound = abs(dominant(matvec))
     largest = dominant(lambda v: [y + bound * x
-                                  for x, y in zip(v, mul(v))]) - bound
+                                  for x, y in zip(v, matvec(v))]) - bound
     smallest = bound - dominant(lambda v: [bound * x - y
-                                           for x, y in zip(v, mul(v))])
+                                           for x, y in zip(v, matvec(v))])
     return {"largest_estimate": round(largest, 6),
             "smallest_estimate": round(smallest, 6),
             "iterations": iterations,
@@ -904,8 +903,22 @@ class EnzymeSubstrateModel:
                 f"probability")
             return
         groups = [e.group or e.example_id for e in head.examples]
-        folds = grouped_folds(groups, min(self.calibration_folds,
-                                          len({*groups})), self.seed)
+        n_groups = len({*groups})
+        if n_groups < 2:
+            # Grouped out-of-fold calibration needs at least two leakage groups:
+            # a fold cannot be held out without splitting a group when every
+            # example shares one. This is the normal state of a head fitted on
+            # many measured variants of a single parent (the group is the parent
+            # hash). The contract is to rank and report no probability, not to
+            # crash -- grouped_folds raises on n_folds < 2, so the guard belongs
+            # here rather than letting that ValueError escape model construction.
+            head.calibration_note = (
+                f"all {len(head.examples)} training example(s) fall in a single "
+                f"leakage group, so no fold can be held out without splitting "
+                f"it; this head ranks but reports no probability")
+            return
+        folds = grouped_folds(groups, min(self.calibration_folds, n_groups),
+                              self.seed)
         oof: list[float | None] = [None] * len(head.examples)
         for k in range(max(folds) + 1):
             test_idx = [i for i, f in enumerate(folds) if f == k]

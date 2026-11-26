@@ -554,6 +554,20 @@ class EvidenceMatrixTests(unittest.TestCase):
         self.assertEqual(1, cell.confirmed_reverse_direction)
         self.assertIs(cell.maturity(), Maturity.REVERSE_DIRECTION_ONLY)
 
+    def test_a_confirmed_hit_with_unknown_direction_is_not_no_reliable_data(self) -> None:
+        # Regression (E#2): a CONFIRMED_TARGET_PRODUCT whose direction is
+        # UNSPECIFIED (the default for many curated payloads) landed in
+        # confirmed_direction_unknown, which maturity() never inspected, so the
+        # cell read 'no_reliable_data' -- the chemotype reported as unexplored
+        # though a product was confirmed in it. It is now classified as a
+        # confirmation whose direction is unresolved.
+        rows = self._rows([_record(reaction_direction="unspecified")])
+        cell = build_evidence_matrix(rows).cell(
+            "SDR", SubstrateChemotype.AROMATIC_KETONE)
+        self.assertEqual(1, cell.confirmed_direction_unknown)
+        self.assertEqual(0, cell.confirmed)
+        self.assertIs(cell.maturity(), Maturity.CONFIRMED_DIRECTION_UNRESOLVED)
+
     def test_expression_failure_does_not_read_as_inactive(self) -> None:
         rows = self._rows([
             _record(record_id="e", outcome="expression_or_solubility_failure",

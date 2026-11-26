@@ -304,6 +304,26 @@ class TestCalibrationIsOutOfFoldAndGrouped(unittest.TestCase):
             self.near_duplicates_of_noise(True)).report("t").calibration_note
         self.assertIn("no demonstrated skill", note)
 
+    def test_a_single_leakage_group_refuses_without_crashing(self) -> None:
+        # Regression: grouped_folds raises on n_folds < 2, and _train_head
+        # passed min(calibration_folds, n_groups). A head whose every example
+        # shares one leakage group -- the normal state of a head fitted on many
+        # measured variants of a single parent, whose group is the parent hash
+        # -- therefore raised out of model construction instead of degrading to
+        # "ranks, reports no probability". Construction must succeed and the
+        # head must report no calibration.
+        rng = random.Random(3)
+        examples = [
+            Example(f"v{i}", random_sequence(rng), "t", i % 2 == 0, "measured",
+                    group="one_parent")
+            for i in range(24)
+        ]
+        model = EnzymeSubstrateModel(examples)        # must not raise
+        report = model.report("t")
+        self.assertFalse(report.calibrated)
+        self.assertIn("single leakage group", report.calibration_note)
+        self.assertIsNone(model.predict(random_sequence(rng), "t").probability)
+
     def test_a_real_signal_survives_grouping_and_is_calibrated(self) -> None:
         report = EnzymeSubstrateModel(motif_examples(100)).report("t")
         self.assertTrue(report.calibrated)

@@ -1235,8 +1235,16 @@ class ResearchController:
         from "somebody edited the YAML" to "genes were ordered".
         """
         try:
+            # Recompute the payload from the CURRENT state rather than reading
+            # the one cached at batch approval. REPAIR_INPUTS -> SELECT_BATCH is
+            # a declared edge that does not pass back through batch approval, so
+            # a repair that changed the batch's composition between approval and
+            # selection would otherwise be checked against the stale payload --
+            # letting the grant given for the pre-repair batch release the
+            # post-repair one. Recomputing makes a changed batch miss the grant
+            # and re-request approval; an unchanged batch still matches it.
             guard_batch_selection(self.manifest, self.queue,
-                                  payload=getattr(self, "_batch_payload", None))
+                                  payload=self._batch_gate_payload())
         except ApprovalRequiredError as exc:
             self.stop_reason = str(exc)
             return self.goto(Stage.AWAITING_HUMAN, self.stop_reason)
@@ -1265,8 +1273,20 @@ class ResearchController:
             return self.goto(Stage.AWAITING_HUMAN, self.stop_reason)
         result = self.execute(Stage.INGEST_RESULTS)
         if result is None:
-            return self.goto(Stage.DIAGNOSE_NO_HIT, "resumed")
-        if self.branch_of(result) is not Branch.SUFFICIENT_SUPPORT:
+            # Resumed: execute() skipped the step because its inputs are
+            # unchanged, and restored its result into self.results. That
+            # restored result still decides hit vs no-hit. Routing to
+            # DIAGNOSE_NO_HIT unconditionally here is exactly how a resumed
+            # round that found a hit silently becomes a no-hit round -- the
+            # failure the restore in execute() was written to prevent, which was
+            # never read back. Only a step classified clean is ever skipped, so
+            # the restored result is not a failure and only the hit decision has
+            # to be replayed; a genuinely absent restore still routes to
+            # DIAGNOSE_NO_HIT.
+            result = self.results.get(STAGE_INTERFACE[Stage.INGEST_RESULTS])
+            if result is None:
+                return self.goto(Stage.DIAGNOSE_NO_HIT, "resumed")
+        elif self.branch_of(result) is not Branch.SUFFICIENT_SUPPORT:
             return self._handle_failure(Stage.INGEST_RESULTS, result)
         decide = self.hooks.hit_found or _default_hit_found
         if decide(result):

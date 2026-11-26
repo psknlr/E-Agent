@@ -101,6 +101,7 @@ from ..schemas import (
     cofactor_state_from_ligand_code,
 )
 from ..science.geometry import GeometryError, pocket_shell
+from ..science.scorecard import cofactor_identity
 from ..science.numbering import (
     NumberingError,
     ResidueMap,
@@ -504,9 +505,17 @@ def select_chain(structure: Structure, candidate_sequence: str,
     When the index names a chain, that chain is used and its agreement with the
     candidate is still measured -- a curator naming the wrong chain is exactly
     the error this reports. When no chain is named, every polymer chain is
-    aligned and the best agreement wins, ranked on identity and then coverage
-    rather than on identity alone: a six-residue peptide chain can be 100 %
-    identical to a fragment of the candidate and is not the enzyme.
+    aligned and the chain that reproduces the most of the candidate wins --
+    ranked on identity times coverage, the fraction of the candidate's residues
+    this chain carries identically. Identity here is *local* (measured over
+    aligned columns), so a six-residue peptide, tag or additive chain is 100 %
+    identical to a fragment of the candidate at a coverage near zero; ranking on
+    identity with coverage only as a tie-break -- which is what this did -- lets
+    that peptide beat the real enzyme chain whenever the enzyme is a mutant or
+    homologue scoring below 100 %, and every pocket residue, mutation and
+    distance is then measured on the wrong molecule and reported at "100 %
+    identity". Identity times coverage gives the peptide about 0.02 and the
+    enzyme about 0.97, so the enzyme wins.
 
     Raises :class:`StructureSourceError` when the requested chain is absent or
     when no chain carries polymer residues, because silently falling back to
@@ -543,7 +552,13 @@ def select_chain(structure: Structure, candidate_sequence: str,
             f"{structure.structure_id}: no chain could be aligned to the "
             f"candidate; the file may contain no polymer residues at all"
         )
-    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    # Rank by identity x coverage -- the fraction of the candidate reproduced
+    # residue for residue -- with identity then coverage only as deterministic
+    # tie-breaks. See the docstring: identity alone (even with coverage as a
+    # second key) picks a short high-identity fragment over the real enzyme
+    # chain, because coverage breaks a tie that a fragment's identity of 1.0
+    # never reaches.
+    scored.sort(key=lambda t: (t[0] * t[1], t[0], t[1]), reverse=True)
     identity, coverage, chain, rmap = scored[0]
     alternatives = tuple((c.chain_id, i) for i, _cov, c, _m in scored[1:])
     return chain, rmap, ChainChoice(
@@ -636,6 +651,10 @@ def assess_cofactor(structure: Structure,
     acceptable = {c.strip().upper() for c in (template.cofactor_ligand_codes
                                               if template else [])}
     inventory = ligand_inventory(structure)
+    # The family the template needs (NAD vs NADP vs FAD ...), resolved from the
+    # required cofactor name or any acceptable ligand code. Used both to choose
+    # among present cofactors and to refuse the wrong family outright.
+    required_family = cofactor_identity(required, *acceptable)
 
     candidates: list[tuple[str, CofactorState]] = []
     for code in inventory:
@@ -669,9 +688,36 @@ def assess_cofactor(structure: Structure,
                      f"hydride-transfer geometry is measured"),
         )
 
-    # Prefer a component whose state is actually determinable.
-    candidates.sort(key=lambda t: t[1] is CofactorState.UNKNOWN)
+    # Choose the component that best matches the template: the required
+    # cofactor family first (a 2'-phosphate difference is a different cofactor,
+    # not a detail), then a code the template lists as acceptable, then one
+    # whose oxidation state is determinable. Ranking on state alone let an
+    # NAD-family cofactor be chosen for an NADP template and reported as a state
+    # match, selecting the wrong molecule's geometry.
+    def _cofactor_rank(t: tuple[str, CofactorState]) -> tuple[bool, bool, bool]:
+        c, s = t
+        family_ok = (required_family is None
+                     or cofactor_identity(c) == required_family)
+        return (not family_ok, c not in acceptable, s is CofactorState.UNKNOWN)
+
+    candidates.sort(key=_cofactor_rank)
     code, state = candidates[0]
+
+    code_family = cofactor_identity(code)
+    if required_family and code_family and code_family != required_family:
+        return CofactorAssessment(
+            found_code=code, found_state=state,
+            required_cofactor=required, required_state=required_state,
+            verdict="cofactor_identity_mismatch", is_blocker=True,
+            message=(f"the template requires a {required_family} cofactor, but "
+                     f"this structure's nicotinamide component {code} is "
+                     f"{code_family}-family. The 2'-phosphate that separates NAD "
+                     f"from NADP changes which cofactor the enzyme uses, so "
+                     f"hydride-transfer geometry measured against it is measured "
+                     f"against the wrong molecule. Use an entry carrying the "
+                     f"{required_family} cofactor, or model it in and record it "
+                     f"as transplanted."),
+        )
 
     if required_state is CofactorState.REDUCED and state is CofactorState.OXIDIZED:
         return CofactorAssessment(

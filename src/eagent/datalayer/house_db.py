@@ -1411,6 +1411,14 @@ class LineageGroupSummary:
     available: bool
     unavailable_reason: str | None = None
     unresolved_record_ids: tuple[str, ...] = ()
+    #: Rows that carry no identity at all (no activity id, no publication, no
+    #: assay fingerprint). They come back as one-row ``unlinkable`` groups and
+    #: are **not** independent evidence -- counting them is the manufactured
+    #: corroboration :mod:`eagent.datalayer.lineage` exists to prevent. Reported
+    #: separately, with their ids, so they stay visible rather than being either
+    #: counted or silently dropped.
+    n_unlinkable: int = 0
+    unlinkable_record_ids: tuple[str, ...] = ()
 
     @property
     def n_resolved(self) -> int:
@@ -1431,16 +1439,19 @@ class LineageGroupSummary:
 
     @property
     def n_discounted(self) -> int | None:
-        """Rows that are copies and must not be counted a second time.
+        """Rows that are copies of a linkable measurement and must not be counted twice.
 
         Computed over :attr:`n_resolved`, not :attr:`n_rows`: an id that was
         never found is missing, not a duplicate measurement, and charging it
         to the discount would misreport a curation gap as corroboration that
-        was correctly refused.
+        was correctly refused. :attr:`n_unlinkable` rows are likewise excluded:
+        a row with no provenance is not a copy of another measurement, it is a
+        row whose independence cannot be established, and those are two
+        different facts a curator acts on differently.
         """
         if self.n_independent is None:
             return None
-        return self.n_resolved - self.n_independent
+        return self.n_resolved - self.n_independent - self.n_unlinkable
 
 
 # --------------------------------------------------------------------------
@@ -2531,6 +2542,24 @@ class HouseDB:
                 f"absorbance change or a conversion number alone does not "
                 f"confirm which molecule was made."
             )
+        if outcome is OutcomeClass.CONFIRMED_TARGET_PRODUCT and (
+                status.expressed_solubly is False or soluble is False):
+            # A confirmed target product means the product was made and
+            # identified, so soluble protein existed -- a row cannot both
+            # confirm the product and record that the construct did not express
+            # solubly. Such a row is a hit (in the numerator) but not expressed
+            # (excluded from the expressed-only denominator), which drives
+            # HitRate.rate_expressed_only above 1.0. Refuse the contradiction
+            # rather than storing it and reporting a rate over 100 %.
+            raise FabricationGuardError(
+                f"{record_id}: outcome 'confirmed_target_product' contradicts "
+                f"expression_status={status.value}"
+                + (", soluble_expression=false" if soluble is False else "")
+                + ": a confirmed, product-identified turnover proves soluble "
+                f"protein existed. Correct whichever is wrong, or if only a "
+                f"fraction was soluble, record that fraction as soluble rather "
+                f"than the construct as insoluble."
+            )
         if outcome is OutcomeClass.NO_TARGET_PRODUCT_DETECTED and lod is None:
             raise UnresolvedFieldError(
                 [f"{record_id}.detection.limit_of_detection"], gate="ingest_round")
@@ -2623,6 +2652,21 @@ class HouseDB:
         "specific_activity", "kcat_s", "km_mM",
     )
 
+    #: Fields that define *which* measurement a record_id is, not just its
+    #: result. A record is (sequence, substrate, reaction, cofactor,
+    #: conditions, outcome, evidence); changing the conditions, the cofactor or
+    #: the direction under one record_id silently redefines the experiment.
+    #: That corrupts two things that read the stored row and cannot see the
+    #: change: ``variant_versus_parent`` (which refuses a comparison across
+    #: different conditions) and the lineage assay fingerprint (which groups
+    #: rows by condition and cofactor). ``condition_key`` folds in the full
+    #: condition set and the cofactor identity and state; direction is separate.
+    #: These were rewritten in place by the ``ON CONFLICT DO UPDATE`` while the
+    #: guard checked only the result numbers.
+    _IMMUTABLE_IDENTITY_FIELDS: tuple[str, ...] = (
+        "condition_key", "reaction_direction",
+    )
+
     def _assert_result_not_silently_rewritten(self, row: Mapping[str, Any]) -> None:
         """Refuse an ingest that changes a stored result in place.
 
@@ -2656,6 +2700,30 @@ class HouseDB:
             if before is None and after is None:
                 continue
             if before is None or after is None or before != after:
+                changed.append(f"{fieldname}: {before!r} -> {after!r}")
+        for fieldname in self._IMMUTABLE_IDENTITY_FIELDS:
+            before = existing[fieldname]
+            after = row[fieldname]
+            after = after.value if isinstance(after, enum.Enum) else after
+            if before == after:
+                continue
+            if fieldname == "condition_key":
+                # condition_key is a hash; name what actually differs so the
+                # refusal is readable rather than two opaque digests. The stored
+                # row carries conditions_json (a string); the incoming coerced
+                # row carries the conditions dict under "conditions".
+                diffs = _condition_differences(
+                    _loads(existing["conditions_json"], {}),
+                    row.get("conditions") or {})
+                if diffs:
+                    changed.append("conditions (" + ", ".join(diffs) + ")")
+                else:
+                    changed.append(
+                        f"cofactor: {existing['cofactor_species']}"
+                        f"[{existing['cofactor_state']}] -> "
+                        f"{row['cofactor_species']}"
+                        f"[{_enum_value(row['cofactor_state'])}]")
+            else:
                 changed.append(f"{fieldname}: {before!r} -> {after!r}")
         if changed:
             state = ("is deprecated" if existing["deprecated"]
@@ -3770,9 +3838,19 @@ class HouseDB:
                              g["representative_record_id"],
                              str(g["strongest_strength"]), g["n_rows"], now),
                         )
+        # Only linkable groups are independent measurements. An unlinkable
+        # group is one row with no identity of any kind; counting it would say
+        # that N rows with no provenance are N independent measurements, which
+        # is the exact overstatement lineage.count_independent refuses (it,
+        # too, sums only `is_linkable` groups). They are reported separately.
+        unlinkable_ids = tuple(
+            rid for g in groups if not g.is_linkable for rid in g.record_ids)
         return LineageGroupSummary(
-            n_rows=len(ids), n_independent=len(payload), groups=payload,
-            available=True, unresolved_record_ids=unresolved,
+            n_rows=len(ids),
+            n_independent=sum(1 for g in groups if g.is_linkable),
+            groups=payload, available=True, unresolved_record_ids=unresolved,
+            n_unlinkable=sum(1 for g in groups if not g.is_linkable),
+            unlinkable_record_ids=unlinkable_ids,
         )
 
     # -- public read accessors ---------------------------------------------

@@ -309,6 +309,23 @@ class TestCalibrationIsOutOfFoldAndGrouped(unittest.TestCase):
         self.assertTrue(report.calibrated)
         self.assertGreater(report.oof_auroc, 0.9)
 
+    def test_a_single_leakage_cluster_refuses_gracefully_rather_than_crashing(self) -> None:
+        # Every example in one leakage group: there is no held-out cluster to
+        # cross-validate on. This must join the other "cannot calibrate"
+        # branches and report no probability -- not raise a bare ValueError
+        # that crashes the public constructor and (not being an
+        # EnzymeSubstrateError) escapes the benchmark's per-fold guard.
+        rng = random.Random(0)
+        examples = [
+            Example(f"s{i}", random_sequence(rng, MOTIF if i % 2 == 0 else None),
+                    "t", i % 2 == 0, "annotation", group="one")
+            for i in range(16)]
+        model = EnzymeSubstrateModel(examples)            # must not raise
+        report = model.report("t")
+        self.assertFalse(report.calibrated)
+        self.assertIn("single leakage group", report.calibration_note)
+        self.assertIsNone(model.predict("ACDEFGHIK" * 12, "t").probability)
+
 
 class TestUpdate(unittest.TestCase):
 

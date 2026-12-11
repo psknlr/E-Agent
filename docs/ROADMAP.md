@@ -393,15 +393,15 @@ that reported a provenance-less split as clean.
 | `datalayer/probe.py` | implemented | 10 shipped probes (4 of them RCSB: three data-API shapes and the file-download shape), marker checks, the observation file |
 | De novo design | **seam only** | `tools/open_branches.py` refuses until licences, a confirmed reaction and a named approver are in place; no generator is installed |
 
-### Known wart
+### Resolved wart
 
-`eagent/tools/__init__.py` carries a planning-era `INTERFACE_MODULES` table
+`eagent/tools/__init__.py` once carried a planning-era `INTERFACE_MODULES` table
 naming six interfaces that no module implements (`map_catalytic_site`,
 `build_complex`, `screen_geometry`, `rank_candidates`, `design_variants`,
-`plan_batch`). Discovery is authoritative and finds the ten real interfaces, and
-the controller's path (`build_interface_registry`, which names `PROTOCOL_ORDER`
-explicitly) reports nothing missing — but a bare `build_registry()` attaches
-those six to `missing_interfaces`. Dead weight to remove, not a live gap.
+`plan_batch`), so a bare `build_registry()` attached those six to
+`missing_interfaces` even though discovery found the ten real interfaces. The
+table now holds exactly the ten `PROTOCOL_ORDER` names, a test pins the two
+equal so it cannot drift again, and `build_registry()` reports nothing missing.
 
 ---
 
@@ -688,9 +688,10 @@ Boltz 的适配器已写好，但只用"按文档格式写输出的假程序"测
   **17 / 17 窗口未标定、0 条 gating**；检测模板的数值门槛全为 `null`）；KRED 参考集
   （`configs/references/kred_calibration/v0.1`：绑定记录由规则导出、**未经人审**，催化残基未绑定）；工具注册表
   （14 个工具 × 4 个许可面 = 56 条：4 读过、4 转述、48 未知）。
-- **已知的瑕疵**：`eagent/tools/__init__.py` 里残留着规划期的 `INTERFACE_MODULES` 表，
-  列了六个没有任何模块实现的名字。发现机制是权威的，控制器走的路径不报缺失；这是该删掉的
-  死重，不是真正的缺口。
+- **已修复的瑕疵**：`eagent/tools/__init__.py` 曾残留规划期的 `INTERFACE_MODULES` 表，
+  列了六个没有任何模块实现的名字，于是一个裸 `build_registry()` 会把这六个挂到
+  `missing_interfaces`（尽管发现机制找到了十个真实接口）。现在该表只含 `PROTOCOL_ORDER`
+  的十个名字，并有测试把两者钉成相等以防再次漂移，`build_registry()` 不再报缺失。
 
 ### 通往里程碑 1 的最短路径
 

@@ -674,12 +674,20 @@ class MeasurementGroup:
 
         ``None`` when the limits cannot be put on one scale, which makes a
         failing condition unresolved rather than a negative at a limit nobody
-        can state.
+        can state. A reported limit that is not a positive, finite
+        concentration -- a zero, a negative, or a NaN -- is not a detection
+        limit either (it claims infinite or undefined sensitivity), so it is
+        dropped; when none remain the group has no usable limit and this is
+        ``None``, matching the ``limit <= 0`` guard used in
+        :meth:`ee_target_lower_bound`.
         """
         rec = self.limit_reconciliation
         if not rec.usable or not rec.values:
             return None
-        return max(rec.values)
+        usable = [v for v in rec.values if math.isfinite(v) and v > 0.0]
+        if not usable:
+            return None
+        return max(usable)
 
     @property
     def limit_unit(self) -> str:

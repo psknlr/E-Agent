@@ -455,6 +455,43 @@ class TestBuildScorecard(unittest.TestCase):
         card = build_scorecard(cand, task(), {"cat:sdr:kred": catalytic_template()}, {})
         self.assertIs(card["catalytic_geometry"].level, ConfidenceLevel.WEAK)
 
+    def test_a_well_sampled_negative_geometry_is_not_strong(self) -> None:
+        # No pose passes, but enough poses were decided to be "well sampled".
+        # That is value 0.0 on a higher-is-better axis; marking it STRONG would
+        # rank a geometrically refuted candidate above a partly-satisfying one
+        # in lexicographic_rank (which keys on the level before the value) and
+        # disagree with dominates(), which keys on the value.
+        cand = self.full_candidate()
+        cand.geometry = [GeometryReport(pose_id=f"p{i}", gating_passed=False)
+                         for i in range(8)]
+        card = build_scorecard(cand, task(), {"cat:sdr:kred": catalytic_template()}, {})
+        axis = card["catalytic_geometry"]
+        self.assertIsNot(axis.level, ConfidenceLevel.STRONG)
+        self.assertLess(axis.level.rank, ConfidenceLevel.MODERATE.rank)
+        self.assertEqual(axis.value, 0.0)
+        self.assertIn("negative geometric result", axis.basis)
+
+    def test_a_negative_geometry_does_not_outrank_a_partly_satisfying_one(self) -> None:
+        # End to end: the axis output must not invert the two ranking functions.
+        # If the axis reverts to STRONG on a 0.0 value, lexicographic_rank puts
+        # the refuted candidate first here and this fails.
+        neg = self.full_candidate()
+        neg.geometry = [GeometryReport(pose_id=f"p{i}", gating_passed=False)
+                        for i in range(8)]
+        neg_axis = build_scorecard(
+            neg, task(), {"cat:sdr:kred": catalytic_template()},
+            {})["catalytic_geometry"]
+        a = candidate("a_negative", dims={"catalytic_geometry": neg_axis})
+        b = candidate("b_partial", dims={
+            "catalytic_geometry": dim("catalytic_geometry",
+                                      ConfidenceLevel.MODERATE, 0.5)})
+        order = ("catalytic_geometry",)
+        ranked = [c.candidate_id for c in lexicographic_rank([a, b], order)]
+        self.assertEqual(ranked, ["b_partial", "a_negative"])
+        objectives = [("catalytic_geometry", "higher_is_better")]
+        self.assertTrue(dominates(b, a, objectives))
+        self.assertFalse(dominates(a, b, objectives))
+
     def test_four_databases_of_one_measurement_count_once(self) -> None:
         cand = self.full_candidate()
         cand.evidence = [

@@ -128,6 +128,21 @@ class RefusalTests(unittest.TestCase):
         with self.assertRaises(GroupingAuditError):
             self._audit(screens=[rogue])
 
+    def test_two_screens_sharing_a_name_are_refused(self) -> None:
+        # The per-screen rows are keyed by name; two screens with one name would
+        # overwrite each other's row and report the wrong admitted/breach counts
+        # for both. Refuse rather than silently mis-attribute.
+        from eagent.eval.grouping_audit import CandidateScreen, _cross_fold_pairs
+
+        def twin() -> CandidateScreen:
+            return CandidateScreen(
+                name="dup", description="every cross-fold pair",
+                select=lambda seqs, folds: set(_cross_fold_pairs(seqs, folds)))
+
+        with self.assertRaises(GroupingAuditError) as caught:
+            self._audit(screens=[twin(), twin()])
+        self.assertIn("unique", str(caught.exception))
+
     def test_a_jaccard_screen_outside_zero_to_one_is_refused(self) -> None:
         with self.assertRaises(GroupingAuditError):
             jaccard_screen(1.4)

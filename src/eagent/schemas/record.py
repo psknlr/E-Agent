@@ -9,6 +9,7 @@ prediction, so the model forbids it structurally.
 from __future__ import annotations
 
 import enum
+import math
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -257,10 +258,14 @@ class ExperimentRecord(BaseModel):
                 "confirmed_target_product requires a detection method that "
                 "identifies the product, not an indirect signal"
             )
-        if self.outcome is OutcomeClass.NO_TARGET_PRODUCT_DETECTED \
-                and self.detection.limit_of_detection is None:
+        lod = self.detection.limit_of_detection
+        if self.outcome is OutcomeClass.NO_TARGET_PRODUCT_DETECTED and (
+                lod is None or not math.isfinite(lod) or lod <= 0.0):
             raise ValueError(
-                "a negative record must carry the detection limit it is negative at"
+                "a negative record must carry the detection limit it is "
+                "negative at, as a positive and finite concentration; a zero, "
+                "negative, or non-finite limit claims infinite or undefined "
+                "sensitivity and is not a measurement"
             )
         if self.is_variant and not self.parent_sequence_sha256:
             raise ValueError("a variant record must name its parent sequence hash")

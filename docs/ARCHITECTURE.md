@@ -244,15 +244,16 @@ dependency that is not registered, since such a step would run anyway and report
 "no candidates supplied", which reads like an empty search result rather than
 like a missing step.
 
-> **An inaccuracy worth naming.** `eagent/tools/__init__.py` still carries a
-> planning-era `INTERFACE_MODULES` table listing six names that no module
-> implements (`map_catalytic_site`, `build_complex`, `screen_geometry`,
-> `rank_candidates`, `design_variants`, `plan_batch`). A bare
-> `build_registry()` therefore attaches those six to `missing_interfaces`.
-> Module discovery is authoritative and finds the ten real interfaces, and the
-> controller's path (`build_interface_registry`, which names
-> `PROTOCOL_ORDER` explicitly) reports nothing missing. The stale table is
-> dead weight, not a live gap.
+> **The declared table and the protocol order are held in step.**
+> `eagent/tools/__init__.py` keeps an `INTERFACE_MODULES` hint so a planner can
+> see the full protocol while a module is still unwritten, but module discovery
+> (`discover_interfaces`) is authoritative. The two drifted once — the table
+> kept six planning-era names no module implemented (`map_catalytic_site`,
+> `build_complex`, `screen_geometry`, `rank_candidates`, `design_variants`,
+> `plan_batch`), so a bare `build_registry()` reported six phantom gaps — and a
+> test now pins the table equal to `PROTOCOL_ORDER`, so discovery, the hint and
+> `build_interface_registry` (which names `PROTOCOL_ORDER` explicitly) all
+> report the ten real interfaces and nothing missing.
 
 ### The uniform result envelope
 

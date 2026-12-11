@@ -41,6 +41,7 @@ upward an explicit human act:
 from __future__ import annotations
 
 import enum
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
@@ -1489,13 +1490,26 @@ def normalise_outcome(
     outcome = proposed
 
     if proposed is OutcomeClass.NO_TARGET_PRODUCT_DETECTED:
-        if detection is None or detection.limit_of_detection is None:
+        lod = None if detection is None else detection.limit_of_detection
+        if lod is None:
             blocked = ("a negative record must carry the detection limit it is "
                        "negative at; without one the statement excludes nothing")
             uncertainties.append(
                 "record the limit of detection and its unit, then re-run "
                 "normalise_outcome; until then this row is not_tested, which is "
                 "weaker than the source's own statement and deliberately so")
+            outcome = OutcomeClass.NOT_TESTED
+        elif not math.isfinite(lod) or lod <= 0.0:
+            # A zero, negative, or non-finite limit claims infinite or undefined
+            # sensitivity -- "no product down to 0" excludes nothing -- so it is
+            # not a limit the negative can be stated at. Caught here as well as
+            # in the record schema so the row is demoted to not_tested before it
+            # is ever called confident or fed to a learning update.
+            blocked = ("the detection limit is not a positive, finite "
+                       "concentration, so it is not a limit the negative can be "
+                       "stated at; 'no product down to zero' excludes nothing")
+            uncertainties.append(
+                "record a positive, finite limit of detection and its unit")
             outcome = OutcomeClass.NOT_TESTED
         elif not detection.limit_unit:
             blocked = "the detection limit has no unit, so it is not a limit"

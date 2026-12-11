@@ -9,7 +9,7 @@
   // Citations to these artifacts are checked against results computed in this
   // browser during the current run, not against the published bundle. A page
   // registers a row only after computing it; the model can only name one.
-  const COMPUTED_ARTIFACTS = Object.freeze(['browser_calculation', 'engine_compute']);
+  const COMPUTED_ARTIFACTS = Object.freeze(['browser_calculation', 'engine_compute', 'browser_structure']);
   const MAX_COMPUTED_ROWS = 500, MAX_COMPUTED_FIELDS = 2000;
   const calculateSchema = {
     name: 'calculate', description: 'Compute a finite arithmetic expression locally; no code execution or network.',
@@ -63,8 +63,11 @@
     return parts.includes('percent') ? 'percent' : parts.includes('angstrom') ? 'angstrom' : parts.includes('degrees') ? 'degrees' : '';
   }
   // Why a computed field cannot back a number written with this unit; empty when it can.
+  // Fields of a calculation are unitless by construction; the engine and the
+  // structure view name the unit of every measured field.
+  const UNIT_CHECKED = Object.freeze(['engine_compute', 'browser_structure']);
   function unitProblem(artifact, field, unit) {
-    if (artifact !== 'engine_compute') return '';
+    if (!UNIT_CHECKED.includes(artifact)) return '';
     const wanted = proseUnit(unit), have = fieldUnit(field);
     if (wanted === have) return '';
     return `${field} is ${have ? UNIT_WORDS[have] : 'a count, fraction or score with no unit'}, so it cannot back a number written in ${unit}`

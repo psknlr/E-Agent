@@ -156,8 +156,9 @@
   }
 
   // `compute` ({ engine, catalog }) adds the compute agents to the registry the
-  // model is offered. Without it the registry is the stored-reference tools alone.
-  function referenceMetadata(bundle, compute) {
+  // model is offered, and `structures` (a structure loader) the 3D structure
+  // view. Without them the registry is the stored-reference tools alone.
+  function referenceMetadata(bundle, compute, structures) {
     if (!root.EAgentBrowserTools || typeof root.EAgentBrowserTools.create !== "function") throw new Error("The browser reference tools did not load. Reload the page.");
     let tools = root.EAgentBrowserTools.create(bundle);
     if (!tools || typeof tools.schemas !== "function" || typeof tools.toolNames !== "function" || typeof tools.execute !== "function" || typeof tools.inspect !== "function" || typeof tools.systemPrompt !== "string") throw new Error("The browser reference tool runtime is incompatible with this page.");
@@ -165,18 +166,29 @@
       if (!root.EAgentAgents || typeof root.EAgentAgents.compose !== "function") throw new Error("The agent registry did not load. Reload the page.");
       tools = root.EAgentAgents.compose({ tools, engine: compute.engine, catalog: compute.catalog });
     }
+    if (structures) {
+      if (!root.EAgentStructureTools || typeof root.EAgentStructureTools.compose !== "function") throw new Error("The structure view did not load. Reload the page.");
+      tools = root.EAgentStructureTools.compose({ tools, loader: structures });
+    }
     return { tools, metadata: { runtime_ready: true, tools: tools.toolNames(), schemas: tools.schemas(), execution: "browser" } };
   }
 
-  async function prepare({ signal } = {}) {
+  // A result is reported as soon as its tool returns, so the page can show it
+  // while the agent works. What the page does with it cannot stop the run.
+  function report(onResult, result, turn) {
+    if (typeof onResult !== "function") return;
+    try { onResult(result, { turn }); } catch (_) { /* A display failure is not a tool failure. */ }
+  }
+
+  async function prepare({ signal, structures } = {}) {
     checkSignal(signal);
-    if (referenceBundle) return referenceMetadata(referenceBundle).metadata;
+    if (referenceBundle) return referenceMetadata(referenceBundle, null, structures).metadata;
     const { response, text } = await readRequest("./reference-data.json", { method: "GET", headers: { Accept: "application/json" } }, { signal, limit: MAX_REFERENCE_BYTES, reference: true });
     if (!response.ok) throw new Error("The published reference bundle is unavailable (HTTP " + response.status + ").");
     let bundle;
     try { bundle = JSON.parse(text); } catch (_) { throw new Error("The published reference bundle is unreadable JSON."); }
     if (!object(bundle) || bundle.schema_version !== 1 || typeof bundle.system_prompt !== "string" || !bundle.system_prompt.trim() || typeof bundle.reference_digest !== "string" || typeof bundle.bundle_digest !== "string" || !/^[a-f0-9]{64}$/.test(bundle.reference_digest) || !/^[a-f0-9]{64}$/.test(bundle.bundle_digest) || !Array.isArray(bundle.schemas) || !object(bundle.results) || !object(bundle.citation_rows)) throw new Error("The published reference bundle has an unsupported schema.");
-    const { metadata } = referenceMetadata(bundle);
+    const { metadata } = referenceMetadata(bundle, null, structures);
     checkSignal(signal);
     referenceBundle = bundle;
     return metadata;
@@ -344,12 +356,16 @@
   const CHAT_CAVEAT = "The model used a browser port of E-Agent’s read-only reference tools and the published evidence bundle. No experiment was run and no reference data was changed. Review the evidence and tool trace.";
   // A caveat that says compute agents ran must only be shown when one did.
   const computeRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && turn.results.some((result) => result.executor === "browser-wasm"));
+  // Likewise a caveat that says a structure was downloaded and drawn.
+  const STRUCTURE_CAVEAT = " The structure view downloaded public coordinates from the RCSB PDB (files.rcsb.org), checked them against E-Agent’s SHA-256 pin where it has one, and read, drew and measured them in this browser; a reaction site it reports is rule-derived and not reviewed by a person.";
+  const structureDrawn = (results) => results.filter((result) => result.tool === "structure_view" && result.ok === true).length;
+  const structureRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && structureDrawn(turn.results) > 0);
 
-  async function local({ message, signal, compute } = {}) {
+  async function local({ message, signal, compute, structures, onResult } = {}) {
     checkSignal(signal);
     if (typeof message !== "string" || !message.trim() || message.length > 8000) throw new Error("Enter a nonempty question of up to 8000 characters.");
     await prepare({ signal });
-    const tools = referenceMetadata(referenceBundle, compute).tools;
+    const tools = referenceMetadata(referenceBundle, compute, structures).tools;
     if (typeof tools.plan !== "function") throw new Error("The browser reference tools cannot route questions. Reload the page.");
     const question = message.trim();
     const planned = tools.plan(question);
@@ -363,20 +379,24 @@
       checkSignal(signal);
       entry.results.push(result);
       transcript.tool_calls_made++;
+      report(onResult, result, 0);
     }
     const ran = transcript.tool_calls_made;
     const computed = entry.results.filter((result) => result.executor === "browser-wasm").length;
+    const drawn = structureDrawn(entry.results);
     if (computed) transcript.caveat += COMPUTE_LOCAL_CAVEAT;
-    const where = computed ? " in this browser (" + computed + " computed on this device by the project’s own Python code)" : " in this browser";
-    const answer = ran ? ["Ran " + ran + (computed ? " tool" : " stored-reference tool") + (ran === 1 ? "" : "s") + where + ". " + LOCAL_SUMMARY, ...planned.notes].join("\n\n") : planned.notes.join("\n");
+    if (drawn) transcript.caveat += STRUCTURE_CAVEAT;
+    const details = [computed ? computed + " computed on this device by the project’s own Python code" : "", drawn ? drawn + " drew a structure downloaded from the RCSB PDB" : ""].filter(Boolean);
+    const where = " in this browser" + (details.length ? " (" + details.join("; ") + ")" : "");
+    const answer = ran ? ["Ran " + ran + (computed || drawn ? " tool" : " stored-reference tool") + (ran === 1 ? "" : "s") + where + ". " + LOCAL_SUMMARY, ...planned.notes].join("\n\n") : planned.notes.join("\n");
     transcript.answer = answer;
     return { answer, notes: planned.notes, transcript, completion_verified: false, execution: "browser-local" };
   }
 
-  async function chat({ message, history = [], model_config, signal, onProgress, compute } = {}) {
+  async function chat({ message, history = [], model_config, signal, onProgress, onResult, compute, structures } = {}) {
     let config;
     let transcript = { question: "", provider: "", runs_remotely: true, execution: "browser", limits: { ...LIMITS }, tools_offered: [], turns: [], tool_calls_made: 0, stopped_because: "The agent did not complete.", answer: "", caveat: CHAT_CAVEAT };
-    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : ""); };
+    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : ""); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
@@ -401,7 +421,7 @@
       timer = setTimeout(() => controller.abort(new Error("The agent’s 180 s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
       progress("Reading the published reference bundle…");
       await prepare({ signal: controller.signal });
-      const tools = referenceMetadata(referenceBundle, compute).tools;
+      const tools = referenceMetadata(referenceBundle, compute, structures).tools;
       transcript.tools_offered = tools.toolNames();
       const system = tools.systemPrompt + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas());
       const messages = [{ role: "user", content: question }];
@@ -443,6 +463,7 @@
           catch (error) { result = { tool: call.interface, arguments: call.arguments, rationale: call.rationale, ok: false, refusal: error.message || String(error), truncated: false, elapsed_ms: 0 }; }
           entry.results.push(result);
           transcript.tool_calls_made++;
+          report(onResult, result, index);
           checkSignal(controller.signal);
           if (transcript.tool_calls_made >= LIMITS.max_calls_total) {
             transcript.stopped_because = "The total limit of " + LIMITS.max_calls_total + " tool calls was reached.";

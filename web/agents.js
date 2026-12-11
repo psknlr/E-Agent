@@ -241,7 +241,8 @@
   function registryView({referenceSchemas = [], catalog, engineReady = false}) {
     checkCatalog(catalog);
     const reference = referenceSchemas.map(schema => ({
-      name: schema.name, description: schema.description, kind: schema.name === 'calculate' ? 'calculator' : 'evidence',
+      name: schema.name, description: schema.description,
+      kind: schema.name === 'calculate' ? 'calculator' : schema.name === 'structure_view' ? 'structure' : 'evidence',
       runs: 'browser-js', available: true, wraps: '',
     }));
     const compute = catalog.agents.map(agent => ({

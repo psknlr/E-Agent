@@ -1,11 +1,13 @@
 """Export deterministic browser evidence by running the actual reference readers.
 
-Run this at build time; the published chat needs no Python process. Two files
-are written: the reference bundle (what the stored-evidence tools return) and
-the agent catalog (which compute agents exist, what each wraps, and where each
-of the ten pipeline interfaces can run). Both are generated from code, so the
-page cannot describe a capability the code does not have. --check refuses a
-stale checked-in copy of either without changing it.
+Run this at build time; the published chat needs no Python process. Three files
+are written: the reference bundle (what the stored-evidence tools return), the
+agent catalog (which compute agents exist, what each wraps, and where each of
+the ten pipeline interfaces can run) and the structure pins (where each audited
+coordinate file is fetched from, the SHA-256 it must hash to, and the reaction
+site its committed binding names). All are generated from code and committed
+data, so the page cannot describe a capability or a file the project does not
+have. --check refuses a stale checked-in copy of any of them without changing it.
 """
 
 from __future__ import annotations
@@ -123,6 +125,41 @@ def build_catalog() -> dict[str, Any]:
     return static_catalog()
 
 
+def build_structure_pins() -> dict[str, Any]:
+    """What the browser needs to fetch a pinned coordinate file, check it, and find its reaction site.
+
+    One entry per audited structure: the URL and SHA-256 from the coordinates
+    manifest (the files themselves are not committed), the workbook's scoring
+    chain and conformer, and the committed binding, which is rule-derived and
+    says that no person has reviewed it.
+    """
+    from urllib.parse import urlparse
+
+    from eagent.eval.kred_complexes import load_bindings
+    from eagent.eval.kred_coordinates import load_coordinates_manifest
+    from eagent.eval.kred_reference import default_reference_dir, load_reference_set
+
+    directory = default_reference_dir()
+    manifest = load_coordinates_manifest(directory)
+    bindings = load_bindings(directory)
+    entries: dict[str, Any] = {}
+    for entry in load_reference_set(directory).structures:
+        pin = manifest["files"][entry.pdb_id]
+        binding = bindings.get(entry.pdb_id)
+        entries[entry.pdb_id] = {
+            "url": pin["url"], "sha256": pin["sha256"], "bytes": pin["bytes"],
+            "retrieved_at": pin["retrieved_at"], "last_revision_date": pin["facts"].get("last_revision_date"),
+            "enzyme": entry.enzyme, "variant": entry.variant, "lineage": entry.lineage, "role": entry.role,
+            "resolution_A": entry.resolution_a, "scoring_chain": entry.scoring_chain,
+            "altlocs": list(entry.altlocs), "reaction_ligand_ccds": list(entry.reaction_ligand_ccds),
+            "selection_notes": entry.selection_notes,
+            "binding": binding.to_dict() if binding else None,
+        }
+    hosts = sorted({urlparse(item["url"]).hostname for item in entries.values()})
+    return {"schema_version": 1, "reference_version": manifest["version"], "hosts": hosts,
+            "licence": manifest["licence"], "note": manifest["note"], "entries": entries}
+
+
 def serialize(bundle: dict[str, Any]) -> str:
     return canonical(bundle) + "\n"
 
@@ -132,9 +169,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="verify the checked-in exports without writing")
     parser.add_argument("--out", type=Path, default=ROOT / "web" / "reference-data.json")
     parser.add_argument("--catalog-out", type=Path, default=ROOT / "web" / "agent-catalog.json")
+    parser.add_argument("--pins-out", type=Path, default=ROOT / "web" / "structure-pins.json")
     args = parser.parse_args(argv)
     exports = [("reference bundle", args.out, serialize(build_bundle())),
-               ("agent catalog", args.catalog_out, serialize(build_catalog()))]
+               ("agent catalog", args.catalog_out, serialize(build_catalog())),
+               ("structure pins", args.pins_out, serialize(build_structure_pins()))]
     if args.check:
         stale = [label for label, path, expected in exports
                  if not path.is_file() or path.read_text(encoding="utf-8") != expected]
@@ -142,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Browser {label} is stale; run scripts/build_browser_bundle.py", file=sys.stderr)
         if stale:
             return 1
-        print("Browser reference bundle and agent catalog match the actual code.")
+        print("Browser reference bundle, agent catalog and structure pins match the actual code.")
         return 0
     for label, path, expected in exports:
         path.parent.mkdir(parents=True, exist_ok=True)

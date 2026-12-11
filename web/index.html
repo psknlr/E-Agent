@@ -6,18 +6,22 @@
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0b1110" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#f3f5f2" media="(prefers-color-scheme: light)">
-  <meta name="description" content="Chat with E-Agent using your own model API as the controller. The agents run on your device: evidence lookups in JavaScript, scientific computation as the project's own Python on your CPU. Every tool call traceable, every missing measurement kept missing.">
+  <meta name="description" content="Chat with E-Agent using your own model API as the controller. The agents run on your device: evidence lookups in JavaScript, scientific computation as the project's own Python on your CPU, enzyme structures drawn and measured in 3D. Every tool call traceable, every missing measurement kept missing.">
   <title>E-Agent · Enzyme research instrument</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b1110'/%3E%3Cpath d='M20 44V20l12 7 12-7v24' fill='none' stroke='%2358d6a0' stroke-width='4.5' stroke-linejoin='round' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='27' r='3.4' fill='%23e7b45a'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./styles.css?v=20261011-engine1">
-  <script src="./endpoint.js?v=20261011-engine1" defer></script>
-  <script src="./reference-tools.js?v=20261011-engine1" defer></script>
-  <script src="./engine-install.js?v=20261011-engine1" defer></script>
-  <script src="./engine-client.js?v=20261011-engine1" defer></script>
-  <script src="./agents.js?v=20261011-engine1" defer></script>
-  <script src="./browser-agent.js?v=20261011-engine1" defer></script>
-  <script src="./compute-ui.js?v=20261011-engine1" defer></script>
-  <script src="./app.js?v=20261011-engine1" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=20261211-structure1">
+  <script src="./endpoint.js?v=20261211-structure1" defer></script>
+  <script src="./reference-tools.js?v=20261211-structure1" defer></script>
+  <script src="./engine-install.js?v=20261211-structure1" defer></script>
+  <script src="./engine-client.js?v=20261211-structure1" defer></script>
+  <script src="./agents.js?v=20261211-structure1" defer></script>
+  <script src="./structure.js?v=20261211-structure1" defer></script>
+  <script src="./structure-viewer.js?v=20261211-structure1" defer></script>
+  <script src="./structure-agent.js?v=20261211-structure1" defer></script>
+  <script src="./browser-agent.js?v=20261211-structure1" defer></script>
+  <script src="./compute-ui.js?v=20261211-structure1" defer></script>
+  <script src="./visuals.js?v=20261211-structure1" defer></script>
+  <script src="./app.js?v=20261211-structure1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#message">Skip to chat</a>
@@ -175,6 +179,30 @@
           <ul id="tools-list" class="tools-list"></ul>
         </section>
 
+        <section id="structures-panel" class="panel structures-panel" aria-labelledby="structures-title" hidden>
+          <details id="structures-details">
+            <summary class="panel-summary"><h2 id="structures-title" class="panel-title">Structures</h2><span class="summary-tag">3D · THIS DEVICE</span></summary>
+            <div class="details-body">
+              <form id="structure-open" class="structure-open">
+                <label for="structure-id">PDB ID</label>
+                <div class="inline-field">
+                  <input id="structure-id" type="text" maxlength="4" placeholder="6ZZO" autocomplete="off" spellcheck="false" aria-describedby="structure-help">
+                  <button class="ghost-button" type="submit">View in 3D</button>
+                </div>
+              </form>
+              <div class="field">
+                <span class="field-label">Audited entries</span>
+                <div id="structure-picks" class="sv-chip-row"></div>
+              </div>
+              <button id="structure-file-button" class="ghost-button" type="button">Open a file from this device…</button>
+              <input id="structure-file" type="file" accept=".cif,.mmcif,.pdb,.ent" hidden>
+              <label class="check"><input id="structure-downloads" type="checkbox" checked><span>Let agents download public structures from files.rcsb.org</span></label>
+              <p id="structure-help" class="field-help">Coordinates are read and drawn in this browser. A download sends the PDB ID and your IP address to the RCSB PDB, as any download does; audited entries are checked against E-Agent’s SHA-256 pins. A file you open stays on this device.</p>
+              <p id="structure-error" class="field-error" role="alert" hidden></p>
+            </div>
+          </details>
+        </section>
+
         <section id="device-panel" class="panel device-panel" aria-labelledby="device-title">
           <details id="device-details">
             <summary class="panel-summary"><h2 id="device-title" class="panel-title">This device</h2><span class="summary-tag">LOCAL ONLY</span></summary>
@@ -212,7 +240,7 @@
               <div class="welcome-kicker"><span class="tick"></span> THE ENZYME RESEARCH AGENT</div>
               <h1 id="welcome-title">From a reaction<br>to <em>evidence</em>.</h1>
               <p>Your model API is the controller: it reads the question and routes it to agents. The agents run on your device — evidence lookups in JavaScript, scientific computation as the project’s own Python on your CPU — and every call stays on the record.</p>
-              <p class="welcome-note">No API key yet, or the API unreachable? <strong>Run in browser</strong> routes a question to the same agents by keyword. No model, no network.</p>
+              <p class="welcome-note">No API key yet, or the API unreachable? <strong>Run in browser</strong> routes a question to the same agents by keyword. No model, and no network unless you ask to see a structure in 3D: that downloads it from the RCSB PDB.</p>
               <div class="principles">
                 <span><i aria-hidden="true"></i> Uncertainty stays visible</span>
                 <span><i aria-hidden="true"></i> Tool calls stay traceable</span>
@@ -289,22 +317,44 @@
             </button>
           </div>
 
+          <div class="starter-head compute-head"><h2>See it in 3D</h2><span>Drawn and measured in this browser</span></div>
+          <div class="starter-grid">
+            <button class="starter-card structure" type="button" data-prompt="Show 6ZZO in 3D. Focus on the reaction site and explain what its hydride-donor distance and approach angle do and do not tell us, naming the conformer.">
+              <span class="starter-index">04</span>
+              <strong>See a reaction site</strong>
+              <span class="starter-desc">6ZZO with its substrate and NAD⁺: the donor-to-carbonyl distance and angle, measured here and cited.</span>
+              <span class="starter-go" aria-hidden="true">↗</span>
+            </button>
+            <button class="starter-card structure" type="button" data-prompt="Show 6ZZP in 3D in conformer B, then in conformer A. How do the reaction-site geometry and the pocket residues differ between the two conformers?">
+              <span class="starter-index">05</span>
+              <strong>Compare two conformers</strong>
+              <span class="starter-desc">6ZZP’s alternate locations, one at a time, never mixed.</span>
+              <span class="starter-go" aria-hidden="true">↗</span>
+            </button>
+            <button class="starter-card structure" type="button" data-prompt="Show 1IPF in 3D and list the residues within 4.5 Å of its substrate. Which could plausibly matter for catalysis, and what can a single crystal structure not tell us?">
+              <span class="starter-index">06</span>
+              <strong>Look around a pocket</strong>
+              <span class="starter-desc">1IPF’s substrate and every residue within 4.5 Å, linked to the view.</span>
+              <span class="starter-go" aria-hidden="true">↗</span>
+            </button>
+          </div>
+
           <div class="starter-head compute-head"><h2>Compute on this device</h2><span>Start the compute engine first</span></div>
           <div class="starter-grid">
             <button class="starter-card compute" type="button" data-prompt="Align MKTAYIAKQRQISFVKSHFSRQ with MKTAYLAKQRQVSFVKSHFSRQ and report the identity over aligned columns, the coverage and the gaps.">
-              <span class="starter-index">04</span>
+              <span class="starter-index">07</span>
               <strong>Align two sequences</strong>
               <span class="starter-desc">The project’s own aligner runs on your CPU; each number it reports is cited to the result.</span>
               <span class="starter-go" aria-hidden="true">↗</span>
             </button>
             <button class="starter-card compute" type="button" data-prompt="Seven of twenty docking poses were catalytically productive. Give the 95% Wilson interval for that proportion and say what it does and does not tell me.">
-              <span class="starter-index">05</span>
+              <span class="starter-index">08</span>
               <strong>Put an interval on a fraction</strong>
               <span class="starter-desc">Wilson interval for 7 of 20 poses, honest about what it leaves out.</span>
               <span class="starter-go" aria-hidden="true">↗</span>
             </button>
             <button class="starter-card compute" type="button" data-prompt="Run the pilot task KRED_PILOT_001 through the pipeline on this device. Which steps ran, where does it stop, and which human decision is it waiting on?">
-              <span class="starter-index">06</span>
+              <span class="starter-index">09</span>
               <strong>Run the pipeline here</strong>
               <span class="starter-desc">The project’s own controller, in your browser. It stops at the first decision only a named person can make.</span>
               <span class="starter-go" aria-hidden="true">↗</span>

@@ -111,3 +111,42 @@ def test_check_rejects_a_stale_agent_catalog_without_modifying_it(tmp_path):
     assert result.returncode == 1
     assert "agent catalog is stale" in result.stderr
     assert stale.read_text() == '{"stale":true}\n'
+
+
+def test_checked_in_structure_pins_are_current_and_carry_the_manifest_digests():
+    from eagent.eval.kred_complexes import load_bindings
+    from eagent.eval.kred_coordinates import load_coordinates_manifest
+    from eagent.eval.kred_reference import default_reference_dir, load_reference_set
+
+    path = ROOT / "web" / "structure-pins.json"
+    pins = json.loads(path.read_text())
+    assert builder.serialize(builder.build_structure_pins()) == path.read_text()
+    assert pins["schema_version"] == 1
+    # The page downloads from one host only, and the pins say which.
+    assert pins["hosts"] == ["files.rcsb.org"]
+    directory = default_reference_dir()
+    manifest = load_coordinates_manifest(directory)
+    bindings = load_bindings(directory)
+    assert sorted(pins["entries"]) == sorted(entry.pdb_id for entry in load_reference_set(directory).structures)
+    for pdb_id, entry in pins["entries"].items():
+        pinned = manifest["files"][pdb_id]
+        assert (entry["url"], entry["sha256"], entry["bytes"]) == (pinned["url"], pinned["sha256"], pinned["bytes"])
+        assert entry["url"] == f"https://files.rcsb.org/download/{pdb_id}.cif"
+        binding = bindings.get(pdb_id)
+        assert entry["binding"] == (binding.to_dict() if binding else None)
+        # The page says a reaction site is rule-derived and unreviewed because the pin does.
+        if entry["binding"]:
+            assert entry["binding"]["review_status"] == "rule_derived_unreviewed"
+
+
+def test_check_rejects_stale_structure_pins_without_modifying_them(tmp_path):
+    stale = tmp_path / "stale-pins.json"
+    current = json.loads((ROOT / "web" / "structure-pins.json").read_text())
+    current["entries"]["6ZZO"]["sha256"] = "0" * 64
+    stale.write_text(builder.serialize(current))
+    before = stale.read_text()
+    result = subprocess.run([sys.executable, str(ROOT / "scripts" / "build_browser_bundle.py"),
+                             "--check", "--pins-out", str(stale)], capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "structure pins is stale" in result.stderr
+    assert stale.read_text() == before

@@ -5,7 +5,8 @@ Open **[E-Agent chat](https://psknlr.github.io/E-Agent/)**.
 The default **Browser + API** mode runs a bounded agent loop in your browser.
 Your selected model is the **controller**: it chooses which agents to call. The
 agents run on your device. The browser queries the curated enzyme reference data,
-performs arithmetic and, once you start the optional **compute engine**, runs the
+performs arithmetic, shows PDB structures in 3D (measured where they are drawn)
+and, once you start the optional **compute engine**, runs the
 project's own Python (compiled to WebAssembly, on your CPU) for sequence
 alignment, intervals, geometry, variant checks, task gate reports and a run
 of the project's own controller. The chat
@@ -59,8 +60,8 @@ Arithmetic is performed by a bounded expression parser, not by executing model
 code. Model numbers are checked against tool citations, including numbers from
 compute agents, which are checked against the exact result that computed them
 and in the unit that result gives (a fraction cannot be quoted as a percentage).
-This mode supports reference queries, arithmetic and the compute agents;
-sequence search, structure prediction, docking, the full pipeline and
+This mode supports reference queries, arithmetic, 3D structure views and the
+compute agents; sequence search, structure prediction, docking, the full pipeline and
 experimental approvals remain in the CLI. The page shows which of the pipeline's
 ten steps can run in a browser (five, two partly, three not) from the project's
 own status table.
@@ -86,6 +87,73 @@ build computed natively. When it reads **RUNNING**:
 
 If the site has no engine, the browser has no WebAssembly or workers, or the
 engine does not match the page, the card says so and the page works as before.
+
+## See a structure in 3D
+
+Ask to see an entry (“Show 6ZZO in 3D”, “Show the pocket around B/AAE302 in
+6ZZO”, “Show 6ZZP in 3D, conformer B”) and the answer carries an interactive
+view of it, drawn in this browser (WebGL, or a slower 2D fallback). Beside the
+view are the reaction site, the pocket, the measurements, the sequence and the
+entry's notes. A model calls the view as the `structure_view` tool whenever seeing
+the structure would help its answer, and the view appears while the run is still
+going; **Run in browser** opens one when the question asks to see a structure and
+names its PDB ID. The **Structures** panel in the sidebar opens an entry by ID,
+from the list of audited entries, or from a file on your device. What you open
+there is labelled *opened by you* and is not part of the conversation a model
+sees.
+
+What happens, and what is promised:
+
+- **One download, only when a view is shown.** The page fetches
+  `https://files.rcsb.org/download/<ID>.cif` (no cookies, no referrer, no
+  redirects, at most 48 MB). The request carries the PDB ID and nothing else
+  from the conversation. A structure already loaded in the tab is reused. The
+  panel's *Let agents download public structures from files.rcsb.org* switch
+  stops a model or the router from downloading. With it off, a refused view
+  offers a button, so a download happens only when you press it.
+- **Audited entries are checked.** The 19 KRED entries are checked against the
+  SHA-256 pinned in the coordinate manifest (`web/structure-pins.json`, exported
+  by `scripts/build_browser_bundle.py`). The card shows **PIN VERIFIED**,
+  **DIFFERS FROM PIN**, **NOT AUDITED**, **NOT CHECKED** (the pins did not load)
+  or **FILE ON THIS DEVICE**. The RCSB revises entries, so a file that differs
+  from its pin is not the audited file, and the audited reaction site is not
+  applied to it.
+- **The reaction site is measured, not judged.** For a verified entry, the
+  committed binding gives the C4N-to-carbonyl-carbon distance and the approach
+  angle. The distance is a heavy-atom separation, not the path of the hydride.
+  The angle is shown beside the Bürgi–Dunitz small-molecule expectation of
+  105–107°, and is never called good or bad against it. The binding is
+  rule-derived and has not been reviewed by a person, and the card says so.
+- **Conformers are explicit.** A residue with alternate locations is measured
+  only in a named conformer, applied to the whole model, as
+  `kred_complexes.select_conformer` does. Without one, its distances are
+  withheld. The conformer menu redraws and re-measures the view; the card then
+  says that those numbers are not the ones in the answer.
+- **Every number is citable and checked.** A model cites a value from the view
+  as `[cite artifact=browser_structure sha256=… row=… field=… method=read]`. The
+  numeric guard checks the number against that exact result and in its unit:
+  an `_angstrom` field backs Å, a `_degrees` field backs °. The reader is a port
+  of `structure_io.py`, and tests compare the two atom by atom and measurement by
+  measurement.
+
+**Using the view:**
+
+- **Moving it.** Drag to rotate; click the view, then scroll to zoom.
+- **Measuring.** Click two, three or four atoms for a distance, an angle or a
+  dihedral. These are marked *yours* and are never part of an answer.
+- **Residues in the answer.** A residue named in an answer (`Tyr161`,
+  `B/SER148`) becomes a link that turns the view to it, but only if that residue
+  is in the structure.
+- **Colours.** Colour by chain (three hues in a fixed order, then grey for
+  *other*), by secondary structure, by B-factor (or by pLDDT when the file says
+  its B-factor column holds it), or keep it neutral. The key always says which,
+  and labels name what colour alone would not.
+- **Keeping a picture.** **PNG** saves the view with its labels.
+- **Several views.** At most three views are live at once. An older one keeps a
+  still picture and resumes on a click.
+
+What it is not: the view draws deposited coordinates. It does not predict or
+dock. It fetches nothing from the AlphaFold DB, and it draws no hydrogens.
 
 ## When the page says it could not reach your API
 
@@ -124,9 +192,11 @@ the completed URL.
 ## Run in browser: compute without a model
 
 **Run in browser**, beside Send, answers from the stored reference tools
-**without any model, API key or network request** (after the evidence bundle has
-loaded), so it works when the API cannot be reached. After a failed model
-request the failure notice offers the same action for the same question.
+**without any model or API key** (after the evidence bundle has loaded), so it
+works when the API cannot be reached. It makes no network request, unless the
+question asks to see a structure in 3D: that one download is described in
+[See a structure in 3D](#see-a-structure-in-3d). After a failed model request
+the failure notice offers the same action for the same question.
 
 It is a lookup, not a language model. It matches ids and words in the question to
 the same read-only tools a model is offered, runs them in this browser, and shows
@@ -143,6 +213,7 @@ It understands:
 | independence of the sets | `how independent are the orthologs?` | `activity_independence_groups`, `reference_summary` |
 | the verdicts | `audit verdict`, `overview`, `are the numbers verified?` | `audit_verdict`, `reference_summary`, `source_verification` |
 | arithmetic | `calculate (2.5 + 3.5) * 4` | `calculate` |
+| a structure in 3D | `show 6ZZO in 3D`, `show 6ZZP in 3D, conformer B` | `structure_view` |
 | two sequences (capital one-letter codes, 8 or more residues) | `align MKTAYIAKQR with MKTAYLAKQR` | `align_sequences` (compute) |
 | a sequence distance | `hamming distance between …` | `sequence_distance` (compute) |
 | substitutions on a sequence | `check K2A and Y9F on MKTAYIAKQR` | `variant_check` (compute) |

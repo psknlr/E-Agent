@@ -414,6 +414,15 @@ def audit_grouping(sequences: Mapping[str, str],
     cross = set(_cross_fold_pairs(sequences, fold_of))
     admitted: dict[Pair, list[str]] = {}
     per_screen: dict[str, set[Pair]] = {}
+    screen_names = [s.name for s in screens]
+    if len(set(screen_names)) != len(screen_names):
+        # per_screen is keyed by name; two screens sharing one would overwrite
+        # each other's row and report the wrong per-screen counts. Refuse rather
+        # than silently mis-attribute which screen admitted what.
+        dup = next(n for n in screen_names if screen_names.count(n) > 1)
+        raise GroupingAuditError(
+            f"two screens share the name {dup!r}; screen names must be unique so "
+            f"each screen's admitted/breach counts are attributed correctly")
     for screen in screens:
         chosen = set(screen.select(sequences, fold_of))
         stray = chosen - cross

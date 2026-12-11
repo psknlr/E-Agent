@@ -542,8 +542,17 @@ def _element_from_pdb_name(raw_name_field: str) -> str:
     if not stripped:
         raise StructureParseError("atom record has an empty atom name field")
     # Column 13 occupied by a letter and the first two characters form a known
-    # two-letter symbol -> that symbol.
-    if padded[0] not in " " and head.isalpha() and head in TWO_LETTER_ELEMENTS:
+    # two-letter symbol -> that symbol, but only when column 16 is blank. A
+    # two-letter element fills at most three columns (``"ZN  "``, the numbered
+    # metal ``"FE1 "``); a fourth non-blank character marks a four-character
+    # hydrogen whose name merely begins with those letters -- ``"HG21"`` is a
+    # valine gamma hydrogen, not mercury, and ``"HO12"`` a hydrogen, not
+    # holmium. Such a name must fall through to the element-letter rule below
+    # and resolve to ``H``, exactly as the non-colliding ``"HD11"`` already
+    # does; accepting the symbol here would fabricate a heavy metal and set
+    # ``is_heavy``, the confident wrong answer this module exists to refuse.
+    if (padded[0] not in " " and padded[3] == " "
+            and head.isalpha() and head in TWO_LETTER_ELEMENTS):
         return head
     # Hydrogens are often named 1HB, 2HG1 ... with a leading count digit.
     for ch in stripped:

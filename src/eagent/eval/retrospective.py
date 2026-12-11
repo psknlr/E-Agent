@@ -1313,6 +1313,12 @@ def run_sdr_suite(data_dir: str | Path, protocol: BenchmarkProtocol | None = Non
                                determinant_rules=rules, alignment=alignment,
                                alignment_kernel=alignment_kernel)
         report.dataset_md5 = dict(dataset.file_md5)
+        # run_benchmark sealed the digest with dataset_md5 still empty; set it
+        # here so every report this helper returns certifies its own content.
+        # The grouped report is re-sealed again below, after its grouping-audit
+        # and definiteness fields are added.
+        report.digest = sha256_obj({k: v for k, v in report.to_dict().items()
+                                    if k != "digest"})
         return report
 
     grouped = run(protocol)

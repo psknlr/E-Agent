@@ -606,8 +606,16 @@ def greedy_submodular_select(
                 id_of=id_of,
             ) if lambda_weight > 0 else 0.0
             score = util(item) + lambda_weight * gain
-            # Deterministic argmax: higher score wins, then smallest id.
-            key = (-score, id_of(item))
+            # Deterministic argmax: higher score wins, then smallest id. The
+            # score is quantised before the id tie-break so that two candidates
+            # whose scores are mathematically equal -- ordinal-rank utilities and
+            # facility-location gains tie constantly, as the docstring says --
+            # are separated by id and not by the last bit of floating-point
+            # summation order. Without the quantisation a 1-ULP difference
+            # (which flips with the order the pool was passed in) is compared
+            # ahead of the id, silently overriding the documented smallest-id
+            # rule and making the batch irreproducible under reordering.
+            key = (-round(score, 12), id_of(item))
             if best_score is None or key < best_score:
                 best_score = key
                 best_item = item
@@ -1116,8 +1124,8 @@ def compose_batch(
             f"every feasibility gate; {len(undecided)} had an undecided gate and were "
             f"not spent on (deciding those gates is the cheapest way to lengthen this "
             f"batch); {len(rejected)} failed a gate or carry an input defect.",
-            f"quota refusals: {len(ledger.rejected_family)} by family cap, "
-            f"{len(ledger.rejected_cluster)} by cluster cap.",
+            f"quota refusals: {len(set(ledger.rejected_family))} by family cap, "
+            f"{len(set(ledger.rejected_cluster))} by cluster cap.",
             f"uncertainty-probe pool held {len(probe_pool)} gate-passing candidate(s).",
         ]
         if unfilled_note:

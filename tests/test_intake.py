@@ -515,6 +515,20 @@ class TestNegativesNeedALimit(unittest.TestCase):
         self.assertFalse(n.is_storable)
         self.assertIn("unit", n.blocked_reason or "")
 
+    def test_negative_with_a_nonpositive_or_nonfinite_limit_is_blocked(self) -> None:
+        # A zero, negative, or non-finite limit claims infinite or undefined
+        # sensitivity -- "no product down to 0" excludes nothing -- so the row
+        # is demoted to not_tested before it can be called confident or fed to
+        # a learning update.
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            n = normalise_outcome("no product detected",
+                                  detection=Detection(method="chiral GC-MS",
+                                                      limit_of_detection=bad,
+                                                      limit_unit="uM"))
+            self.assertIs(n.outcome, OutcomeClass.NOT_TESTED, msg=repr(bad))
+            self.assertFalse(n.is_storable, msg=repr(bad))
+            self.assertIn("positive, finite", n.blocked_reason or "")
+
     def test_negative_with_a_full_detection_is_accepted(self) -> None:
         n = normalise_outcome(
             "no product detected",
@@ -529,6 +543,17 @@ class TestNegativesNeedALimit(unittest.TestCase):
         with self.assertRaises(Exception):
             _record(outcome=OutcomeClass.NO_TARGET_PRODUCT_DETECTED,
                     detection=Detection(method="GC-MS"))
+
+    def test_the_record_model_refuses_a_nonpositive_or_nonfinite_limit(self) -> None:
+        """Defence in depth: a zero, negative, or non-finite limit is not a
+        concentration a negative can be stated at, so the schema refuses it as
+        it refuses a missing one."""
+        for bad in (0.0, -0.5, float("nan"), float("inf")):
+            with self.assertRaises(Exception, msg=repr(bad)):
+                _record(outcome=OutcomeClass.NO_TARGET_PRODUCT_DETECTED,
+                        detection=Detection(method="chiral GC-MS",
+                                            limit_of_detection=bad,
+                                            limit_unit="uM"))
 
     def test_positive_without_product_identification_is_blocked(self) -> None:
         n = normalise_outcome("activity detected",

@@ -1029,7 +1029,16 @@ def _axis_catalytic_geometry(candidate: Candidate, min_valid_poses: int) -> Scor
     if not passing:
         return _dim(
             name,
-            ConfidenceLevel.STRONG if well_sampled else ConfidenceLevel.WEAK,
+            # A negative result -- no pose passes -- is value 0.0 on this
+            # higher-is-better axis, so it takes the lowest level, exactly as a
+            # *passing* pose with a zero independent fraction does below.
+            # Marking it STRONG would rank a geometrically refuted candidate
+            # above a partly-satisfying one, because lexicographic_rank keys on
+            # the level before the value, and would disagree with dominates(),
+            # which keys on the value. The strength of a well-sampled negative
+            # belongs in the basis text and the 0.0 value, not in a level that
+            # every consumer reads as support for the candidate working.
+            ConfidenceLevel.WEAK,
             f"no pose satisfied the template's gating constraints over "
             f"{len(decided)} decided pose(s). This is a negative geometric result "
             f"at the sampling depth achieved"

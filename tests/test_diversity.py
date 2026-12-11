@@ -227,6 +227,38 @@ class TestGreedySelection(unittest.TestCase):
             list(reversed(self.items)), 3, lambda _c: 0.0, self.distance)]
         self.assertEqual(first, second)
 
+    def test_an_exact_score_tie_resolves_to_the_smallest_id_in_any_order(self) -> None:
+        # Two candidates can have mathematically equal facility-location gains
+        # (rational similarities summing to the same value). Floating-point
+        # summation leaves a 1-ULP residue whose sign depends on the order the
+        # pool was passed in; quantising the score before the id tie-break keeps
+        # the documented "smallest id wins" true, so the pick does not flip
+        # under reordering. Here c0 and c2 both have gain exactly 2.5, so c0
+        # (the smaller id) must win in both directions.
+        class _It:
+            def __init__(self, cid: str) -> None:
+                self.candidate_id = cid
+
+        ids = ["c0", "c1", "c2", "c3"]
+        pairs = {("c0", "c1"): 2 / 3, ("c0", "c2"): 0.5, ("c0", "c3"): 1 / 3,
+                 ("c1", "c2"): 1 / 3, ("c1", "c3"): 2 / 3, ("c2", "c3"): 2 / 3}
+        table: dict = {}
+        for (x, y), v in pairs.items():
+            table[(x, y)] = v
+            table[(y, x)] = v
+        for i in ids:
+            table[(i, i)] = 0.0
+
+        def distance(a: "_It", b: "_It") -> float:
+            return table[(a.candidate_id, b.candidate_id)]
+
+        items = [_It(c) for c in ids]
+        forward = greedy_submodular_select(items, 1, lambda _c: 0.0, distance, 1.0)
+        reverse = greedy_submodular_select(
+            list(reversed(items)), 1, lambda _c: 0.0, distance, 1.0)
+        self.assertEqual([c.candidate_id for c in forward], ["c0"])
+        self.assertEqual([c.candidate_id for c in reverse], ["c0"])
+
     def test_pool_smaller_than_k_returns_the_pool_without_padding(self) -> None:
         chosen = greedy_submodular_select(
             self.items[:2], 10, lambda _c: 0.0, self.distance)
@@ -387,6 +419,24 @@ class TestComposeBatch(unittest.TestCase):
         self.assertIn("failed a gate", plan.shortfall_reason)
         selected = {m.candidate_id for m in plan.members}
         self.assertFalse(any(cid.startswith("bad") for cid in selected))
+
+    def test_family_cap_refusals_are_counted_once_per_candidate(self) -> None:
+        # Six SDR candidates, cap 2: four are refused by the family cap. Each is
+        # re-presented in later role stages, so a per-stage tally would count
+        # them 3 times (12). The shortfall line must report the four distinct
+        # candidates the cap actually turned away.
+        import re
+        pool = self.pool(6)   # all family "SDR" by default
+        plan = compose_batch(pool, self.budget(12), self.targets(6, 3, 3),
+                             {"SDR": 2})
+        self.assertEqual(plan.n_candidates, 2)
+        self.assertIsNotNone(plan.shortfall_reason)
+        assert plan.shortfall_reason is not None
+        match = re.search(r"quota refusals: (\d+) by family cap",
+                          plan.shortfall_reason)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(int(match.group(1)), 4)
 
     def test_undecided_gates_are_counted_separately_from_rejections(self) -> None:
         pool = self.pool(2)

@@ -276,6 +276,20 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(result.unresolved.reason_code,
                          "negative_without_detection_limit")
 
+    def test_negative_with_a_nonpositive_limit_is_held_unresolved(self):
+        # A reported limit of 0 or a negative is not a concentration the
+        # negative can be stated at, so it is dropped like a missing limit and
+        # the group is held unresolved rather than recorded as a measured
+        # negative at a physically meaningless sensitivity.
+        for bad in ("0", "-5"):
+            result = self._classify(
+                negative_rows(limit_of_detection=bad, limit_unit="uM",
+                              peak_area_target_enantiomer="0",
+                              peak_area_opposite_enantiomer="0"))
+            self.assertIsNone(result.outcome, bad)
+            self.assertEqual(result.unresolved.reason_code,
+                             "negative_without_detection_limit")
+
     def test_negative_falls_back_to_the_pre_registered_limit(self):
         result = self._classify(
             negative_rows(limit_of_detection="", limit_unit="",

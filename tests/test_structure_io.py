@@ -20,6 +20,7 @@ from eagent.science.structure_io import (
     Structure,
     StructureParseError,
     StructureWriteError,
+    _element_from_pdb_name,
     read_mmcif,
     read_pdb,
     read_structure,
@@ -166,6 +167,30 @@ class TestPdbReading(unittest.TestCase):
         self.assertEqual(ca[0].element, "C")
         self.assertFalse(ca[0].element_inferred)
         self.assertTrue(any("elements:" in n for n in self.s.quality_notes()))
+
+    def test_four_char_hydrogen_name_is_not_read_as_a_two_letter_metal(self) -> None:
+        # HG21 (a valine gamma hydrogen) and HO12 begin with the mercury and
+        # holmium symbols; the only thing separating a real two-letter element
+        # in the name field ("FE1 ", column 16 blank) from a four-character
+        # hydrogen ("HG21", column 16 filled) is that fourth column. Reading the
+        # metal would fabricate a heavy atom -- the confident wrong answer the
+        # reader exists to refuse -- so these must resolve to hydrogen, exactly
+        # as the non-colliding "HD11" already does.
+        for hydrogen in ("HG21", "HG11", "HG12", "HG13", "HG22", "HG23", "HO12"):
+            self.assertEqual(_element_from_pdb_name(hydrogen), "H", hydrogen)
+        for name, want in (("ZN  ", "ZN"), ("FE  ", "FE"), ("FE1 ", "FE"),
+                           ("CA  ", "CA"), ("HG  ", "HG")):
+            self.assertEqual(_element_from_pdb_name(name), want, name)
+        self.assertEqual(_element_from_pdb_name(" HG "), "H")   # Cys thiol H
+        self.assertEqual(_element_from_pdb_name(" CA "), "C")   # C-alpha
+
+    def test_read_pdb_does_not_fabricate_a_metal_from_a_hydrogen(self) -> None:
+        line = ("ATOM     20 HG21 VAL A  12      17.350   6.600  -3.950"
+                "  1.00 21.00")
+        atom = read_pdb(line + "\n").atoms()[0]
+        self.assertEqual(atom.element, "H")
+        self.assertFalse(atom.is_heavy)
+        self.assertTrue(atom.element_inferred)
 
     def test_missing_occupancy_is_none_not_one(self) -> None:
         water = self.s.select(resname="HOH")

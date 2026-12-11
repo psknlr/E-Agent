@@ -904,8 +904,22 @@ class EnzymeSubstrateModel:
                 f"probability")
             return
         groups = [e.group or e.example_id for e in head.examples]
-        folds = grouped_folds(groups, min(self.calibration_folds,
-                                          len({*groups})), self.seed)
+        n_clusters = len({*groups})
+        if n_clusters < 2:
+            # A grouped cross-validation needs at least two leakage clusters:
+            # with one, there is no held-out cluster to score on. This is a
+            # legitimate, honest input (every training sequence near-identical),
+            # so it joins the other "cannot calibrate" branches and refuses
+            # gracefully -- it must not raise, which would crash the public
+            # constructor and (being a ValueError, not EnzymeSubstrateError)
+            # slip past the benchmark's per-fold guard.
+            head.calibration_note = (
+                f"all {len(head.examples)} calibration example(s) fall in a "
+                f"single leakage group, so there is no held-out cluster to "
+                f"cross-validate on; this head ranks but reports no probability")
+            return
+        folds = grouped_folds(groups, min(self.calibration_folds, n_clusters),
+                              self.seed)
         oof: list[float | None] = [None] * len(head.examples)
         for k in range(max(folds) + 1):
             test_idx = [i for i, f in enumerate(folds) if f == k]

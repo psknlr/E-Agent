@@ -104,9 +104,10 @@
       const state = {
         mode: shown.focus.length ? 'focus' : 'whole', scheme: null, conformer: V.drawnConformer(structure, value.conformer),
         chosen: value.conformer, value, viewer: null, measurements: [], selection: null, seeded: false, parked: false, used: ++clock,
-        destroyed: false, chain: null,
+        destroyed: false, chain: null, aside: [],
       };
-      const seeds = ((view && view.measurements) || []).map(atoms => ({atoms, origin: 'agent'}));
+      // What the tool measured, by the atoms it measured them on.
+      const seeds = ((view && view.measurements) || []).map(atoms => ({atoms, origin: 'agent', toolAtoms: atoms}));
 
       const root = make('section', 'sv-card');
       root.setAttribute('aria-label', `3D structure ${record.id}`);
@@ -127,7 +128,9 @@
       toolbar.setAttribute('role', 'toolbar');
       toolbar.setAttribute('aria-label', `View controls for ${record.id}`);
       const segment = make('div', 'sv-segment');
-      const focusName = value.reaction_site && value.reaction_site.hydride_donor ? 'Reaction site' : value.focus ? `Around ${value.focus.residue}` : '';
+      // "Reaction site" only when the view is centred there; a focus asked for
+      // elsewhere is named for itself.
+      const focusName = shown.centerAtoms.length && value.reaction_site && value.reaction_site.hydride_donor ? 'Reaction site' : value.focus ? `Around ${value.focus.residue}` : '';
       const focusButton = button('sv-seg', focusName || 'Focus', () => setMode('focus'));
       const wholeButton = button('sv-seg', 'Whole structure', () => setMode('whole'));
       if (focusName) segment.append(focusButton);
@@ -258,15 +261,27 @@
       function renderMeasures() {
         measures.textContent = '';
         measures.append(make('h4', '', 'Measurements'));
-        if (!state.measurements.length) measures.append(make('p', 'sv-empty', 'None yet. Click two atoms for a distance, three for an angle, four for a dihedral.'));
+        if (!state.measurements.length && !state.aside.length) measures.append(make('p', 'sv-empty', 'None yet. Click two atoms for a distance, three for an angle, four for a dihedral.'));
         const list = make('ul', 'sv-measure-list');
         for (const m of state.measurements) {
-          const item = make('li', `sv-measure ${m.origin}`);
-          item.append(make('span', 'sv-measure-value', m.precise), make('span', 'sv-measure-atoms', m.labels.join(' · ')),
+          const tag = m.origin === 'user' ? 'yours' : m.recomputed ? 'recomputed' : 'tool';
+          const item = make('li', `sv-measure ${m.origin}${m.recomputed ? ' recomputed' : ''}`);
+          item.append(make('span', 'sv-measure-value', m.precise), make('span', 'sv-measure-atoms', m.labels.join(' · ')), make('span', 'sv-measure-origin', tag));
+          list.append(item);
+        }
+        // Measurements that cannot be made in the conformer drawn now are listed
+        // with the reason, not dropped: they come back with their conformer.
+        for (const m of state.aside) {
+          const item = make('li', `sv-measure ${m.origin} aside`);
+          item.append(make('span', 'sv-measure-value', 'not shown'), make('span', 'sv-measure-atoms', `${m.labels.join(' · ')}: ${m.reason}`),
             make('span', 'sv-measure-origin', m.origin === 'user' ? 'yours' : 'tool'));
           list.append(item);
         }
-        if (state.measurements.length) measures.append(list);
+        if (state.measurements.length || state.aside.length) measures.append(list);
+        if (state.measurements.some(m => m.recomputed)) {
+          const own = value.conformer ? `conformer ${value.conformer}` : 'no chosen conformer';
+          measures.append(make('p', 'sv-caveat', `Measurements marked “recomputed” are the tool's, made again here in conformer ${state.conformer}; ${cite ? `the numbers the tool returned for the answer are for ${own}` : `the tool made them in ${own}`}.`));
+        }
         const pending = make('div', 'sv-selection');
         pending.hidden = !state.selection || !state.selection.atoms.length;
         if (state.selection && state.selection.atoms.length) {
@@ -426,10 +441,12 @@
       function viewerOptions() {
         const focusing = state.mode === 'focus' && shown.focus.length;
         return {
-          structure, conformer: state.conformer, scheme: state.scheme || undefined,
+          structure, conformer: state.chosen, scheme: state.scheme || undefined,
           focus: focusing ? shown.focus : [], roles: focusing ? shown.roles : {}, centerAtoms: focusing ? shown.centerAtoms : [],
-          onMeasure: (list, error) => {
-            state.measurements = list.map(m => ({atoms: m.atoms.slice(), labels: m.labels.slice(), text: m.text, precise: m.precise || m.text, origin: m.origin, conformer: m.conformer}));
+          onMeasure: (list, error, aside) => {
+            state.measurements = list.map(m => ({atoms: m.atoms.slice(), labels: m.labels.slice(), text: m.text, precise: m.precise || m.text, origin: m.origin,
+              conformer: m.conformer, toolAtoms: m.toolAtoms ? m.toolAtoms.slice() : undefined, recomputed: Boolean(m.recomputed)}));
+            state.aside = (aside || []).map(m => ({atoms: m.atoms.slice(), toolAtoms: m.toolAtoms ? m.toolAtoms.slice() : undefined, origin: m.origin, labels: m.labels.slice(), reason: m.reason}));
             renderMeasures();
             if (error) setHint(`Not measured: ${error}`);
           },
@@ -460,7 +477,9 @@
         }
         liveViews.add(api);
         state.parked = false;
-        const replay = state.seeded ? state.measurements.map(m => ({atoms: m.atoms, origin: m.origin})) : seeds;
+        // Replayed from their source atoms: the viewer makes each in the conformer
+        // drawn now, which may have changed while this view was parked.
+        const replay = state.seeded ? [...state.measurements, ...state.aside].map(m => ({atoms: m.atoms, origin: m.origin, toolAtoms: m.toolAtoms})) : seeds;
         state.seeded = true;
         const seen = new Set();
         const unique = replay.filter(m => {
@@ -515,7 +534,10 @@
         delete again.measure;
         if (letter) again.conformer = letter; else delete again.conformer;
         try { state.value = Object.assign({}, T.summarize(record, again).value, {source: value.source}); } catch (error) { setHint(error.message); }
-        if (state.viewer) state.viewer.setConformer(state.conformer);
+        // A parked view resumes in the new conformer, so its measurements are
+        // made again there rather than listed with the old conformer's numbers.
+        if (state.viewer) state.viewer.setConformer(letter);
+        else if (state.parked) start();
         renderGeometry();
         renderPocket();
         renderLegend();
@@ -740,13 +762,20 @@
           if (/^[0-9][A-Z0-9]{3}$/.test(id) && ['downloads_off', 'network', 'cancelled'].includes(result.refusal_kind)) consentButton(id, notice);
           return;
         }
+        if (result.truncated) { ensure(); box.append(make('p', 'run-notice', `The result for ${id} was cut short to fit the agent loop, so it is not drawn.`)); return; }
         const cite = result.value && result.value.cite;
         const shown = cite ? loader.view(cite.row) : null;
         const record = shown ? loader.cached(shown.key) : null;
         if (!record) { ensure(); box.append(make('p', 'run-notice', `The view of ${id} is no longer in this tab; ask again to see it.`)); return; }
         ensure();
+        // The placeholder for this entry gives way to the view, unless the person
+        // already opened a view from it: that one is theirs and stays (removing
+        // it would also leave its drawing context running unseen).
         const existing = entryBoxes.get(record.id);
-        if (existing) { existing.remove(); entryBoxes.delete(record.id); }
+        if (existing) {
+          if (![...cards].some(card => existing.contains(card.element))) existing.remove();
+          entryBoxes.delete(record.id);
+        }
         const card = structureCard(record, {value: result.value, view: shown, args: result.arguments || {}, cite, origin: 'agent', label});
         made.push(card);
         mount(card, box);

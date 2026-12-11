@@ -31,7 +31,11 @@
   const MAX_BYTES = 48 * 1024 * 1024;
   const TIMEOUT_MS = 60000;
   const POCKET_RADIUS = 4.5;
-  const LIMITS = Object.freeze({pocket: 16, ligands: 16, measurements: 6, notes: 4});
+  const LIMITS = Object.freeze({pocket: 16, ligands: 16, chains: 24, measurements: 6, notes: 4});
+  // The agent loop passes on a result of at most 8000 bytes and cuts a longer
+  // one off mid-text, citation and all. A view is fitted under this before its
+  // cite (about 150 bytes) is added.
+  const RESULT_BUDGET = 7600;
   const BURGI_DUNITZ_LITERATURE = '105-107 degrees (Burgi, Dunitz and Shefter, J. Am. Chem. Soc. 95 (1973) 5065)';
   const Structure = () => scope.EAgentStructure;
 
@@ -66,7 +70,8 @@
     '  person; say so when you use it. Name the conformer whenever you quote a measurement of a residue with alternate locations.',
     '- If the source integrity is differs_from_pin, say that the file now served is not the one E-Agent audited.',
     '- If it refuses (downloads turned off, no such entry, an atom that is not there), report the refusal. Do not describe',
-    '  anything in the structure that the result does not contain.',
+    '  anything in the structure that the result does not contain. A list with a *_not_listed count beside it was',
+    '  shortened: never say the structure holds only what is listed.',
   ].join('\n');
 
   const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -79,6 +84,9 @@
     return JSON.stringify(value);
   };
   const hex = buffer => [...new Uint8Array(buffer)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  const sizeOf = value => new TextEncoder().encode(JSON.stringify(value)).length;
+  // Free text from a file (titles, component names, notes) is clipped, and says so.
+  const clip = (text, limit) => (text === null || text === undefined || text === '' ? null : String(text).length > limit ? String(text).slice(0, limit - 1) + '…' : String(text));
 
   // Fields as the numeric guard reads them (agents.js leaves/rowFor): every
   // leaf by its dotted path, the numbers as values. "cite" is provenance.
@@ -139,7 +147,7 @@
   // `pins` is the parsed structure-pins.json, or a promise of it. Until it has
   // settled nothing is downloaded, so a file is never called unaudited only
   // because the list of audited files was still loading.
-  function createLoader({pins = null, fetch: fetchImpl = null, subtle = null, allowDownloads = () => true, maxBytes = MAX_BYTES, now = () => new Date()} = {}) {
+  function createLoader({pins = null, fetch: fetchImpl = null, subtle = null, allowDownloads = () => true, maxBytes = MAX_BYTES, timeoutMs = TIMEOUT_MS, now = () => new Date()} = {}) {
     const doFetch = fetchImpl || (scope.fetch ? scope.fetch.bind(scope) : null);
     const digestor = subtle || (scope.crypto && scope.crypto.subtle) || null;
     const pending = new Map(), loaded = new Map(), views = new Map(), listeners = new Set();
@@ -174,7 +182,11 @@
       const url = `https://${HOST}/download/${id}.cif`;
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const abort = () => controller && controller.abort();
-      const timer = setTimeout(abort, TIMEOUT_MS);
+      // A stalled download is stopped, and reported as the network failure it
+      // is; only the person's own cancel is a cancellation.
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; abort(); }, timeoutMs);
+      const seconds = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`;
       if (signal) signal.addEventListener('abort', abort, {once: true});
       let response;
       try {
@@ -183,12 +195,22 @@
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', abort);
         if (signal && signal.aborted) throw new Refusal('The download was cancelled.', 'cancelled');
+        if (timedOut) throw new Refusal(`${HOST} did not answer within ${seconds} for ${id}. A file opened in the Structures panel can still be shown.`, 'network');
         throw new Refusal(`Could not reach ${HOST} for ${id} (${error && error.message ? error.message : 'network error'}). A file opened in the Structures panel can still be shown.`, 'network');
       }
       try {
         if (response.status === 404) throw new Refusal(`The RCSB PDB has no entry ${id} (HTTP 404).`, 'not_found');
         if (!response.ok) throw new Refusal(`${HOST} answered HTTP ${response.status} for ${id}.`, 'http');
-        const bytes = await readCapped(response, maxBytes, controller ? controller.signal : signal);
+        let bytes;
+        try {
+          bytes = await readCapped(response, maxBytes, controller ? controller.signal : signal);
+        } catch (error) {
+          if (error instanceof Refusal && error.kind === 'too_large') throw error;
+          if (signal && signal.aborted) throw new Refusal('The download was cancelled.', 'cancelled');
+          if (timedOut) throw new Refusal(`The download of ${id} from ${HOST} did not finish within ${seconds}.`, 'network');
+          if (error instanceof Refusal) throw error;
+          throw new Refusal(`The download of ${id} from ${HOST} broke off (${error && error.message ? error.message : 'network error'}).`, 'network');
+        }
         const sha = await sha256(bytes);
         let text;
         try { text = new TextDecoder('utf-8', {fatal: true}).decode(bytes); } catch (_) { throw new Refusal(`The file served for ${id} is not UTF-8 text.`, 'unreadable'); }
@@ -262,6 +284,41 @@
   function ligandsOf(structure) {
     return structure.residues.filter(residue => residue.kind === 'ligand' || residue.kind === 'ion');
   }
+  // Heavy atoms by name: an atom modelled in two alternate locations is one atom.
+  function heavyAtomCount(structure, residue) {
+    const S = Structure();
+    return new Set(residue.atoms.map(a => structure.atoms[a]).filter(atom => S.isHeavy(atom.element)).map(atom => atom.name)).size;
+  }
+
+  // Lists are shortened, least useful first, until the result fits; the
+  // result counts what each list left out and says that it was shortened.
+  function fitResult(value) {
+    if (sizeOf(value) <= RESULT_BUDGET) return value;
+    const cut = new Set();
+    const shorten = (holder, key, countKey, keep, what) => {
+      if (!holder || !Array.isArray(holder[key]) || holder[key].length <= keep) return;
+      holder[countKey] = (holder[countKey] || 0) + holder[key].length - keep;
+      holder[key] = holder[key].slice(0, keep);
+      cut.add(what);
+    };
+    const steps = [
+      () => shorten(value, 'ligands', 'ligands_not_listed', 8, 'ligands'),
+      () => shorten(value.focus, 'pocket', 'pocket_not_listed', 8, 'pocket residues'),
+      () => shorten(value.model, 'chains', 'chains_not_listed', 8, 'chains'),
+      () => shorten(value, 'ligands', 'ligands_not_listed', 2, 'ligands'),
+      () => shorten(value.focus, 'pocket', 'pocket_not_listed', 4, 'pocket residues'),
+      () => shorten(value.model, 'chains', 'chains_not_listed', 0, 'chains'),
+      () => shorten(value, 'notes', 'notes_not_listed', 1, 'notes'),
+      () => shorten(value, 'ligands', 'ligands_not_listed', 0, 'ligands'),
+      () => shorten(value.focus, 'pocket', 'pocket_not_listed', 0, 'pocket residues'),
+    ];
+    for (const step of steps) {
+      step();
+      if (cut.size) value.shortened = `To fit the agent loop, fewer ${[...cut].join(', ')} are listed than were found; each *_not_listed field counts those left out.`;
+      if (sizeOf(value) <= RESULT_BUDGET) return value;
+    }
+    throw new Refusal('This view\'s result is too large to pass on even with its lists shortened; ask for fewer measurements.', 'too_large');
+  }
 
   function resolveResidue(structure, text) {
     const S = Structure();
@@ -318,6 +375,20 @@
     const found = labels.map(label => S.resolveAtom(structure, label, conformer));
     const failed = found.find(item => item.error);
     if (failed) return {atoms: labels, refusal: failed.error};
+    // One result is one conformer. A label's ".B" names an alternate location
+    // and resolves to that atom whatever conformer is chosen, so it is checked
+    // here: it must be the conformer this result is for, and with none chosen
+    // a residue with alternate locations is not measured, suffix or not.
+    for (const [k, item] of found.entries()) {
+      if (conformer === null || conformer === undefined || conformer === '') {
+        if (S.hasAltloc(structure, item.residue)) {
+          const letters = [...new Set(item.residue.atoms.map(a => structure.atoms[a].altloc).filter(Boolean))].sort();
+          return {atoms: labels, refusal: `${S.residueLabel(item.residue)} has alternate locations (${letters.join(', ')}); choose a conformer before measuring it`};
+        }
+      } else if (item.atom.altloc && item.atom.altloc !== conformer) {
+        return {atoms: labels, refusal: `${labels[k]} is in alternate location ${item.atom.altloc}, but this result is for conformer ${conformer}; one measurement is never made across conformers`};
+      }
+    }
     const atoms = found.map(item => item.atom);
     const names = atoms.map(atom => S.atomLabel(structure, atom));
     try {
@@ -366,19 +437,22 @@
       const candidates = ligandsOf(structure).filter(residue => residue.kind === 'ligand');
       const preferred = candidates.filter(residue => !chain || residue.chain === chain);
       const pool = preferred.length ? preferred : candidates;
-      focus = pool.slice().sort((x, y) => y.atoms.length - x.atoms.length)[0] || null;
+      const size = new Map(pool.map(residue => [residue.index, heavyAtomCount(structure, residue)]));
+      focus = pool.slice().sort((x, y) => size.get(y.index) - size.get(x.index))[0] || null;
       focusWhy = focus ? 'the largest ligand' + (chain && focus.chain === chain ? ` in the workbook's scoring chain ${chain}` : '') : '';
     }
 
+    const polymerChains = structure.chains.filter(chain => chain.residues.some(r => ['protein', 'nucleic'].includes(structure.residues[r].kind)));
     const value = {
       pdb_id: record.id,
       shown_to_user: 'An interactive 3D view of this structure is shown in the chat, in the conformer named here, with these measurements drawn.',
       source: {host: source.host || null, url: source.url || null, file: source.name || null, bytes: source.bytes, sha256: source.sha256,
         integrity: source.integrity, integrity_note: integrityNote(source, record.id)},
-      entry: {title: structure.meta.title, method: structure.meta.method, resolution_angstrom: structure.meta.resolution,
+      entry: {title: clip(structure.meta.title, 300), method: structure.meta.method, resolution_angstrom: structure.meta.resolution,
         last_revision: structure.meta.lastRevision, predicted_model: Boolean(structure.meta.predicted)},
       model: {
-        chains: structure.chains.filter(chain => chain.residues.some(r => ['protein', 'nucleic'].includes(structure.residues[r].kind))).map(chain => {
+        polymer_chains: polymerChains.length,
+        chains: polymerChains.slice(0, LIMITS.chains).map(chain => {
           const sequence = (structure.sequences || []).find(item => item.chain === chain.id);
           const observed = chain.residues.filter(r => ['protein', 'nucleic'].includes(structure.residues[r].kind)).length;
           const entryOut = {chain: chain.id, residues_observed: observed};
@@ -393,15 +467,17 @@
       conformer_source: conformer.source,
       secondary_structure: structure.ssSource === 'file' ? 'as stated in the file' : structure.ssSource === 'computed' ? 'assigned in this browser from backbone hydrogen bonds (Kabsch-Sander)' : 'none',
     };
+    if (polymerChains.length > LIMITS.chains) value.model.chains_not_listed = polymerChains.length - LIMITS.chains;
     if (structure.meta.predicted) {
       value.entry.b_factor_column = structure.meta.bColumn === 'plddt' ? 'pLDDT (the model\'s own per-residue confidence), not a B-factor' : 'not stated by the file';
     }
     const ligands = ligandsOf(structure);
-    value.ligands = ligands.slice().sort((x, y) => (x.kind === y.kind ? y.atoms.length - x.atoms.length : x.kind === 'ligand' ? -1 : 1)).slice(0, LIMITS.ligands).map(residue => {
+    const heavy = new Map(ligands.map(residue => [residue.index, heavyAtomCount(structure, residue)]));
+    value.ligands = ligands.slice().sort((x, y) => (x.kind === y.kind ? heavy.get(y.index) - heavy.get(x.index) : x.kind === 'ligand' ? -1 : 1)).slice(0, LIMITS.ligands).map(residue => {
       const atoms = residue.atoms.map(a => structure.atoms[a]).filter(atom => S.isHeavy(atom.element));
       const letters = [...new Set(atoms.map(atom => atom.altloc).filter(Boolean))].sort();
       const occupancies = atoms.map(atom => atom.occupancy).filter(v => v !== null);
-      const out = {residue: S.residueLabel(residue), name: structure.meta.chemNames[residue.resname] || null, heavy_atoms: atoms.length};
+      const out = {residue: S.residueLabel(residue), name: clip(structure.meta.chemNames[residue.resname], 120), heavy_atoms: heavy.get(residue.index)};
       if (letters.length) out.alternate_locations = letters;
       if (occupancies.length && Math.min(...occupancies) < 1) out.lowest_occupancy = round(Math.min(...occupancies), 2);
       return out;
@@ -413,7 +489,7 @@
       view.focus.push(focus.index);
       const focusDisordered = S.hasAltloc(structure, focus);
       const pocket = S.neighbourhood(structure, [focus.index], {radius: POCKET_RADIUS, altloc: conformer.letter, includeWater: false});
-      value.focus = {residue: S.residueLabel(focus), chosen_as: focusWhy, name: structure.meta.chemNames[focus.resname] || null,
+      value.focus = {residue: S.residueLabel(focus), chosen_as: focusWhy, name: clip(structure.meta.chemNames[focus.resname], 120),
         pocket_radius_angstrom: POCKET_RADIUS, pocket_definition: 'residues with a heavy atom within the radius of a heavy atom of the focus, in the conformer named; waters omitted. A scope for looking, not a claim that a residue matters.'};
       value.focus.pocket = pocket.slice(0, LIMITS.pocket).map(entry => {
         const residue = structure.residues[entry.residue];
@@ -440,7 +516,9 @@
             distance_meaning: 'heavy-atom C4N to carbonyl-carbon separation, not the path of the hydride',
             angle_meaning: `donor-C=O angle; the small-molecule expectation is ${BURGI_DUNITZ_LITERATURE}, an expectation and not a cutoff`});
           view.measurements.push(d.indices, a.indices);
-          view.centerAtoms = d.indices;
+          // The view centres on the reaction centre only when that is what it
+          // focuses on; a focus asked for elsewhere is centred on itself.
+          if (focus === substrate || focus === cofactor) view.centerAtoms = d.indices;
         }
         view.roles = {substrate: substrate.index, cofactor: cofactor.index};
         if (!view.focus.includes(cofactor.index) && focus === substrate) view.focus.push(cofactor.index);
@@ -465,10 +543,10 @@
         return out;
       });
     }
-    notes.push(...structure.parseNotes.slice(0, LIMITS.notes));
+    notes.push(...structure.parseNotes.slice(0, LIMITS.notes).map(note => clip(note, 320)));
     if (structure.modelsPresent.length > 1) notes.push(`The file holds ${structure.modelsPresent.length} models; model ${structure.model} is shown and measured.`);
     if (notes.length) value.notes = notes;
-    return {value, view};
+    return {value: fitResult(value), view};
   }
 
   // ---- routing a question without a model ----------------------------------------------------
@@ -581,7 +659,7 @@
     });
   }
 
-  const api = {ARTIFACT, TOOL, HOST, SCHEMA, ADDENDUM, LIMITS, Refusal, compose, createLoader, summarize, planStructures, normalizeId, splitMeasures, splitLabels, canonical, rowFor};
+  const api = {ARTIFACT, TOOL, HOST, SCHEMA, ADDENDUM, LIMITS, RESULT_BUDGET, Refusal, compose, createLoader, summarize, fitResult, planStructures, normalizeId, splitMeasures, splitLabels, canonical, rowFor};
   scope.EAgentStructureTools = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

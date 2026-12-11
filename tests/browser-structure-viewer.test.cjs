@@ -177,3 +177,128 @@ test('a short label is rounded from the reported value, half away from zero at i
   assert.equal(V.halfUp(-0.04, 1), '0.0');
   assert.equal(V.halfUp(179.95, 1), '180.0');
 });
+
+// Just enough of a page for the viewer to run with its 2D-canvas renderer. No
+// frame is ever drawn (requestAnimationFrame never calls back): these tests are
+// about what is measured, not how it looks.
+function fakeHost() {
+  const noop = () => {};
+  class Node {
+    constructor(tag) {
+      Object.assign(this, { tagName: tag.toUpperCase(), children: [], parent: null, style: {}, attributes: {}, dataset: {}, hidden: false, className: '', textContent: '', width: 800, height: 450 });
+      this.classList = { add: noop, remove: noop, toggle: noop, contains: () => false };
+    }
+    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); this.parent = null; }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return this.attributes[name]; }
+    addEventListener() {} removeEventListener() {} setPointerCapture() {} releasePointerCapture() {} focus() {}
+    get clientWidth() { return 800; } get clientHeight() { return 450; } get offsetWidth() { return 60; } get offsetHeight() { return 16; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 }; }
+    getContext(kind) { return kind === '2d' ? new Proxy({ measureText: () => ({ width: 10 }) }, { get: (target, key) => (key in target ? target[key] : noop), set: () => true }) : null; }
+    toDataURL() { return 'data:image/png;base64,'; }
+  }
+  const win = { devicePixelRatio: 1, requestAnimationFrame: () => 0, cancelAnimationFrame: noop, addEventListener: noop, removeEventListener: noop,
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '' }), matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }) };
+  const doc = { defaultView: win, activeElement: null, createElement: (tag) => new Node(tag), createTextNode: (text) => ({ textContent: text }) };
+  const host = new Node('div');
+  host.ownerDocument = doc;
+  return host;
+}
+
+// 6ZZP: NAD301 is ordered; every atom of QT8302 is modelled in A and in B.
+function site() {
+  const structure = read('6ZZP');
+  const nad = residueOf(structure, 'A', 'NAD', 301), qt8 = residueOf(structure, 'A', 'QT8', 302);
+  const c4n = atomOf(structure, nad, 'C4N'), c5n = atomOf(structure, nad, 'C5N');
+  const caeA = atomOf(structure, qt8, 'CAE', 'A'), caeB = atomOf(structure, qt8, 'CAE', 'B');
+  return { structure, c4n, c5n, caeA, caeB, inA: Number(distance(c4n, caeA).toFixed(3)), inB: Number(distance(c4n, caeB).toFixed(3)) };
+}
+
+test('an atom is carried into another conformer by its twin, or not at all', () => {
+  const { structure, c4n, caeA, caeB } = site();
+  assert.deepEqual(V.remapAtoms(structure, [c4n.index, caeB.index], 'A'), [c4n.index, caeA.index]);
+  assert.deepEqual(V.remapAtoms(structure, [c4n.index, caeA.index], 'A'), [c4n.index, caeA.index]);
+  assert.deepEqual(V.remapAtoms(structure, [caeA.index, c4n.index], 'B'), [caeB.index, c4n.index]);
+  // C2 is modelled only in B: it has no twin in A, so nothing is measured from a mix.
+  const het = (serial, name, alt, x) => 'HETATM' + String(serial).padStart(5) + ' ' + ` ${name}`.padEnd(4) + alt + 'LIG A 401    '
+    + [x, 0, 0].map((v) => v.toFixed(3).padStart(8)).join('') + '  0.50 20.00          ' + ' C';
+  const partial = S.parse([het(1, 'C1', 'A', 0), het(2, 'C1', 'B', 0.3), het(3, 'C2', 'B', 1.5), 'END'].join('\n') + '\n', { filename: 'partial.pdb', id: 'PART' });
+  const [, c1B, c2B] = partial.atoms.map((atom) => atom.index);
+  assert.equal(V.remapAtoms(partial, [c1B, c2B], 'A'), null);
+  assert.deepEqual(V.remapAtoms(partial, [c1B, c2B], 'B'), [c1B, c2B]);
+});
+
+test('the tool\'s measurement is made again in each conformer, marked recomputed away from its own, and set aside where it cannot be made', () => {
+  const { structure, c4n, caeA, caeB, inA, inB } = site();
+  assert.notEqual(inA, inB);
+  const reports = [];
+  const viewer = V.create(fakeHost(), { structure, conformer: 'B', renderer: 'canvas', onMeasure: (list, problem, aside) => reports.push({ list, problem, aside }) });
+  viewer.measureAll([{ atoms: [c4n.index, caeB.index], origin: 'agent' }]);
+  let [m] = viewer.measurements();
+  assert.equal(m.reported, inB);
+  assert.equal(m.origin, 'agent');
+  assert.equal(m.recomputed, false, 'in its own conformer it is the tool\'s number');
+
+  viewer.setConformer('A');
+  [m] = viewer.measurements();
+  assert.deepEqual(m.atoms, [c4n.index, caeA.index]);
+  assert.equal(m.reported, inA);
+  assert.equal(m.recomputed, true, 'the tool did not return this number');
+  assert.deepEqual(m.toolAtoms, [c4n.index, caeB.index]);
+  assert.equal(m.conformer, 'A');
+
+  // None chosen: conformer A is drawn, and the disordered residue is not measured.
+  viewer.setConformer(null);
+  assert.equal(viewer.conformer, 'A');
+  assert.deepEqual(viewer.measurements(), []);
+  const { aside } = reports.at(-1);
+  assert.equal(aside.length, 1);
+  assert.equal(aside[0].origin, 'agent');
+  assert.deepEqual(aside[0].labels, ['A/NAD301/C4N', 'A/QT8302/CAE.B']);
+  assert.match(aside[0].reason, /A\/QT8302 has alternate locations; choose a conformer to measure it/);
+
+  // Its own conformer back: the tool's number is back, unmarked.
+  viewer.setConformer('B');
+  [m] = viewer.measurements();
+  assert.equal(m.reported, inB);
+  assert.equal(m.recomputed, false);
+  assert.deepEqual(reports.at(-1).aside, []);
+  viewer.clearMeasurements();
+  assert.deepEqual(reports.at(-1), { list: [], problem: undefined, aside: [] });
+  viewer.destroy();
+});
+
+test('with no conformer chosen, an atom of a residue with alternate locations is not measured', () => {
+  const { structure, c4n, c5n, caeA } = site();
+  const reports = [];
+  const viewer = V.create(fakeHost(), { structure, conformer: null, renderer: 'canvas', onMeasure: (list, problem) => reports.push({ list, problem }) });
+  assert.equal(viewer.conformer, 'A', 'conformer A is drawn');
+  assert.equal(viewer.measure([c4n.index, caeA.index], 'user'), null);
+  assert.match(reports.at(-1).problem, /A\/QT8302 has alternate locations; choose a conformer to measure it/);
+  const ordered = viewer.measure([c4n.index, c5n.index], 'user');
+  assert.equal(ordered.reported, Number(distance(c4n, c5n).toFixed(3)), 'an ordered residue is measured as drawn');
+  assert.equal(ordered.recomputed, undefined, 'a person\'s measurement is never the tool\'s');
+  // Choosing the drawn conformer makes it measurable, with nothing redrawn.
+  viewer.setConformer('A');
+  assert.ok(viewer.measure([c4n.index, caeA.index], 'user'));
+  viewer.destroy();
+});
+
+test('a view made again in another conformer replays every measurement in that conformer', () => {
+  // As a parked card resumes after its conformer was changed: the replay
+  // carries the atoms each measurement was made on, and the tool's own atoms.
+  const { structure, c4n, caeA, caeB, inA } = site();
+  const viewer = V.create(fakeHost(), { structure, conformer: 'A', renderer: 'canvas' });
+  viewer.measureAll([
+    { atoms: [c4n.index, caeB.index], origin: 'agent', toolAtoms: [c4n.index, caeB.index] },
+    { atoms: [c4n.index, caeB.index], origin: 'user' },
+  ]);
+  const [tool, mine] = viewer.measurements();
+  assert.deepEqual(tool.atoms, [c4n.index, caeA.index]);
+  assert.equal(tool.reported, inA);
+  assert.equal(tool.recomputed, true);
+  assert.deepEqual(mine.atoms, [c4n.index, caeA.index]);
+  assert.equal(mine.origin, 'user');
+  viewer.destroy();
+});

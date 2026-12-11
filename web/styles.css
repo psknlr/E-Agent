@@ -727,6 +727,8 @@ details.sv-panel[open] > summary::before { content: "▾ "; }
 .sv-measure-atoms { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); overflow-wrap: anywhere; }
 .sv-measure-origin { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--signal); }
 .sv-measure.user .sv-measure-origin { color: var(--gold); }
+.sv-measure.recomputed .sv-measure-origin, .sv-measure.aside .sv-measure-origin { color: var(--muted); }
+.sv-measure.aside .sv-measure-value { font-family: var(--font-sans); font-weight: 500; color: var(--muted); }
 .sv-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink); padding: 7px 9px; border-radius: 7px; background: var(--surface-2); border: 1px dashed var(--line-strong); }
 .sv-selection strong { font-family: var(--font-mono); }
 .sv-clear { align-self: flex-start; }

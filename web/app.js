@@ -37,6 +37,9 @@
   let templates = [];
   let testController = null;
   let localRunning = false;
+  // Counts cleared conversations: a browser run started before a reset does not
+  // answer into the conversation that follows it.
+  let conversation = 0;
   const verdictKind = { reachable: "ok", wrong_path: "warn", provider_error: "warn", blocked: "bad", unreachable: "bad", timeout: "bad" };
   const localHost = (hostname) => ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
   const make = (tag, className, text) => {
@@ -196,6 +199,7 @@
   }
 
   function clearConversation() {
+    conversation += 1;
     state.history = [];
     state.verified = false;
     visuals?.reset();
@@ -851,7 +855,8 @@
     const message = (explicit ? text : ui.message.value).trim();
     if (state.execution !== "browser" || state.busy || state.connecting || localRunning || !message) return;
     if (state.health?.runtime_ready !== true || typeof window.EAgentBrowserRuntime?.local !== "function") return;
-    const generation = state.generation;
+    const generation = state.generation, thread = conversation;
+    const current = () => generation === state.generation && thread === conversation;
     localRunning = true;
     syncComposer();
     if (echo) appendMessage("user", message);
@@ -859,21 +864,21 @@
     scrollToLatest();
     // A page without the structure view passes exactly the arguments it always did.
     const visual = visualRun("STRUCTURE · RUN IN THE BROWSER");
-    const visualArgument = visual ? { onResult: (result) => { if (generation === state.generation) { visual.add(result); scrollToLatest(); } } } : {};
+    const visualArgument = visual ? { onResult: (result) => { if (current()) { visual.add(result); scrollToLatest(); } } } : {};
     try {
       const data = await window.EAgentBrowserRuntime.local({ message, ...computeArgument(), ...structureArgument(), ...visualArgument });
-      if (generation !== state.generation) return;
+      if (!current()) return;
       const article = appendMessage("assistant", data.answer, false, computeOption() ? "BROWSER AGENTS · NO MODEL" : "BROWSER TOOLS · NO MODEL");
       visual?.attach(article);
       if (data.transcript?.tool_calls_made) addTrace(article, data.transcript, data, true);
     } catch (error) {
-      if (generation !== state.generation) return;
+      if (!current()) return;
       const article = appendMessage("assistant", error.message, true);
       visual?.attach(article);
     } finally {
       localRunning = false;
       syncComposer();
-      if (generation === state.generation) scrollToLatest();
+      if (current()) scrollToLatest();
     }
   }
 

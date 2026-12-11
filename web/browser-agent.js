@@ -358,7 +358,8 @@
   const computeRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && turn.results.some((result) => result.executor === "browser-wasm"));
   // Likewise a caveat that says a structure was downloaded and drawn.
   const STRUCTURE_CAVEAT = " The structure view downloaded public coordinates from the RCSB PDB (files.rcsb.org), checked them against E-Agent’s SHA-256 pin where it has one, and read, drew and measured them in this browser; a reaction site it reports is rule-derived and not reviewed by a person.";
-  const structureDrawn = (results) => results.filter((result) => result.tool === "structure_view" && result.ok === true).length;
+  // A result cut short to fit the loop has lost what the page draws from, so it was not drawn.
+  const structureDrawn = (results) => results.filter((result) => result.tool === "structure_view" && result.ok === true && result.truncated !== true).length;
   const structureRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && structureDrawn(turn.results) > 0);
 
   async function local({ message, signal, compute, structures, onResult } = {}) {

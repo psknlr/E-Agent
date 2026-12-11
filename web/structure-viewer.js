@@ -111,6 +111,22 @@
     return structure.altlocs.includes(wanted) ? wanted : structure.altlocs[0];
   }
 
+  // The same atoms in another conformer: an atom with an alternate location is
+  // replaced by its twin (same residue, same name) in that one. null when a
+  // twin is missing, so a measurement is never made from a mix.
+  function remapAtoms(structure, atoms, letter) {
+    const out = [];
+    for (const a of atoms) {
+      const atom = structure.atoms[a];
+      if (!atom) return null;
+      if (!atom.altloc || atom.altloc === letter) { out.push(a); continue; }
+      const twin = structure.residues[atom.residue].atoms.find(b => structure.atoms[b].name === atom.name && structure.atoms[b].altloc === letter);
+      if (twin === undefined) return null;
+      out.push(twin);
+    }
+    return out;
+  }
+
   function residueB(structure, residue, conformer) {
     let total = 0, count = 0;
     for (const a of residue.atoms) {
@@ -749,9 +765,12 @@ void main() {
     host.classList.add('sv-host');
     host.append(canvas, overlay, tooltip);
 
+    // `conformer` is what is drawn; `chosen` is the conformer someone chose, or
+    // null, when a residue with alternate locations is drawn but not measured.
+    const chosenOf = letter => ((structure.altlocs || []).includes(letter) ? letter : null);
     const state = {
-      conformer: drawnConformer(structure, options.conformer), scheme: options.scheme || null, focus: options.focus || [],
-      roles: options.roles || {}, radius: options.radius || 5, centerAtoms: options.centerAtoms || [], extra: [], selection: [], measurements: [],
+      conformer: drawnConformer(structure, options.conformer), chosen: chosenOf(options.conformer), scheme: options.scheme || null, focus: options.focus || [],
+      roles: options.roles || {}, radius: options.radius || 5, centerAtoms: options.centerAtoms || [], extra: [], selection: [], measurements: [], aside: [],
       rotation: quat.identity(), pan: [0, 0], distance: 50, scene: null, palette: null, dirty: true, frame: 0, hover: null,
     };
     const reduced = () => Boolean(win.matchMedia && win.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -963,6 +982,14 @@ void main() {
     // from that, so the view never disagrees with a number cited from the tool.
     function measure(atoms) {
       const points = atoms.map(a => structure.atoms[a]);
+      if (state.chosen === null) {
+        // As the structure tool: with no conformer chosen, a residue with
+        // alternate locations is drawn in one of them but not measured.
+        for (const atom of points) {
+          const residue = structure.residues[atom.residue];
+          if (S.hasAltloc(structure, residue)) throw new Error(`${S.residueLabel(residue)} has alternate locations; choose a conformer to measure it`);
+        }
+      }
       const labels = points.map(atom => S.atomLabel(structure, atom));
       let value, kind, anchor, places;
       if (atoms.length === 2) { value = S.distance(points[0], points[1]); kind = 'distance'; places = 3; anchor = lerp(at(points[0]), at(points[1]), 0.5); }
@@ -976,16 +1003,40 @@ void main() {
       const text = halfUp(reported, kind === 'distance' ? 2 : 1) + unit;
       return {atoms: [...atoms], labels, kind, value, reported, text, precise: reported.toFixed(places) + unit, anchor, conformer: state.conformer};
     }
+    function report(problem) {
+      if (typeof options.onMeasure === 'function') options.onMeasure(state.measurements.slice(), problem, state.aside.slice());
+    }
+    // A measurement made from its source: the tool's from the atoms the tool
+    // measured (`toolAtoms`), a person's from the atoms they clicked, each in
+    // the conformer drawn now. A tool measurement made from other atoms than the
+    // tool's is marked recomputed: its number is not the one the tool returned.
+    function remake(item) {
+      const origin = item.origin === 'user' ? 'user' : 'agent';
+      const source = origin === 'agent' && item.toolAtoms ? item.toolAtoms : item.atoms;
+      const atoms = remapAtoms(structure, source, state.conformer);
+      if (!atoms) throw new Error(`not every atom is modelled in conformer ${state.conformer}`);
+      const m = measure(atoms);
+      m.origin = origin;
+      if (origin === 'agent') {
+        m.toolAtoms = source.slice();
+        m.recomputed = atoms.some((a, k) => a !== source[k]);
+      }
+      return m;
+    }
+    function setAside(item, reason) {
+      const source = item.toolAtoms || item.atoms;
+      return {atoms: item.atoms.slice(), toolAtoms: item.toolAtoms ? item.toolAtoms.slice() : undefined, origin: item.origin === 'user' ? 'user' : 'agent',
+        labels: source.map(a => S.atomLabel(structure, structure.atoms[a])), reason};
+    }
     function addMeasurement(atoms, origin = 'user') {
       try {
-        const m = measure(atoms);
-        m.origin = origin;
+        const m = remake({atoms, origin, toolAtoms: origin === 'user' ? undefined : atoms});
         state.measurements.push(m);
         rebuild();
-        if (typeof options.onMeasure === 'function') options.onMeasure(state.measurements.slice());
+        report();
         return m;
       } catch (error) {
-        if (typeof options.onMeasure === 'function') options.onMeasure(state.measurements.slice(), error.message);
+        report(error.message);
         return null;
       }
     }
@@ -1143,24 +1194,24 @@ void main() {
       legend: () => state.scene.legend.slice(),
       detail: () => state.scene.detail.slice(),
       measurements: () => state.measurements.slice(),
+      // Every measurement is made again in the new conformer. One that cannot
+      // be made there is set aside with the reason, and made again when a
+      // conformer it can be made in comes back.
       setConformer(letter) {
-        const next = drawnConformer(structure, letter);
-        if (next === state.conformer) return;
+        const next = drawnConformer(structure, letter), chosen = chosenOf(letter);
+        if (next === state.conformer && chosen === state.chosen) return;
         state.conformer = next;
-        // A measurement belongs to the conformer it was made in.
-        state.measurements = state.measurements.map(m => {
-          const atoms = m.atoms.map(a => {
-            const atom = structure.atoms[a];
-            if (!atom.altloc) return a;
-            const twin = structure.residues[atom.residue].atoms.find(b => structure.atoms[b].name === atom.name && structure.atoms[b].altloc === next);
-            return twin === undefined ? -1 : twin;
-          });
-          return atoms.includes(-1) ? null : Object.assign(measure(atoms), {origin: m.origin});
-        }).filter(Boolean);
+        state.chosen = chosen;
+        const all = [...state.measurements, ...state.aside];
+        state.measurements = [];
+        state.aside = [];
+        for (const item of all) {
+          try { state.measurements.push(remake(item)); } catch (error) { state.aside.push(setAside(item, error.message)); }
+        }
         state.selection = [];
         rebuild();
         describeView();
-        if (typeof options.onMeasure === 'function') options.onMeasure(state.measurements.slice());
+        report();
       },
       setScheme(name) { state.scheme = SCHEMES.includes(name) ? name : null; rebuild(); },
       setFocus(residues, roles, centerAtoms) {
@@ -1181,20 +1232,21 @@ void main() {
         return true;
       },
       measure: (atoms, origin = 'agent') => addMeasurement(atoms, origin === 'user' ? 'user' : 'agent'),
-      // Several at once, drawn with one rebuild. One that cannot be made is
-      // reported through onMeasure, not drawn.
+      // Several at once, drawn with one rebuild. Each item is {atoms, origin,
+      // toolAtoms}, made in the conformer drawn now; one that cannot be made
+      // there is set aside and reported through onMeasure, not drawn.
       measureAll(list) {
-        const made = [], problems = [];
+        const made = [];
         for (const item of list || []) {
+          const toolAtoms = item.origin === 'user' ? undefined : (item.toolAtoms || item.atoms);
           try {
-            const m = measure(item.atoms);
-            m.origin = item.origin === 'user' ? 'user' : 'agent';
+            const m = remake({atoms: item.atoms, origin: item.origin, toolAtoms});
             state.measurements.push(m);
             made.push(m);
-          } catch (error) { problems.push(error.message); }
+          } catch (error) { state.aside.push(setAside({atoms: item.atoms, origin: item.origin, toolAtoms}, error.message)); }
         }
         if (made.length) { rebuild(); describeView(); }
-        if (typeof options.onMeasure === 'function') options.onMeasure(state.measurements.slice(), problems.length ? problems.join('; ') : undefined);
+        report();
         return made;
       },
       measureSelection() {
@@ -1206,7 +1258,7 @@ void main() {
         if (typeof options.onSelect === 'function') options.onSelect(selection());
         return m;
       },
-      clearMeasurements() { state.measurements = []; state.selection = []; rebuild(); if (typeof options.onMeasure === 'function') options.onMeasure([]); },
+      clearMeasurements() { state.measurements = []; state.aside = []; state.selection = []; rebuild(); report(); },
       clearSelection,
       reset() { fit(true); },
       zoom: factor => zoomBy(factor),
@@ -1270,7 +1322,7 @@ void main() {
     return api;
   }
 
-  const api = {create, buildScene, tessellate, cartoonFrames, principalAxes, drawnConformer, halfUp, PALETTES, PLDDT_BANDS, SCHEMES, quat, ramp, toHex};
+  const api = {create, buildScene, tessellate, cartoonFrames, principalAxes, drawnConformer, remapAtoms, halfUp, PALETTES, PLDDT_BANDS, SCHEMES, quat, ramp, toHex};
   scope.EAgentStructureViewer = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

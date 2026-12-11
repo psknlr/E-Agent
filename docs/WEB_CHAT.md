@@ -127,8 +127,17 @@ What happens, and what is promised:
 - **Conformers are explicit.** A residue with alternate locations is measured
   only in a named conformer, applied to the whole model, as
   `kred_complexes.select_conformer` does. Without one, its distances are
-  withheld. The conformer menu redraws and re-measures the view; the card then
-  says that those numbers are not the ones in the answer.
+  withheld, and clicking it measures nothing either. One measurement never mixes
+  conformers: an atom label's `.B` must match the conformer the result is for.
+  The conformer menu redraws and re-measures the view. A tool measurement made
+  again in another conformer is marked *recomputed*, and the card says those
+  numbers are not the ones in the answer. A measurement that cannot be made in
+  the conformer shown is listed as *not shown*, with the reason, and comes back
+  with its conformer.
+- **A result always fits.** A model reads at most 8000 bytes of a tool result.
+  Lists of chains, ligands and pocket residues are capped. If a result would
+  still be too long, the longest lists are shortened. The `*_not_listed` fields
+  count what was left out, so the citation is never cut off.
 - **Every number is citable and checked.** A model cites a value from the view
   as `[cite artifact=browser_structure sha256=… row=… field=… method=read]`. The
   numeric guard checks the number against that exact result and in its unit:

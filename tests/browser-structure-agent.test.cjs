@@ -53,6 +53,34 @@ const rejects = async (promise, kind) => {
   await assert.rejects(promise, (error) => { assert.equal(error.kind, kind, error.message); return true; });
 };
 
+// A synthetic mmCIF entry: `chains` chains of three alanines, and ligands given
+// atom by atom ([name, element, altloc, x, y, z]).
+function syntheticCif({ chains = 1, ligands = [], names = {}, title = 'Synthetic complex' } = {}) {
+  const ids = Array.from({ length: chains }, (_, i) => (i < 26 ? String.fromCharCode(65 + i) : `C${i}`));
+  const lines = ['data_9XYZ', '_entry.id 9XYZ', `_struct.title '${title}'`];
+  if (Object.keys(names).length) {
+    lines.push('loop_', '_chem_comp.id', '_chem_comp.name');
+    for (const [comp, name] of Object.entries(names)) lines.push(`${comp} '${name}'`);
+  }
+  lines.push('loop_', ...['group_PDB', 'id', 'type_symbol', 'label_atom_id', 'label_alt_id', 'label_comp_id', 'label_asym_id', 'label_seq_id',
+    'Cartn_x', 'Cartn_y', 'Cartn_z', 'occupancy', 'B_iso_or_equiv', 'auth_seq_id', 'auth_asym_id', 'pdbx_PDB_model_num'].map((field) => `_atom_site.${field}`));
+  let serial = 1;
+  ids.forEach((chain, c) => {
+    for (let r = 1; r <= 3; r += 1) {
+      for (const [name, element, dx, dy] of [['N', 'N', -1.2, 0.5], ['CA', 'C', 0, 0], ['C', 'C', 1.2, 0.5], ['O', 'O', 1.3, 1.7], ['CB', 'C', 0, -1.5]]) {
+        lines.push(`ATOM ${serial++} ${element} ${name} . ALA ${chain} ${r} ${(c * 20 + r * 3.8 + dx).toFixed(3)} ${dy.toFixed(3)} ${(c * 0.5).toFixed(3)} 1.00 20.00 ${r} ${chain} 1`);
+      }
+    }
+  });
+  for (const ligand of ligands) {
+    for (const [name, element, altloc, x, y, z] of ligand.atoms) {
+      lines.push(`HETATM ${serial++} ${element} ${name} ${altloc || '.'} ${ligand.comp} ${ligand.chain} . ${x.toFixed(3)} ${y.toFixed(3)} ${z.toFixed(3)} ${altloc ? '0.50' : '1.00'} 20.00 ${ligand.seq} ${ligand.chain} 1`);
+    }
+  }
+  return Buffer.from(lines.join('\n') + '\n');
+}
+const ring = (count, [x, y, z], altloc = '') => Array.from({ length: count }, (_, a) => [`C${a + 1}`, 'C', altloc, x + Math.cos(a) * 1.4, y + Math.sin(a) * 1.4, z]);
+
 let nativeCache = null;
 function native() {
   if (nativeCache) return nativeCache;
@@ -169,6 +197,35 @@ test('failed downloads are refused with a kind the page can act on', async () =>
   assert.equal(log.length, 2);
 });
 
+test('a download that stalls is stopped and refused as a network failure; only the person\'s cancel is a cancel', async () => {
+  const abortError = () => new DOMException('This operation was aborted', 'AbortError');
+  // No answer at all, and an answer whose body stops arriving; both honour the abort as a browser's fetch does.
+  const silent = async (url, options) => new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(abortError())));
+  const stalled = async (url, options) => new Response(new ReadableStream({
+    start(stream) {
+      stream.enqueue(new TextEncoder().encode('data_6ZZO\n'));
+      options.signal.addEventListener('abort', () => stream.error(abortError()));
+    },
+  }), { status: 200 });
+  for (const [fetch, message] of [[silent, /files\.rcsb\.org did not answer within 30 ms for 6ZZO/], [stalled, /The download of 6ZZO from files\.rcsb\.org did not finish within 30 ms/]]) {
+    const loader = T.createLoader({ pins: pinsFor(['6ZZO']), fetch, timeoutMs: 30 });
+    await assert.rejects(loader.load('6ZZO'), (error) => {
+      assert.equal(error.kind, 'network', error.message);
+      assert.match(error.message, message);
+      return true;
+    });
+  }
+  const controller = new AbortController();
+  const loading = T.createLoader({ pins: pinsFor(['6ZZO']), fetch: stalled, timeoutMs: 60000 }).load('6ZZO', { signal: controller.signal });
+  setTimeout(() => controller.abort(), 20);
+  await rejects(loading, 'cancelled');
+  // Through the tool, the refusal carries its kind, so the page can offer the download again.
+  const tools = T.compose({ tools: Reference.create(bundle), loader: T.createLoader({ pins: pinsFor(['6ZZO']), fetch: stalled, timeoutMs: 30 }) });
+  const result = await tools.execute({ interface: 'structure_view', arguments: { pdb_id: '6ZZO' } });
+  assert.equal(result.ok, false);
+  assert.equal(result.refusal_kind, 'network');
+});
+
 test('a file from this device is verified only if it hashes to the pin of the entry it names', async () => {
   const { loader } = loaderFor(['6ZZO', '1ZK4']);
   await loader.ready;
@@ -252,6 +309,116 @@ test('a residue with alternate locations is not measured until a conformer is na
   assert.throws(() => T.summarize(unpinned, { conformer: 'C' }), /Conformer C is not in 6ZZO; its alternate locations are A, B/);
   assert.throws(() => T.summarize(unpinned, { focus: 'B/XYZ999' }), /no residue B\/XYZ999/);
   assert.throws(() => T.summarize(unpinned, { focus: 'not a residue' }), /not a residue label/);
+});
+
+test('one measurement stays in one conformer, whatever alternate location a label names', async () => {
+  const { loader } = loaderFor(['6ZZP']);
+  const record = await loader.load('6ZZP');
+  const inA = T.summarize(record, { conformer: 'A', measure: 'A/NAD301/C4N-A/QT8302/CAE' }).value.measurements[0];
+  assert.equal(typeof inA.distance_angstrom, 'number');
+  // Naming the result's own conformer is the same measurement.
+  const suffixed = T.summarize(record, { conformer: 'A', measure: 'A/NAD301/C4N-A/QT8302/CAE.A' }).value.measurements[0];
+  assert.equal(suffixed.distance_angstrom, inA.distance_angstrom);
+  // Naming the other one is refused, not measured in it under conformer A's name.
+  const { value, view } = T.summarize(record, { conformer: 'A', measure: 'A/NAD301/C4N-A/QT8302/CAE.B; A/QT8302/CAE.A-A/QT8302/CAE.B' });
+  for (const entry of value.measurements) {
+    assert.match(entry.refusal, /is in alternate location B, but this result is for conformer A; one measurement is never made across conformers/);
+    assert.equal(entry.distance_angstrom, undefined);
+  }
+  assert.equal(view.measurements.length, value.reaction_site.donor_to_carbonyl_carbon_angstrom === undefined ? 0 : 2, 'a refused measurement is not drawn');
+
+  // With no conformer chosen, a suffix does not make a disordered residue measurable.
+  const unpinned = await T.createLoader({ pins: pinsFor([]), fetch: fakeFetch({ '6ZZO': excerpt('6ZZO') }) }).load('6ZZO');
+  for (const measure of ['B/AAE302/C5.A-B/AAE302/O8.B', 'B/NAD301/C4N-B/AAE302/C5.A', 'B/NAD301/C4N.A-B/AAE302/C5.A-B/AAE302/O8.A']) {
+    const none = T.summarize(unpinned, { measure }).value;
+    assert.equal(none.conformer, null);
+    assert.match(none.measurements[0].refusal, /B\/AAE302 has alternate locations \(A, B\); choose a conformer before measuring it/, measure);
+  }
+});
+
+test('a focus asked for away from the reaction site is where the view centres', async () => {
+  const { loader } = loaderFor(['6ZZO']);
+  const record = await loader.load('6ZZO');
+  const site = T.summarize(record);
+  assert.equal(site.value.focus.chosen_as, 'the substrate named by the committed binding');
+  assert.deepEqual(site.view.centerAtoms, site.view.measurements[0], 'the reaction centre, when the view is on the substrate');
+  const elsewhere = T.summarize(record, { focus: 'B/ILE101' });
+  assert.equal(elsewhere.value.focus.residue, 'B/ILE101');
+  assert.equal(elsewhere.value.focus.chosen_as, 'requested');
+  assert.deepEqual(elsewhere.view.focus, [record.structure.residues.find((r) => r.chain === 'B' && r.resseq === 101).index]);
+  assert.deepEqual(elsewhere.view.centerAtoms, [], 'centred on the residue asked for, not 12 Å away on the reaction centre');
+  // The reaction site is still measured and drawn: it is part of the result.
+  assert.equal(elsewhere.value.reaction_site.donor_to_carbonyl_carbon_angstrom, site.value.reaction_site.donor_to_carbonyl_carbon_angstrom);
+  assert.equal(elsewhere.view.measurements.length, 2);
+  // Asking for the substrate by name is the reaction-site view.
+  assert.deepEqual(T.summarize(record, { focus: 'B/AAE302' }).view.centerAtoms, site.view.centerAtoms);
+});
+
+test('a ligand modelled in two alternate locations is counted once, and the largest ligand is the one with most heavy atoms', async () => {
+  const { loader } = loaderFor(['6ZZO']);
+  const record = await loader.load('6ZZO');
+  const S = globalThis.EAgentStructure;
+  const residue = record.structure.residues.find((r) => S.residueLabel(r) === 'B/AAE302');
+  const heavy = residue.atoms.map((a) => record.structure.atoms[a]).filter((atom) => S.isHeavy(atom.element));
+  const names = new Set(heavy.map((atom) => atom.name));
+  assert.ok(heavy.length > names.size, 'the excerpt models some AAE302 atoms twice');
+  const listed = T.summarize(record).value.ligands.find((entry) => entry.residue === 'B/AAE302');
+  assert.equal(listed.heavy_atoms, names.size);
+  assert.deepEqual(listed.alternate_locations, ['A', 'B']);
+
+  // Five atoms modelled twice (ten records) is a smaller ligand than seven atoms modelled once.
+  const file = syntheticCif({ ligands: [
+    { comp: 'TWO', chain: 'A', seq: 401, atoms: [...ring(5, [0, 20, 0], 'A'), ...ring(5, [0.3, 20, 0], 'B')] },
+    { comp: 'ONE', chain: 'A', seq: 402, atoms: ring(7, [0, -20, 0]) },
+  ] });
+  const synthetic = await T.createLoader({ pins: pinsFor([]), fetch: fakeFetch({ '9XYZ': file }) }).load('9XYZ');
+  const { value } = T.summarize(synthetic);
+  assert.equal(value.focus.residue, 'A/ONE402');
+  assert.equal(value.focus.chosen_as, 'the largest ligand');
+  assert.deepEqual(value.ligands.map((entry) => [entry.residue, entry.heavy_atoms]), [['A/ONE402', 7], ['A/TWO401', 5]]);
+});
+
+test('a result fits the agent loop with its citation, however many chains the entry has', async () => {
+  const file = syntheticCif({ chains: 130, title: 'A very long title '.repeat(60) });
+  const loader = T.createLoader({ pins: pinsFor([]), fetch: fakeFetch({ '9XYZ': file }) });
+  const tools = T.compose({ tools: Reference.create(bundle), loader });
+  const result = await tools.execute({ interface: 'structure_view', arguments: { pdb_id: '9XYZ' } });
+  assert.equal(result.ok, true, result.refusal);
+  assert.ok(Buffer.byteLength(JSON.stringify(result.value)) < 8000);
+  assert.match(result.value.cite.row, /^structure-9XYZ-/);
+  const { model, entry } = result.value;
+  assert.equal(model.polymer_chains, 130);
+  assert.equal(model.chains.length, T.LIMITS.chains);
+  assert.equal(model.chains_not_listed, 130 - T.LIMITS.chains);
+  assert.equal(entry.title.length, 300);
+  assert.ok(entry.title.endsWith('…'), 'a clipped title says it is clipped');
+});
+
+test('a result too large for the agent loop is shortened, least useful lists first, counted, and said to be', () => {
+  const value = {
+    pdb_id: '9XYZ',
+    model: { polymer_chains: 30, chains: Array.from({ length: 24 }, (_, k) => ({ chain: `C${k}`, residues_observed: 300 })), chains_not_listed: 6 },
+    ligands: Array.from({ length: 16 }, (_, k) => ({ residue: `A/L${k}`, name: `${'n'.repeat(119)}…`, heavy_atoms: 6 })),
+    ligands_not_listed: 44,
+    focus: { residue: 'A/L0', pocket: Array.from({ length: 16 }, (_, k) => ({ residue: `A/ALA${k}`, closest_angstrom: 3.5 + k / 10 })), pocket_not_listed: 9 },
+    measurements: [{ atoms: ['A/L0/C1', 'A/L1/C1'], distance_angstrom: 3.123 }],
+    notes: Array.from({ length: 12 }, (_, k) => `${k} ${'x'.repeat(318)}`),
+  };
+  const before = Buffer.byteLength(JSON.stringify(value));
+  assert.ok(before > T.RESULT_BUDGET, `the test value is ${before} bytes`);
+  const fitted = T.fitResult(JSON.parse(JSON.stringify(value)));
+  assert.ok(Buffer.byteLength(JSON.stringify(fitted)) <= T.RESULT_BUDGET);
+  assert.equal(fitted.ligands.length + fitted.ligands_not_listed, 60);
+  assert.equal(fitted.focus.pocket.length + fitted.focus.pocket_not_listed, 25);
+  assert.equal(fitted.model.chains.length + fitted.model.chains_not_listed, 30);
+  assert.equal(fitted.ligands.length, 8, 'the first cut halves the ligand list');
+  assert.match(fitted.shortened, /^To fit the agent loop, fewer ligands/);
+  assert.deepEqual(fitted.measurements, value.measurements, 'measurements asked for are never dropped');
+  // A result that fits is returned as it is, and one that cannot be made to fit is refused.
+  const small = { pdb_id: '6ZZO', ligands: [] };
+  assert.equal(T.fitResult(small), small);
+  assert.equal(small.shortened, undefined);
+  assert.throws(() => T.fitResult({ measurements: [{ refusal: 'x'.repeat(9000) }] }), (error) => error.kind === 'too_large');
 });
 
 test('measurement labels split on hyphens only after an atom name, so negative residue numbers survive', () => {

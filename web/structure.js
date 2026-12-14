@@ -96,164 +96,399 @@
   // Python's float() accepts surrounding whitespace, a sign, exponents, "inf"
   // and "nan". Coordinates must be finite here: an infinite or undefined
   // position is not a position, and every measurement from it would be one too.
+  // The patterns are checked character by character, the same test as
+  // /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/ and /^[+-]?\d+$/, because a
+  // large entry has millions of them.
+  const isDigit = code => code >= 48 && code <= 57;
+  function isDecimal(text) {
+    const n = text.length;
+    let i = 0, whole = 0, fraction = 0;
+    if (i < n && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i += 1;
+    while (i < n && isDigit(text.charCodeAt(i))) { i += 1; whole += 1; }
+    if (i < n && text.charCodeAt(i) === 46) {
+      i += 1;
+      while (i < n && isDigit(text.charCodeAt(i))) { i += 1; fraction += 1; }
+    }
+    if (!whole && !fraction) return false;
+    if (i < n && (text.charCodeAt(i) | 32) === 101) {
+      i += 1;
+      if (i < n && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i += 1;
+      let exponent = 0;
+      while (i < n && isDigit(text.charCodeAt(i))) { i += 1; exponent += 1; }
+      if (!exponent) return false;
+    }
+    return i === n;
+  }
+  function isInteger(text) {
+    const n = text.length;
+    let i = 0;
+    if (i < n && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i += 1;
+    if (i === n) return false;
+    while (i < n) { if (!isDigit(text.charCodeAt(i))) return false; i += 1; }
+    return true;
+  }
+  // `where` names the row; it may be a function, so a row's name is written
+  // only for a row that is refused.
+  const place = where => (typeof where === 'function' ? where() : where);
   function number(token, what, where) {
     const text = typeof token === 'string' ? token.trim() : '';
-    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) throw new StructureParseError(`${where}: ${what} is not a number: ${JSON.stringify(token)}`);
+    if (!isDecimal(text)) throw new StructureParseError(`${place(where)}: ${what} is not a number: ${JSON.stringify(token)}`);
     const value = Number(text);
-    if (!Number.isFinite(value)) throw new StructureParseError(`${where}: ${what} is not a finite number: ${JSON.stringify(token)}`);
+    if (!Number.isFinite(value)) throw new StructureParseError(`${place(where)}: ${what} is not a finite number: ${JSON.stringify(token)}`);
     return value;
   }
   function integer(token, what, where) {
     const text = typeof token === 'string' ? token.trim() : '';
-    if (!/^[+-]?\d+$/.test(text)) throw new StructureParseError(`${where}: ${what} is not an integer: ${JSON.stringify(token)}`);
+    if (!isInteger(text)) throw new StructureParseError(`${place(where)}: ${what} is not an integer: ${JSON.stringify(token)}`);
     return Number(text);
   }
 
-  // ---- mmCIF tokens (structure_io._cif_tokens) --------------------------------
-  const LINE_BREAKS = new Set(['\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029']);
-  const stripBreak = line => (line.endsWith('\r\n') ? line.slice(0, -2) : line.length && LINE_BREAKS.has(line[line.length - 1]) ? line.slice(0, -1) : line);
-  // The whole text is read once. Whitespace is a space or a tab; a quote closes
-  // a quoted value only when whitespace or the end of the line follows it; a line
-  // that starts with ";" opens a text field that the next such line closes; "#"
-  // at the start of a token comments out the rest of the line.
-  function cifTokens(text) {
-    const values = [], quoted = [];
-    const n = text.length;
-    let pos = 0, line = 1;
-    // Line breaks are those of Python's str.splitlines(), which the reader ported here uses.
-    const isBreak = index => LINE_BREAKS.has(text[index]);
-    const endOfLine = index => index >= n || isBreak(index);
-    const nextLine = index => {
-      while (index < n && !isBreak(index)) index += 1;
-      if (index < n && text[index] === '\r' && text[index + 1] === '\n') index += 2;
-      else if (index < n) index += 1;
-      return index;
+  // One shape for every atom, and its names held once per file rather than once
+  // per atom: an entry of millions of atoms then fits in a browser tab.
+  class Atom {
+    constructor(serial, name, element, resname, chain, resseq, icode, altloc, x, y, z, occupancy, b, het, model, inferred) {
+      this.serial = serial; this.name = name; this.element = element; this.resname = resname; this.chain = chain;
+      this.resseq = resseq; this.icode = icode; this.altloc = altloc; this.x = x; this.y = y; this.z = z;
+      this.occupancy = occupancy; this.b = b; this.het = het; this.model = model; this.inferred = inferred;
+      this.index = -1; this.residue = -1;
+    }
+  }
+  function interner() {
+    const known = new Map();
+    return text => {
+      const found = known.get(text);
+      if (found !== undefined) return found;
+      known.set(text, text);
+      return text;
     };
-    let lineStart = true;
-    while (pos < n) {
-      const ch = text[pos];
-      if (lineStart && ch === ';') {
-        // A text field: this line after the ";" and every line up to the closing ";".
-        const opened = line;
-        const parts = [];
-        let start = pos + 1;
-        let cursor = nextLine(pos);
-        parts.push(stripBreak(text.slice(start, cursor)));
-        line += 1;
-        let closed = false;
-        while (cursor < n) {
-          if (text[cursor] === ';') { closed = true; break; }
-          const after = nextLine(cursor);
-          parts.push(stripBreak(text.slice(cursor, after)));
-          cursor = after;
-          line += 1;
+  }
+
+  // ---- mmCIF tokens (structure_io._cif_tokens) --------------------------------
+  // Line breaks are those of Python's str.splitlines(), which the reader ported
+  // here uses. Whitespace is a space or a tab; a quote closes a quoted value only
+  // when whitespace or the end of the line follows it; a line that starts with
+  // ";" opens a text field that the next such line closes; "#" at the start of a
+  // token comments out the rest of the line.
+  //
+  // The text is taken in pieces as it arrives and read line by line, so a file
+  // is never held whole: a line cut by the end of a piece waits for its rest,
+  // and a "\r" at the end of a piece for a "\n" that would make it one break.
+  const LINE_BREAK = /\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
+  const PIECE = 1 << 20;
+  function cifTokenizer(emit) {
+    let carry = '', line = 0, field = null, opened = 0;
+    function scan(text, from) {
+      const n = text.length;
+      let pos = from;
+      while (pos < n) {
+        const code = text.charCodeAt(pos);
+        if (code === 32 || code === 9) { pos += 1; continue; }
+        if (code === 35) return;
+        if (code === 39 || code === 34) {
+          let index = pos + 1, closed = false;
+          while (index < n) {
+            if (text.charCodeAt(index) === code) {
+              const after = index + 1 < n ? text.charCodeAt(index + 1) : 32;
+              if (after === 32 || after === 9) { closed = true; break; }
+            }
+            index += 1;
+          }
+          if (!closed) throw new StructureParseError(`mmCIF line ${line}: unterminated ${String.fromCharCode(code)} quoted value`);
+          emit(text.slice(pos + 1, index), true);
+          pos = index + 1;
+          continue;
         }
-        if (!closed) throw new StructureParseError(`mmCIF line ${opened}: unterminated ';' multiline value`);
-        values.push(parts.join('\n').trim());
-        quoted.push(true);
-        pos = cursor + 1; // the rest of the closing line holds further tokens
-        lineStart = false;
-        continue;
-      }
-      if (isBreak(pos)) {
-        pos = nextLine(pos);
-        line += 1;
-        lineStart = true;
-        continue;
-      }
-      lineStart = false;
-      if (ch === ' ' || ch === '\t') { pos += 1; continue; }
-      if (ch === '#') {
-        while (pos < n && !isBreak(pos)) pos += 1;
-        continue;
-      }
-      if (ch === '\'' || ch === '"') {
         let index = pos + 1;
-        let closed = false;
-        while (!endOfLine(index)) {
-          if (text[index] === ch && (endOfLine(index + 1) || text[index + 1] === ' ' || text[index + 1] === '\t')) { closed = true; break; }
+        while (index < n) {
+          const next = text.charCodeAt(index);
+          if (next === 32 || next === 9) break;
           index += 1;
         }
-        if (!closed) throw new StructureParseError(`mmCIF line ${line}: unterminated ${ch} quoted value`);
-        values.push(text.slice(pos + 1, index));
-        quoted.push(true);
-        pos = index + 1;
-        continue;
+        emit(text.slice(pos, index), false);
+        pos = index;
       }
-      let index = pos;
-      while (index < n && text[index] !== ' ' && text[index] !== '\t' && !isBreak(index)) index += 1;
-      values.push(text.slice(pos, index));
-      quoted.push(false);
-      pos = index;
     }
+    function take(text) {
+      line += 1;
+      const semicolon = text.charCodeAt(0) === 59;
+      if (field) {
+        // The closing ";" ends the value; the rest of its line holds further tokens.
+        if (semicolon) { const value = field.join('\n').trim(); field = null; emit(value, true); scan(text, 1); }
+        else field.push(text);
+        return;
+      }
+      if (semicolon) { field = [text.slice(1)]; opened = line; return; }
+      scan(text, 0);
+    }
+    function feed(piece, final) {
+      let data = carry + piece, held = '';
+      if (!final && data.length && data.charCodeAt(data.length - 1) === 13) { held = '\r'; data = data.slice(0, -1); }
+      const lines = data.split(LINE_BREAK);
+      const last = lines.pop();
+      carry = final ? '' : last + held;
+      for (let k = 0; k < lines.length; k += 1) take(lines[k]);
+      if (final && last) take(last);
+    }
+    return {
+      push(text) { for (let start = 0; start < text.length; start += PIECE) feed(text.slice(start, start + PIECE), false); },
+      end() {
+        feed('', true);
+        if (field) throw new StructureParseError(`mmCIF line ${opened}: unterminated ';' multiline value`);
+      },
+    };
+  }
+  function cifTokens(text) {
+    const values = [], quoted = [];
+    const tokens = cifTokenizer((value, isQuoted) => { values.push(value); quoted.push(isQuoted); });
+    tokens.push(text);
+    tokens.end();
     return {values, quoted};
   }
 
+  // A keyword ends a loop's values: a tag, loop_, stop_, or a data_, save_ or
+  // global_ heading, written in any case. A quoted value is never one.
   function isCifKeyword(value, isQuoted) {
     if (isQuoted) return false;
-    const low = value.toLowerCase();
-    return value.startsWith('_') || low === 'loop_' || low === 'stop_' || low.startsWith('data_')
-      || low.startsWith('save_') || low.startsWith('global_');
+    const code = value.charCodeAt(0), lower = code | 32;
+    if (code === 95) return true;
+    if (lower === 108) return value.length === 5 && value.toLowerCase() === 'loop_';
+    if (lower === 115) return (value.length === 5 && value.toLowerCase() === 'stop_') || value.slice(0, 5).toLowerCase() === 'save_';
+    if (lower === 100) return value.slice(0, 5).toLowerCase() === 'data_';
+    if (lower === 103) return value.slice(0, 7).toLowerCase() === 'global_';
+    return false;
   }
 
   // The _atom_site loop (structure_io._extract_atom_site_loop) and the named
-  // categories (structure_io.mmcif_categories), from one pass over the tokens.
-  // Categories come back as {tags, values, width}: a loop keeps its rows flat,
-  // and a single-value category is one row.
-  function readCif(text, wanted) {
-    const {values: tokens, quoted} = cifTokens(text);
-    const n = tokens.length;
-    let atomSite = null;
+  // categories (structure_io.mmcif_categories), read token by token as the
+  // tokenizer finds them. Categories come back as {tags, values, width}: a loop
+  // keeps its rows flat, and a single-value category is one row. The rows of the
+  // first _atom_site loop go to `site` one at a time and are never kept as text.
+  //
+  // A reader that tokenizes a whole file first meets the problems of a file in
+  // this order: a token that cannot be read, wherever it is; then the first
+  // malformed loop; then the coordinate tags; then the first row that cannot be
+  // read. So only a token error stops this reader at once. The others are kept
+  // until the end, and the first of the earliest kind is the one reported.
+  const SKIP = 0, ROWS = 1, KEEP = 2;
+  function cifReader(wanted, site) {
     const categories = Object.create(null);
-    let i = 0;
-    while (i < n) {
-      const value = tokens[i], isQuoted = quoted[i];
-      if (!isQuoted && value.toLowerCase() === 'loop_') {
-        i += 1;
-        const tags = [];
-        while (i < n && !quoted[i] && tokens[i].startsWith('_')) { tags.push(tokens[i]); i += 1; }
-        const start = i;
-        while (i < n && !isCifKeyword(tokens[i], quoted[i])) i += 1;
-        if (!tags.length) continue;
+    const short = interner();
+    let problem = null, found = false;
+    let mode = 0, tag = '', tags = null, kind = SKIP, count = 0, values = null, row = null, width = 0;
+    const fail = message => { if (!problem) problem = new StructureParseError(message); };
+    function startValues() {
+      mode = 3; kind = SKIP; count = 0; values = null;
+      if (!tags.length || problem) return;
+      if (tags[0].toLowerCase().startsWith('_atom_site.')) {
+        if (found) return; // the first coordinate loop is the one read
+        found = true;
+        kind = ROWS; width = tags.length; row = new Array(width);
+        site.begin(tags);
+        return;
+      }
+      if (wanted.has(tags[0].split('.', 1)[0].toLowerCase())) { kind = KEEP; values = []; }
+    }
+    function endLoop() {
+      if (kind === ROWS) {
+        if (!count) fail('mmCIF: the _atom_site loop_ declares tags but holds no rows');
+        else if (count % width !== 0) {
+          fail(`mmCIF: the _atom_site loop_ has ${count} values for ${width} tags, which is not a whole number of rows. Refusing to parse a truncated atom list.`);
+        }
+      } else if (kind === KEEP) {
         const category = tags[0].split('.', 1)[0].toLowerCase();
-        const count = i - start;
-        if (tags[0].toLowerCase().startsWith('_atom_site.')) {
-          if (atomSite) continue; // the first coordinate loop is the one read
-          if (!count) throw new StructureParseError('mmCIF: the _atom_site loop_ declares tags but holds no rows');
-          if (count % tags.length !== 0) {
-            throw new StructureParseError(`mmCIF: the _atom_site loop_ has ${count} values for ${tags.length} tags, which is not a whole number of rows. Refusing to parse a truncated atom list.`);
+        if (count % tags.length !== 0) fail(`mmCIF: the ${category} loop_ has ${count} values for ${tags.length} tags, which is not a whole number of rows`);
+        else {
+          const names = tags.map(name => (name.includes('.') ? name.slice(name.indexOf('.') + 1) : name));
+          const existing = categories[category];
+          if (existing && existing.tags.join('\u0000') === names.join('\u0000')) for (const value of values) existing.values.push(value);
+          else if (!existing) categories[category] = {tags: names, values, width: names.length};
+        }
+      }
+      mode = 0; kind = SKIP; tags = null; values = null; row = null;
+    }
+    function item(name, value) {
+      const dot = name.indexOf('.');
+      const category = name.slice(0, dot).toLowerCase();
+      if (!wanted.has(category)) return;
+      let single = categories[category];
+      if (!single) { single = {tags: [], values: [], width: 0, single: true}; categories[category] = single; }
+      if (single.single) { single.tags.push(name.slice(dot + 1)); single.values.push(value); single.width = single.tags.length; }
+    }
+    function token(value, isQuoted) {
+      // A token that ends a loop or follows a tag that had no value is then read as what it is.
+      for (;;) {
+        if (mode === 3) {
+          if (!isCifKeyword(value, isQuoted)) {
+            if (kind === ROWS) {
+              row[count % width] = value;
+              count += 1;
+              if (count % width === 0) site.row(row);
+            } else {
+              if (kind === KEEP) values.push(value.length <= 12 ? short(value) : value);
+              count += 1;
+            }
+            return;
           }
-          atomSite = {tags, values: tokens.slice(start, i), width: tags.length};
+          endLoop();
           continue;
         }
-        if (!wanted.has(category)) continue;
-        if (count % tags.length !== 0) {
-          throw new StructureParseError(`mmCIF: the ${category} loop_ has ${count} values for ${tags.length} tags, which is not a whole number of rows`);
+        if (mode === 2) {
+          if (!isQuoted && value.charCodeAt(0) === 95) { tags.push(value); return; }
+          startValues();
+          continue;
         }
-        const names = tags.map(tag => (tag.includes('.') ? tag.slice(tag.indexOf('.') + 1) : tag));
-        const existing = categories[category];
-        if (existing && existing.tags.join('\u0000') === names.join('\u0000')) existing.values.push(...tokens.slice(start, i));
-        else if (!existing) categories[category] = {tags: names, values: tokens.slice(start, i), width: names.length};
-        continue;
-      }
-      if (!isQuoted && value.startsWith('_') && value.includes('.')) {
-        // A tag and its value. A tag followed by a keyword has no value, and the
-        // keyword is read as what it is rather than swallowed as the value.
-        const hasValue = i + 1 < n && !isCifKeyword(tokens[i + 1], quoted[i + 1]);
-        const dot = value.indexOf('.');
-        const category = value.slice(0, dot).toLowerCase(), item = value.slice(dot + 1);
-        if (wanted.has(category) && hasValue) {
-          let row = categories[category];
-          if (!row) { row = {tags: [], values: [], width: 0, single: true}; categories[category] = row; }
-          if (row.single) { row.tags.push(item); row.values.push(tokens[i + 1]); row.width = row.tags.length; }
+        if (mode === 1) {
+          // A tag followed by a keyword has no value, and the keyword is read as what it is.
+          mode = 0;
+          if (!isCifKeyword(value, isQuoted)) { item(tag, value); return; }
+          continue;
         }
-        i += hasValue ? 2 : 1;
-        continue;
+        if (!isQuoted && value.length === 5 && value.toLowerCase() === 'loop_') { tags = []; mode = 2; return; }
+        if (!isQuoted && value.charCodeAt(0) === 95 && value.includes('.')) { tag = value; mode = 1; }
+        return;
       }
-      i += 1;
     }
-    if (!atomSite) throw new StructureParseError("mmCIF: no '_atom_site' loop_ found; this file carries no coordinates this reader can interpret");
-    return {atomSite, categories};
+    return {
+      token,
+      end() {
+        if (mode === 2) startValues();
+        if (mode === 3) endLoop();
+        mode = 0;
+        return {problem, found, categories};
+      },
+    };
+  }
+
+  // The rows of _atom_site, made into atoms as they come. Rows of every model
+  // are read and checked, as structure_io does; only the model asked for (or
+  // the first) is kept.
+  function atomSiteRows(model) {
+    const intern = interner();
+    const atoms = [], modelsPresent = [], notes = [];
+    const seenModels = new Set();
+    let problem = null, failed = null, rows = 0, keep = model === null || model === undefined ? null : model;
+    let iX, iY, iZ, iEl, iGroup, iSerial, iNameAuth, iNameLabel, iAlt, iCompAuth, iCompLabel, iAsymAuth, iAsymLabel, iSeqAuth, iSeqLabel, iIcode, iOcc, iB, iModel;
+    const where = () => `mmCIF _atom_site row ${rows}`;
+    function begin(tags) {
+      const index = new Map(tags.map((name, k) => [name.toLowerCase(), k]));
+      const col = (...names) => {
+        for (const name of names) {
+          const k = index.get(`_atom_site.${name.toLowerCase()}`);
+          if (k !== undefined) return k;
+        }
+        return null;
+      };
+      iX = col('Cartn_x'); iY = col('Cartn_y'); iZ = col('Cartn_z');
+      iEl = col('type_symbol');
+      iGroup = col('group_PDB'); iSerial = col('id');
+      iNameAuth = col('auth_atom_id'); iNameLabel = col('label_atom_id');
+      iAlt = col('label_alt_id', 'auth_alt_id', 'pdbx_label_alt_id');
+      iCompAuth = col('auth_comp_id'); iCompLabel = col('label_comp_id');
+      iAsymAuth = col('auth_asym_id'); iAsymLabel = col('label_asym_id');
+      iSeqAuth = col('auth_seq_id'); iSeqLabel = col('label_seq_id');
+      iIcode = col('pdbx_PDB_ins_code'); iOcc = col('occupancy'); iB = col('B_iso_or_equiv'); iModel = col('pdbx_PDB_model_num');
+      const missing = [['Cartn_x', iX], ['Cartn_y', iY], ['Cartn_z', iZ]].filter(([, k]) => k === null).map(([name]) => '_atom_site.' + name);
+      if (missing.length) problem = new StructureParseError(`mmCIF: the _atom_site loop_ is missing required tag(s): ${missing.join(', ')}`);
+      else if (iEl === null) {
+        problem = new StructureParseError('mmCIF: the _atom_site loop_ has no _atom_site.type_symbol. The element cannot be inferred from an unpadded mmCIF atom name without confusing e.g. calcium with C-alpha, so this file is rejected rather than guessed at.');
+      } else if (iNameAuth === null && iNameLabel === null) problem = new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_atom_id nor label_atom_id; atoms cannot be named');
+      else if (iCompAuth === null && iCompLabel === null) problem = new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_comp_id nor label_comp_id; residues cannot be identified');
+      else if (iAsymAuth === null && iAsymLabel === null) problem = new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_asym_id nor label_asym_id; chains cannot be identified');
+      else if (iSeqAuth === null && iSeqLabel === null) problem = new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_seq_id nor label_seq_id; residues cannot be numbered');
+      if (iSeqAuth === null) notes.push('numbering: auth_seq_id is absent; label_seq_id was used instead. label_seq_id is an entity-local 1..n index and is NOT the published author numbering -- every residue number derived from this structure must be treated as provisional.');
+      if (iAsymAuth === null) notes.push('numbering: auth_asym_id is absent; label_asym_id was used as the chain identifier and will not match chain names in the literature');
+    }
+    const cell = (values, k) => {
+      if (k === null) return null;
+      const value = values[k];
+      return value === '.' || value === '?' ? null : value;
+    };
+    function convert(values) {
+      let group = cell(values, iGroup) || 'ATOM';
+      if (group !== 'ATOM' && group !== 'HETATM') {
+        group = group.toUpperCase();
+        if (group !== 'ATOM' && group !== 'HETATM') throw new StructureParseError(`${where()}: unexpected group_PDB value ${JSON.stringify(group)}; expected ATOM or HETATM`);
+      }
+      const x = number(values[iX], 'Cartn_x', where);
+      const y = number(values[iY], 'Cartn_y', where);
+      const z = number(values[iZ], 'Cartn_z', where);
+      const element = cell(values, iEl);
+      if (!element) throw new StructureParseError(`${where()}: _atom_site.type_symbol is null; the element is required and is not inferred`);
+      const name = cell(values, iNameAuth) || cell(values, iNameLabel);
+      if (!name) throw new StructureParseError(`${where()}: atom has no usable atom id`);
+      const resname = cell(values, iCompAuth) || cell(values, iCompLabel);
+      if (!resname) throw new StructureParseError(`${where()}: atom has no usable component id`);
+      const chain = cell(values, iAsymAuth) || cell(values, iAsymLabel);
+      if (!chain) throw new StructureParseError(`${where()}: atom has no usable chain id`);
+      let seq = cell(values, iSeqAuth);
+      if (seq === null) seq = cell(values, iSeqLabel);
+      if (seq === null) throw new StructureParseError(`${where()}: both auth_seq_id and label_seq_id are null, so this atom cannot be assigned to a numbered residue`);
+      const resseq = integer(seq, 'residue sequence number', where);
+      const serialToken = cell(values, iSerial);
+      const serial = serialToken ? integer(serialToken, 'atom id', where) : rows;
+      const occToken = cell(values, iOcc), bToken = cell(values, iB), modelToken = cell(values, iModel);
+      const modelNumber = modelToken ? integer(modelToken, 'pdbx_PDB_model_num', where) : 1;
+      if (!seenModels.has(modelNumber)) { seenModels.add(modelNumber); modelsPresent.push(modelNumber); }
+      const occupancy = occToken ? number(occToken, 'occupancy', where) : null;
+      const b = bToken ? number(bToken, 'B_iso_or_equiv', where) : null;
+      if (keep === null) keep = modelNumber;
+      if (modelNumber !== keep) return;
+      atoms.push(new Atom(serial, intern(name.trim()), intern(element.trim().toUpperCase()), intern(resname.trim()), intern(chain.trim()), resseq,
+        intern((cell(values, iIcode) || '').trim()), intern((cell(values, iAlt) || '').trim()), x, y, z, occupancy, b, group === 'HETATM', modelNumber, false));
+    }
+    return {
+      begin,
+      row(values) {
+        rows += 1;
+        if (problem || failed) return;
+        try { convert(values); } catch (error) { failed = error; }
+      },
+      result: () => ({problem, failed, rows, atoms, modelsPresent, notes}),
+    };
+  }
+
+  const WANTED = new Set(['_entry', '_struct', '_exptl', '_refine', '_reflns', '_em_3d_reconstruction', '_struct_conf',
+    '_struct_sheet_range', '_pdbx_poly_seq_scheme', '_entity', '_chem_comp', '_ma_qa_metric', '_ma_qa_metric_global',
+    '_ma_model_list', '_pdbx_database_status', '_pdbx_audit_revision_history']);
+
+  // An mmCIF file read in pieces: push() each piece of text as it arrives, then
+  // finish() for the structure. parseMmcif() is the same with one piece.
+  function mmcifReader({id = null, model = null} = {}) {
+    const site = atomSiteRows(model);
+    const cif = cifReader(WANTED, site);
+    const tokens = cifTokenizer(cif.token);
+    let done = false;
+    return {
+      push(text) {
+        if (done) throw new Error('this reader has finished');
+        tokens.push(text);
+      },
+      finish() {
+        if (done) throw new Error('this reader has finished');
+        done = true;
+        tokens.end();
+        const {problem, found, categories} = cif.end();
+        if (problem) throw problem;
+        if (!found) throw new StructureParseError("mmCIF: no '_atom_site' loop_ found; this file carries no coordinates this reader can interpret");
+        const rows = site.result();
+        if (rows.problem) throw rows.problem;
+        if (rows.failed) throw rows.failed;
+        if (!rows.rows) throw new StructureParseError('mmCIF: the _atom_site loop_ produced no atoms');
+        const meta = mmcifMeta(categories);
+        const structure = assemble(rows.atoms, {id: id || meta.entry || 'inline', format: 'mmcif', modelsPresent: rows.modelsPresent, model, notes: rows.notes, meta});
+        applyFileSecondaryStructure(structure, mmcifHelices(categories), mmcifSheets(categories));
+        structure.sequences = mmcifSequences(categories, structure);
+        finish(structure);
+        return structure;
+      },
+    };
+  }
+
+  function parseMmcif(text, {id = null, model = null} = {}) {
+    if (typeof text !== 'string') throw new StructureParseError('mmCIF: expected the file contents as text');
+    const reader = mmcifReader({id, model});
+    reader.push(text);
+    return reader.finish();
   }
 
   // Rows of a category as objects keyed by item name (CIF nulls kept as written).
@@ -268,88 +503,6 @@
     return out;
   }
   const cifValue = value => (value === undefined || CIF_NULL.has(value) ? null : value);
-
-  const WANTED = new Set(['_entry', '_struct', '_exptl', '_refine', '_reflns', '_em_3d_reconstruction', '_struct_conf',
-    '_struct_sheet_range', '_pdbx_poly_seq_scheme', '_entity', '_chem_comp', '_ma_qa_metric', '_ma_qa_metric_global',
-    '_ma_model_list', '_pdbx_database_status', '_pdbx_audit_revision_history']);
-
-  function parseMmcif(text, {id = null, model = null} = {}) {
-    if (typeof text !== 'string') throw new StructureParseError('mmCIF: expected the file contents as text');
-    const {atomSite, categories} = readCif(text, WANTED);
-    const index = new Map(atomSite.tags.map((tag, k) => [tag.toLowerCase(), k]));
-    const col = (...names) => {
-      for (const name of names) {
-        const k = index.get(`_atom_site.${name.toLowerCase()}`);
-        if (k !== undefined) return k;
-      }
-      return null;
-    };
-    const iX = col('Cartn_x'), iY = col('Cartn_y'), iZ = col('Cartn_z');
-    const missing = [['Cartn_x', iX], ['Cartn_y', iY], ['Cartn_z', iZ]].filter(([, k]) => k === null).map(([name]) => '_atom_site.' + name);
-    if (missing.length) throw new StructureParseError(`mmCIF: the _atom_site loop_ is missing required tag(s): ${missing.join(', ')}`);
-    const iEl = col('type_symbol');
-    if (iEl === null) {
-      throw new StructureParseError('mmCIF: the _atom_site loop_ has no _atom_site.type_symbol. The element cannot be inferred from an unpadded mmCIF atom name without confusing e.g. calcium with C-alpha, so this file is rejected rather than guessed at.');
-    }
-    const iGroup = col('group_PDB'), iSerial = col('id');
-    const iNameAuth = col('auth_atom_id'), iNameLabel = col('label_atom_id');
-    const iAlt = col('label_alt_id', 'auth_alt_id', 'pdbx_label_alt_id');
-    const iCompAuth = col('auth_comp_id'), iCompLabel = col('label_comp_id');
-    const iAsymAuth = col('auth_asym_id'), iAsymLabel = col('label_asym_id');
-    const iSeqAuth = col('auth_seq_id'), iSeqLabel = col('label_seq_id');
-    const iIcode = col('pdbx_PDB_ins_code'), iOcc = col('occupancy'), iB = col('B_iso_or_equiv'), iModel = col('pdbx_PDB_model_num');
-    if (iNameAuth === null && iNameLabel === null) throw new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_atom_id nor label_atom_id; atoms cannot be named');
-    if (iCompAuth === null && iCompLabel === null) throw new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_comp_id nor label_comp_id; residues cannot be identified');
-    if (iAsymAuth === null && iAsymLabel === null) throw new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_asym_id nor label_asym_id; chains cannot be identified');
-    if (iSeqAuth === null && iSeqLabel === null) throw new StructureParseError('mmCIF: the _atom_site loop_ carries neither auth_seq_id nor label_seq_id; residues cannot be numbered');
-    const notes = [];
-    if (iSeqAuth === null) notes.push('numbering: auth_seq_id is absent; label_seq_id was used instead. label_seq_id is an entity-local 1..n index and is NOT the published author numbering -- every residue number derived from this structure must be treated as provisional.');
-    if (iAsymAuth === null) notes.push('numbering: auth_asym_id is absent; label_asym_id was used as the chain identifier and will not match chain names in the literature');
-
-    const {values, width} = atomSite;
-    const at = (row, k) => (k === null ? null : cifValue(values[row * width + k]));
-    const atoms = [], modelsPresent = [];
-    const total = values.length / width;
-    for (let row = 0; row < total; row += 1) {
-      const where = `mmCIF _atom_site row ${row + 1}`;
-      const group = (at(row, iGroup) || 'ATOM').toUpperCase();
-      if (group !== 'ATOM' && group !== 'HETATM') throw new StructureParseError(`${where}: unexpected group_PDB value ${JSON.stringify(group)}; expected ATOM or HETATM`);
-      const x = number(values[row * width + iX], 'Cartn_x', where);
-      const y = number(values[row * width + iY], 'Cartn_y', where);
-      const z = number(values[row * width + iZ], 'Cartn_z', where);
-      const element = at(row, iEl);
-      if (!element) throw new StructureParseError(`${where}: _atom_site.type_symbol is null; the element is required and is not inferred`);
-      const name = at(row, iNameAuth) || at(row, iNameLabel);
-      if (!name) throw new StructureParseError(`${where}: atom has no usable atom id`);
-      const resname = at(row, iCompAuth) || at(row, iCompLabel);
-      if (!resname) throw new StructureParseError(`${where}: atom has no usable component id`);
-      const chain = at(row, iAsymAuth) || at(row, iAsymLabel);
-      if (!chain) throw new StructureParseError(`${where}: atom has no usable chain id`);
-      let seq = at(row, iSeqAuth);
-      if (seq === null) seq = at(row, iSeqLabel);
-      if (seq === null) throw new StructureParseError(`${where}: both auth_seq_id and label_seq_id are null, so this atom cannot be assigned to a numbered residue`);
-      const resseq = integer(seq, 'residue sequence number', where);
-      const serialToken = at(row, iSerial);
-      const serial = serialToken ? integer(serialToken, 'atom id', where) : row + 1;
-      const occToken = at(row, iOcc), bToken = at(row, iB), modelToken = at(row, iModel);
-      const modelNumber = modelToken ? integer(modelToken, 'pdbx_PDB_model_num', where) : 1;
-      if (!modelsPresent.includes(modelNumber)) modelsPresent.push(modelNumber);
-      atoms.push({
-        serial, name: name.trim(), element: element.trim().toUpperCase(), resname: resname.trim(), chain: chain.trim(),
-        resseq, icode: (at(row, iIcode) || '').trim(), altloc: (at(row, iAlt) || '').trim(), x, y, z,
-        occupancy: occToken ? number(occToken, 'occupancy', where) : null,
-        b: bToken ? number(bToken, 'B_iso_or_equiv', where) : null,
-        het: group === 'HETATM', model: modelNumber, inferred: false,
-      });
-    }
-    if (!atoms.length) throw new StructureParseError('mmCIF: the _atom_site loop_ produced no atoms');
-    const meta = mmcifMeta(categories);
-    const structure = assemble(atoms, {id: id || meta.entry || 'inline', format: 'mmcif', modelsPresent, model, notes, meta});
-    applyFileSecondaryStructure(structure, mmcifHelices(categories), mmcifSheets(categories));
-    structure.sequences = mmcifSequences(categories, structure);
-    finish(structure);
-    return structure;
-  }
 
   function mmcifMeta(categories) {
     const first = name => rows(categories[name])[0] || {};
@@ -425,7 +578,7 @@
 
   function residueLookup(structure, chain) {
     const lookup = new Map();
-    const entry = structure.chains.find(item => item.id === chain);
+    const entry = chainNamed(structure, chain);
     for (const r of entry ? entry.residues : []) {
       const residue = structure.residues[r];
       lookup.set(`${residue.resseq}|${residue.icode}|${residue.resname}`, r);
@@ -525,16 +678,16 @@
       let element;
       if (elToken) element = elToken.toUpperCase();
       else { element = elementFromPdbName(nameField); inferredCount += 1; }
-      atoms.push({
-        serial, name: nameField.trim(), element, resname, chain: raw.slice(21, 22).trim(),
-        resseq: integer(raw.slice(22, 26).trim(), 'residue sequence number', where), icode: raw.slice(26, 27).trim(),
-        altloc: raw.slice(16, 17).trim(),
-        x: number(raw.slice(30, 38).trim(), 'x coordinate', where), y: number(raw.slice(38, 46).trim(), 'y coordinate', where),
-        z: number(raw.slice(46, 54).trim(), 'z coordinate', where),
-        occupancy: occToken ? number(occToken, 'occupancy', where) : null,
-        b: bToken ? number(bToken, 'B-factor/pLDDT', where) : null,
-        het: record === 'HETATM', model: currentModel, inferred: !elToken,
-      });
+      atoms.push(new Atom(
+        serial, nameField.trim(), element, resname, raw.slice(21, 22).trim(),
+        integer(raw.slice(22, 26).trim(), 'residue sequence number', where), raw.slice(26, 27).trim(),
+        raw.slice(16, 17).trim(),
+        number(raw.slice(30, 38).trim(), 'x coordinate', where), number(raw.slice(38, 46).trim(), 'y coordinate', where),
+        number(raw.slice(46, 54).trim(), 'z coordinate', where),
+        occToken ? number(occToken, 'occupancy', where) : null,
+        bToken ? number(bToken, 'B-factor/pLDDT', where) : null,
+        record === 'HETATM', currentModel, !elToken,
+      ));
     }
     if (!atoms.length) throw new StructureParseError('no ATOM or HETATM records found; this is not a usable coordinate file');
     if (inferredCount) notes.push(`elements: ${inferredCount} atom(s) had no element column and the element was inferred from the atom-name padding; mmCIF carries type_symbol explicitly and should be preferred`);
@@ -554,35 +707,44 @@
     if (model !== null && model !== undefined && !modelsPresent.includes(model)) {
       throw new StructureParseError(`model ${model} is not present; file has [${modelsPresent.join(', ')}]`);
     }
-    const atoms = allAtoms.filter(atom => atom.model === selected);
+    let atoms = allAtoms;
+    if (allAtoms.some(atom => atom.model !== selected)) atoms = allAtoms.filter(atom => atom.model === selected);
     if (!atoms.length) throw new StructureParseError(`model ${selected} contains no atoms`);
     const parseNotes = [...notes];
     const chains = [], chainById = new Map(), residues = [], residueByKey = new Map();
     const split = new Set(), authorNames = new Map();
-    let lastKey = null;
-    atoms.forEach((atom, index) => {
+    // An atom of the residue the atom before it belongs to needs no lookup; most do.
+    let previous = null;
+    for (let index = 0; index < atoms.length; index += 1) {
+      const atom = atoms[index];
       atom.index = index;
-      const key = `${atom.chain}\u0000${atom.resseq}\u0000${atom.icode}\u0000${atom.resname}`;
-      let chain = chainById.get(atom.chain);
-      if (!chain) { chain = {id: atom.chain, residues: []}; chainById.set(atom.chain, chain); chains.push(chain); }
-      let r = residueByKey.get(key);
-      if (r === undefined) {
-        r = residues.length;
-        residues.push({index: r, chain: atom.chain, resname: atom.resname, resseq: atom.resseq, icode: atom.icode, atoms: [], het: false, kind: '', ss: ''});
-        residueByKey.set(key, r);
-        chain.residues.push(r);
-      } else if (lastKey !== key) split.add(residueLabel(residues[r]));
+      let r;
+      if (previous && atom.chain === previous.chain && atom.resseq === previous.resseq && atom.icode === previous.icode && atom.resname === previous.resname) {
+        r = previous.residue;
+      } else {
+        const key = `${atom.chain}\u0000${atom.resseq}\u0000${atom.icode}\u0000${atom.resname}`;
+        let chain = chainById.get(atom.chain);
+        if (!chain) { chain = {id: atom.chain, residues: []}; chainById.set(atom.chain, chain); chains.push(chain); }
+        r = residueByKey.get(key);
+        if (r === undefined) {
+          r = residues.length;
+          residues.push({index: r, chain: atom.chain, resname: atom.resname, resseq: atom.resseq, icode: atom.icode, atoms: [], het: false, kind: '', ss: ''});
+          residueByKey.set(key, r);
+          chain.residues.push(r);
+          const author = `${atom.chain}/${atom.resseq}${atom.icode}`;
+          if (!authorNames.has(author)) authorNames.set(author, new Set());
+          authorNames.get(author).add(atom.resname);
+        } else split.add(residueLabel(residues[r]));
+      }
       residues[r].atoms.push(index);
       atom.residue = r;
-      const author = `${atom.chain}/${atom.resseq}${atom.icode}`;
-      if (!authorNames.has(author)) authorNames.set(author, new Set());
-      authorNames.get(author).add(atom.resname);
-      lastKey = key;
-    });
+      previous = atom;
+    }
     for (const residue of residues) {
-      const het = residue.atoms.map(a => atoms[a].het);
-      residue.het = het.every(Boolean);
-      if (het.some(Boolean) && !residue.het) parseNotes.push(`records: residue ${residueLabel(residue)} mixes ATOM and HETATM records; it is treated as polymer, which may be wrong`);
+      let all = true, any = false;
+      for (const a of residue.atoms) { if (atoms[a].het) any = true; else all = false; }
+      residue.het = all;
+      if (any && !all) parseNotes.push(`records: residue ${residueLabel(residue)} mixes ATOM and HETATM records; it is treated as polymer, which may be wrong`);
     }
     if (split.size) {
       const shown = [...split].sort().slice(0, 5).join(', ');
@@ -650,11 +812,23 @@
     }
   }
 
+  // A chain by its ID, without a search through every chain of a large assembly.
+  const chainMaps = new WeakMap();
+  function chainNamed(structure, id) {
+    let map = chainMaps.get(structure);
+    if (!map || map.size !== structure.chains.length) {
+      map = new Map();
+      for (const chain of structure.chains) if (!map.has(chain.id)) map.set(chain.id, chain);
+      chainMaps.set(structure, map);
+    }
+    return map.get(id);
+  }
+
   // ---- secondary structure --------------------------------------------------------
   function findResidue(structure, chainId, seqToken, icode) {
     if (seqToken === null || seqToken === undefined || !/^[+-]?\d+$/.test(String(seqToken).trim())) return -1;
     const resseq = Number(String(seqToken).trim());
-    const chain = structure.chains.find(item => item.id === chainId);
+    const chain = chainNamed(structure, chainId);
     if (!chain) return -1;
     for (let k = 0; k < chain.residues.length; k += 1) {
       const residue = structure.residues[chain.residues[k]];
@@ -669,7 +843,7 @@
   // over the residues that were observed, and over no others.
   function markRange(structure, range, code) {
     if (range.endChain && range.chain && range.endChain !== range.chain) return false;
-    const chain = structure.chains.find(item => item.id === range.chain);
+    const chain = chainNamed(structure, range.chain);
     if (!chain) return false;
     let start = findResidue(structure, range.chain, range.begin, range.beginIcode);
     let end = findResidue(structure, range.chain, range.end, range.endIcode);
@@ -839,7 +1013,9 @@
       if (assignSecondaryStructure(structure)) structure.ssSource = 'computed';
     }
     if (hasProtein) tidySecondaryStructure(structure);
-    structure.altlocs = [...new Set(structure.atoms.map(atom => atom.altloc).filter(Boolean))].sort();
+    const altlocs = new Set();
+    for (const atom of structure.atoms) if (atom.altloc) altlocs.add(atom.altloc);
+    structure.altlocs = [...altlocs].sort();
     structure.summary = summarize(structure);
   }
 
@@ -862,15 +1038,55 @@
     if (/^(?:HEADER|ATOM  |HETATM|MODEL |REMARK|CRYST1|TITLE )/m.test(head)) return 'pdb';
     return '';
   }
-  function parse(text, {filename = '', id = null, model = null, format = ''} = {}) {
-    if (typeof text !== 'string' || !text.trim()) throw new StructureParseError('the coordinate file is empty');
+  const SNIFFED = 200000;
+  function formatOf(head, filename, format) {
     const lower = String(filename).toLowerCase();
     const named = /\.(?:cif|mmcif)$/.test(lower) ? 'mmcif' : /\.(?:pdb|ent)$/.test(lower) ? 'pdb' : '';
-    const seen = sniff(text);
+    const seen = sniff(head);
     const chosen = format || named || seen;
     if (!chosen) throw new StructureParseError('the file is neither mmCIF nor PDB format; name it .cif or .pdb');
     if (named && seen && named !== seen) throw new StructureParseError(`the file is named as ${named === 'mmcif' ? 'mmCIF' : 'PDB'} but its content reads as ${seen === 'mmcif' ? 'mmCIF' : 'PDB'}; refusing to guess which it is`);
-    return chosen === 'mmcif' ? parseMmcif(text, {id, model}) : parsePdb(text, {id, model});
+    return chosen;
+  }
+
+  // A file read in pieces as it arrives: push() each piece of text, then
+  // finish() for the structure. The format is decided from the name and the
+  // first 200,000 characters, all that sniff() reads; mmCIF is then read as it
+  // comes and never held whole. A PDB file, which cannot hold a large entry, is
+  // gathered and read at the end.
+  function reader({filename = '', id = null, model = null, format = ''} = {}) {
+    let head = '', blank = true, mmcif = null, pdb = null, done = false;
+    function start() {
+      const chosen = formatOf(head, filename, format);
+      if (chosen === 'mmcif') { mmcif = mmcifReader({id, model}); mmcif.push(head); } else pdb = [head];
+      head = null;
+    }
+    return {
+      push(text) {
+        if (done) throw new Error('this reader has finished');
+        if (typeof text !== 'string' || !text) return;
+        if (mmcif) { mmcif.push(text); return; }
+        if (pdb) { pdb.push(text); return; }
+        head += text;
+        if (blank && /\S/.test(text)) blank = false;
+        if (!blank && head.length >= SNIFFED) start();
+      },
+      finish() {
+        if (done) throw new Error('this reader has finished');
+        done = true;
+        if (head !== null) {
+          if (blank) throw new StructureParseError('the coordinate file is empty');
+          start();
+        }
+        return mmcif ? mmcif.finish() : parsePdb(pdb.join(''), {id, model});
+      },
+    };
+  }
+  function parse(text, options = {}) {
+    if (typeof text !== 'string' || !text.trim()) throw new StructureParseError('the coordinate file is empty');
+    const read = reader(options);
+    read.push(text);
+    return read.finish();
   }
 
   // ---- conformers (kred_complexes.select_conformer) ------------------------------------
@@ -1000,14 +1216,30 @@
   // atoms, nearest first, in one conformer. Like geometry.pocket_shell, this
   // is a scope for looking, not a claim that a residue matters.
   function neighbourhood(structure, residueIndices, {radius = 5.0, altloc = null, includeWater = true} = {}) {
-    const keep = new Set(conformerAtoms(structure, altloc));
+    const every = altloc === null || altloc === undefined;
+    const keep = atom => every || !atom.altloc || atom.altloc === altloc;
     const centre = new Set(residueIndices);
     const centreAtoms = [];
     for (const r of residueIndices) for (const a of structure.residues[r].atoms) {
       const atom = structure.atoms[a];
-      if (keep.has(a) && isHeavy(atom.element)) centreAtoms.push(atom);
+      if (keep(atom) && isHeavy(atom.element)) centreAtoms.push(atom);
     }
-    const others = structure.atoms.filter(atom => keep.has(atom.index) && isHeavy(atom.element) && !centre.has(atom.residue));
+    if (!centreAtoms.length) return [];
+    // Only an atom inside the box round the centre atoms, widened by the radius,
+    // can be within the radius of one of them; in a large entry that is a few
+    // hundred atoms of millions, and the others are never indexed.
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    for (const atom of centreAtoms) {
+      if (atom.x < x0) x0 = atom.x; if (atom.x > x1) x1 = atom.x;
+      if (atom.y < y0) y0 = atom.y; if (atom.y > y1) y1 = atom.y;
+      if (atom.z < z0) z0 = atom.z; if (atom.z > z1) z1 = atom.z;
+    }
+    x0 -= radius; y0 -= radius; z0 -= radius; x1 += radius; y1 += radius; z1 += radius;
+    const others = [];
+    for (const atom of structure.atoms) {
+      if (atom.x < x0 || atom.x > x1 || atom.y < y0 || atom.y > y1 || atom.z < z0 || atom.z > z1) continue;
+      if (keep(atom) && isHeavy(atom.element) && !centre.has(atom.residue)) others.push(atom);
+    }
     const index = grid(others, Math.max(radius, 2));
     const best = new Map();
     for (const atom of centreAtoms) {
@@ -1090,7 +1322,7 @@
 
   const api = {
     StructureParseError, GeometryError, WATER, TWO_LETTER_ELEMENTS, METALS, ONE_LETTER, AMINO,
-    parse, parseMmcif, parsePdb, cifTokens, readCif, elementFromPdbName, sniff,
+    parse, reader, parseMmcif, parsePdb, cifTokens, elementFromPdbName, sniff,
     conformerAtoms, hasAltloc, distance, angle, dihedral, centroid, isHeavy, vdwRadius,
     residueLabel, atomLabel, residueName, parseAtomLabel, parseResidueLabel, findResidues, resolveAtom,
     neighbourhood, bonds, segments, assignSecondaryStructure,

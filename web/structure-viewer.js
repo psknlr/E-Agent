@@ -95,6 +95,16 @@
   const PROFILE = Object.freeze({H: [1.25, 0.32], E: [1.05, 0.3], C: [0.3, 0.3]});
   const ARROW = 1.7;
   const NUCLEIC_TUBE = [0.6, 0.6];
+  // Past this many polymer residues the cartoon passes once through each
+  // residue, except within NEAR_FOCUS Å of a focus, where it keeps its curves.
+  const LARGE_POLYMER = 40000;
+  // Past this many protein chains, chains are not labelled one by one.
+  const CHAIN_LABELS = 120;
+  // The most cartoon lines the 2D fallback paints in one frame.
+  const CANVAS_SEGMENTS = 40000;
+  const NEAR_FOCUS = 30;
+  const PROTEIN_BACKBONE = new Set(['N', 'CA', 'C', 'O', 'OXT']);
+  const NUCLEIC_BACKBONE = new Set(['P', 'OP1', 'OP2', 'OP3', 'O1P', 'O2P', 'O3P', "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'"]);
   const SCHEMES = Object.freeze(['chain', 'ss', 'bfactor', 'neutral']);
 
   function percentile(sorted, q) {
@@ -179,7 +189,10 @@
 
   // Frames along one continuous stretch of chain: a Catmull-Rom spline through
   // the C-alpha (or phosphorus) atoms, oriented by the carbonyl oxygens.
-  function cartoonFrames(structure, segment, colourOf, samples) {
+  // `samples` points are taken from each residue to the next; `close`, where
+  // given, marks the residues that keep the full six because they are near what
+  // the view is centred on.
+  function cartoonFrames(structure, segment, colourOf, samples, close = null) {
     const n = segment.trace.length;
     const residues = segment.residues.map(r => structure.residues[r]);
     const codes = residues.map(residue => (segment.kind === 'protein' ? residue.ss || 'C' : 'N'));
@@ -187,12 +200,15 @@
     // A strand's C-alpha trace zigzags with the pleat; its ribbon follows the mean.
     points = points.map((p, k) => (codes[k] === 'E' && k > 0 && k < n - 1 && codes[k - 1] === 'E' && codes[k + 1] === 'E'
       ? mul(add(add(points[k - 1], mul(p, 2)), points[k + 1]), 0.25) : p));
+    // A residue without its orienting atom (a C-alpha-only model has none) takes
+    // the guide before it; those at the start of the segment take the first one found.
     const guides = [];
     for (let k = 0; k < n; k += 1) {
       const orient = segment.orient[k];
       let g = orient >= 0 ? unit(sub(at(structure.atoms[orient]), points[k])) : null;
-      if (!g || norm(g) === 0) g = guides.length ? guides[guides.length - 1] : null;
-      if (g && guides.length && dot(g, guides[guides.length - 1]) < 0) g = mul(g, -1);
+      const before = guides.length ? guides[guides.length - 1] : null;
+      if (!g || norm(g) === 0) g = before;
+      else if (before && dot(g, before) < 0) g = mul(g, -1);
       guides.push(g);
     }
     if (!guides[0]) {
@@ -225,15 +241,17 @@
         push(k, 0, strand);
         push(k, 0, strand, {flat: true});
         push(k, 0, [ARROW, strand[1]], {flat: true});
-        for (let s = 0; s < samples; s += 1) {
-          const t = s / samples;
+        const steps = close && close(k) ? 6 : samples;
+        for (let s = 0; s < steps; s += 1) {
+          const t = s / steps;
           push(k, t, [ARROW + (coil[0] - ARROW) * t, strand[1] + (coil[1] - strand[1]) * t]);
         }
         continue;
       }
       const a = profile(here), b = profile(there);
-      for (let s = 0; s < samples; s += 1) {
-        const t = s / samples, mix = here === there ? 0 : smoothstep(0.25, 0.75, t);
+      const steps = close && close(k) ? 6 : samples;
+      for (let s = 0; s < steps; s += 1) {
+        const t = s / steps, mix = here === there ? 0 : smoothstep(0.25, 0.75, t);
         push(k, t, [a[0] + (b[0] - a[0]) * mix, a[1] + (b[1] - a[1]) * mix]);
       }
     }
@@ -265,12 +283,37 @@
     const S = Structure();
     if (!S) throw new Error('The structure reader is not loaded.');
     const conformer = drawnConformer(structure, options.conformer);
-    const scheme = SCHEMES.includes(options.scheme) ? options.scheme : (options.focus && options.focus.length ? 'neutral' : 'chain');
+    // Automatic colour: neutral round a focus; otherwise by chain, unless there
+    // are more chains than colours could tell apart, when the secondary
+    // structure is what a whole assembly can show.
+    const polymerChainCount = () => structure.chains.filter(chain => chain.residues.some(r => ['protein', 'nucleic'].includes(structure.residues[r].kind))).length;
+    const scheme = SCHEMES.includes(options.scheme) ? options.scheme
+      : options.focus && options.focus.length ? 'neutral' : polymerChainCount() > CHAIN_LABELS ? 'ss' : 'chain';
     const focus = (options.focus || []).filter(r => Number.isInteger(r) && structure.residues[r]);
     const roles = options.roles || {};
     const keep = atom => heavy(atom) && (!atom.altloc || atom.altloc === conformer);
-    const polymerResidues = structure.residues.filter(residue => residue.kind === 'protein' || residue.kind === 'nucleic').length;
-    const samples = polymerResidues > 6000 ? 2 : polymerResidues > 2500 ? 3 : polymerResidues > 1200 ? 4 : 6;
+    let polymerResidues = 0;
+    for (const residue of structure.residues) if (residue.kind === 'protein' || residue.kind === 'nucleic') polymerResidues += 1;
+    // Fewer points along the cartoon as the polymer grows: an assembly of
+    // hundreds of thousands of residues is drawn through its C-alpha atoms.
+    const samples = polymerResidues > LARGE_POLYMER ? 1 : polymerResidues > 6000 ? 2 : polymerResidues > 2500 ? 3 : polymerResidues > 1200 ? 4 : 6;
+    // Round a focus, where the view starts close in, the cartoon keeps its
+    // curves: residues within 30 Å of the focus take the full six points.
+    let close = null;
+    if (samples < 6 && focus.length) {
+      let x = 0, y = 0, z = 0, count = 0;
+      for (const r of focus) for (const a of structure.residues[r].atoms) {
+        const atom = structure.atoms[a];
+        if (keep(atom)) { x += atom.x; y += atom.y; z += atom.z; count += 1; }
+      }
+      if (count) {
+        x /= count; y /= count; z /= count;
+        close = segment => k => {
+          const atom = structure.atoms[segment.trace[k]];
+          return (atom.x - x) ** 2 + (atom.y - y) ** 2 + (atom.z - z) ** 2 < NEAR_FOCUS * NEAR_FOCUS;
+        };
+      }
+    }
     const {colour, legend} = colouring(structure, scheme, palette, conformer);
     const ribbons = [], spheres = [], cylinders = [], labels = [], lone = [];
     const pickable = [];
@@ -280,7 +323,7 @@
         spheres.push({p: at(atom), r: 0.45, c: colour(structure.residues[segment.residues[0]]), atom: atom.index});
         lone.push(segment.residues[0]);
       } else {
-        ribbons.push({chain: segment.chain, kind: segment.kind, frames: cartoonFrames(structure, segment, colour, samples)});
+        ribbons.push({chain: segment.chain, kind: segment.kind, frames: cartoonFrames(structure, segment, colour, samples, close && close(segment))});
       }
       for (const a of segment.trace) pickable.push(a);
     }
@@ -312,7 +355,11 @@
       else { cylinders.push({a: p, b: mid, r, c: cx}); cylinders.push({a: mid, b: q, r, c: cy}); }
     }
     // Labels name what colour alone would not.
-    const centroidOf = list => mul(list.reduce((s, a) => add(s, at(structure.atoms[a])), [0, 0, 0]), 1 / list.length);
+    const centroidOf = list => {
+      let x = 0, y = 0, z = 0;
+      for (const a of list) { const atom = structure.atoms[a]; x += atom.x; y += atom.y; z += atom.z; }
+      return [x / list.length, y / list.length, z / list.length];
+    };
     const multipleChains = structure.chains.length > 1;
     const short = residue => `${multipleChains ? residue.chain + ' · ' : ''}${residue.resname}${residue.resseq}${residue.icode}`;
     const pocketLabels = [], ligandLabels = [];
@@ -324,8 +371,10 @@
         const role = showRoles ? roleOf(r) : '';
         ligandLabels.push({p: centroidOf(own), text: short(residue) + (role ? ` · ${role}` : ''), kind: role || (residue.kind === 'ion' ? 'ion' : 'ligand'),
           residue: r, atoms: own.length <= 40 ? own : undefined, weight: (role || why === 'focus' || why === 'extra' ? 1000 : 0) + own.length});
-      } else if (residue.kind === 'protein') {
-        const side = own.filter(a => !['N', 'CA', 'C', 'O'].includes(structure.atoms[a].name));
+      } else if (residue.kind === 'protein' || residue.kind === 'nucleic') {
+        // Named at its side chain, or a nucleotide at its base, away from the backbone.
+        const backbone = residue.kind === 'protein' ? PROTEIN_BACKBONE : NUCLEIC_BACKBONE;
+        const side = own.filter(a => !backbone.has(structure.atoms[a].name));
         pocketLabels.push({p: centroidOf(side.length ? side : own), text: S.residueName(residue) + (multipleChains ? ` (${residue.chain})` : ''), kind: 'residue', residue: r});
       }
     }
@@ -339,15 +388,22 @@
       pocketLabels.sort((x, y) => (distanceOf.get(x.residue) || 99) - (distanceOf.get(y.residue) || 99));
       labels.push(...pocketLabels.slice(0, options.residueLabels || 8));
     } else if (multipleChains) {
-      // A chain's label sits on its outermost C-alpha, where it can be seen.
-      const all = structure.atoms.filter(atom => atom.name === 'CA' && keep(atom));
-      const middle = all.length ? centroidOf(all.map(atom => atom.index)) : [0, 0, 0];
-      for (const chain of structure.chains) {
-        const cas = chain.residues.map(r => structure.residues[r]).filter(residue => residue.kind === 'protein')
-          .map(residue => residue.atoms.map(a => structure.atoms[a]).find(atom => atom.name === 'CA' && keep(atom))).filter(Boolean);
-        if (!cas.length) continue;
-        const far = cas.reduce((best, atom) => (norm(sub(at(atom), middle)) > norm(sub(at(best), middle)) ? atom : best), cas[0]);
-        labels.push({p: at(far), text: `Chain ${chain.id}`, kind: 'chain'});
+      // A chain's label sits on its outermost C-alpha, where it can be seen. An
+      // assembly of more chains than can be told apart by name is not labelled
+      // chain by chain; the legend says so, and pointing at a residue names it.
+      const named = structure.chains.filter(chain => chain.residues.some(r => structure.residues[r].kind === 'protein'));
+      if (named.length > CHAIN_LABELS) {
+        legend.push({note: `${named.length} protein chains: too many to name each in the view. Point at a residue, or tap it, to see its chain.`});
+      } else {
+        const all = structure.atoms.filter(atom => atom.name === 'CA' && keep(atom));
+        const middle = all.length ? centroidOf(all.map(atom => atom.index)) : [0, 0, 0];
+        for (const chain of named) {
+          const cas = chain.residues.map(r => structure.residues[r]).filter(residue => residue.kind === 'protein')
+            .map(residue => residue.atoms.map(a => structure.atoms[a]).find(atom => atom.name === 'CA' && keep(atom))).filter(Boolean);
+          if (!cas.length) continue;
+          const far = cas.reduce((best, atom) => (norm(sub(at(atom), middle)) > norm(sub(at(best), middle)) ? atom : best), cas[0]);
+          labels.push({p: at(far), text: `Chain ${chain.id}`, kind: 'chain'});
+        }
       }
     }
     // Where to look. For a focus: centred on the atoms named as its centre (the
@@ -358,7 +414,15 @@
     const focusAtoms = atoms.filter(a => focus.includes(structure.atoms[a].residue));
     const centreAtoms = (options.centerAtoms || []).filter(a => structure.atoms[a] && keep(structure.atoms[a]));
     const center = centroidOf(centreAtoms.length ? centreAtoms : focusAtoms.length ? focusAtoms : basis.length ? basis : [0]);
-    const reach = list => Math.max(0, ...list.map(a => norm(sub(at(structure.atoms[a]), center))));
+    const reach = list => {
+      let most = 0;
+      for (const a of list) {
+        const atom = structure.atoms[a];
+        const d = Math.hypot(atom.x - center[0], atom.y - center[1], atom.z - center[2]);
+        if (d > most) most = d;
+      }
+      return most;
+    };
     const radius = !focus.length ? Math.max(4, reach(basis)) + 2
       : centreAtoms.length ? clamp(reach(centreAtoms) + 8, 9, 14) : clamp(reach(focusAtoms) + 5, 9, Math.max(9, reach(basis) + 1.5));
     const guard = new Set(centreAtoms);
@@ -505,7 +569,8 @@
     const mesh = new Mesh();
     const rgb = new Map();
     const colourOf = value => { if (!rgb.has(value)) rgb.set(value, hexRgb(value)); return rgb.get(value); };
-    const ring = scene.ribbons.reduce((total, ribbon) => total + ribbon.frames.length, 0) > 60000 ? 8 : 12;
+    const frameCount = scene.ribbons.reduce((total, ribbon) => total + ribbon.frames.length, 0);
+    const ring = frameCount > 200000 ? 6 : frameCount > 60000 ? 8 : 12;
     for (const ribbon of scene.ribbons) {
       const frames = ribbon.frames;
       if (frames.length < 2) continue;
@@ -635,9 +700,11 @@ void main() {
       gl.disable(gl.CULL_FACE);
     }
     init();
-    function upload(chunks) {
-      for (const buffer of buffers) { gl.deleteBuffer(buffer.vertices); gl.deleteBuffer(buffer.indices); }
-      buffers = chunks.map(chunk => {
+    // Buffers by layer: the structure ('base') and what is drawn over it ('overlay').
+    const layers = {base: [], overlay: []};
+    function upload(chunks, _scene, layer = 'base') {
+      for (const buffer of layers[layer]) { gl.deleteBuffer(buffer.vertices); gl.deleteBuffer(buffer.indices); }
+      layers[layer] = chunks.map(chunk => {
         const vertices = gl.createBuffer(), indices = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
         gl.bufferData(gl.ARRAY_BUFFER, chunk.v.subarray(0, chunk.nv * 9), gl.STATIC_DRAW);
@@ -645,6 +712,7 @@ void main() {
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, chunk.i.subarray(0, chunk.ni), gl.STATIC_DRAW);
         return {vertices, indices, count: chunk.ni};
       });
+      buffers = [...layers.base, ...layers.overlay];
     }
     function draw(view) {
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -675,11 +743,11 @@ void main() {
     }
     return {
       kind: 'webgl', gl, upload, draw,
-      restore() { buffers = []; init(); },
+      restore() { buffers = []; layers.base = []; layers.overlay = []; init(); },
       lost: () => gl.isContextLost(),
       release() {
         for (const buffer of buffers) { gl.deleteBuffer(buffer.vertices); gl.deleteBuffer(buffer.indices); }
-        buffers = [];
+        buffers = []; layers.base = []; layers.overlay = [];
         const extension = gl.getExtension('WEBGL_lose_context');
         if (extension) extension.loseContext();
       },
@@ -702,10 +770,16 @@ void main() {
         if (!scene) return;
         const items = [];
         const scale = view.pixelsPerAngstrom;
+        // A 2D canvas paints each line on its own, so a large cartoon is drawn
+        // through every few frames rather than every one.
+        const frames = scene.ribbons.reduce((total, ribbon) => total + ribbon.frames.length, 0);
+        const stride = Math.max(1, Math.ceil(frames / CANVAS_SEGMENTS));
         for (const ribbon of scene.ribbons) {
-          for (let f = 1; f < ribbon.frames.length; f += 1) {
-            const a = view.project(ribbon.frames[f - 1].p), b = view.project(ribbon.frames[f].p);
-            if (a && b) items.push({z: (a.z + b.z) / 2, line: [a, b], width: Math.max(1, ribbon.frames[f].w * scale * 0.9), color: ribbon.frames[f].c});
+          const last = ribbon.frames.length - 1;
+          for (let f = 0; f < last; f += stride) {
+            const g = Math.min(last, f + stride);
+            const a = view.project(ribbon.frames[f].p), b = view.project(ribbon.frames[g].p);
+            if (a && b) items.push({z: (a.z + b.z) / 2, line: [a, b], width: Math.max(1, ribbon.frames[g].w * scale * 0.9), color: ribbon.frames[g].c});
           }
         }
         for (const cylinder of scene.cylinders) {
@@ -788,19 +862,30 @@ void main() {
       return {palette, background};
     }
 
+    // The view is drawn in two layers: the structure, made again only when what
+    // it shows changes, and the measurements over it, made again with each
+    // one. A large assembly takes seconds to make; a measurement does not.
+    let base = null;
     function rebuild(keepCamera = true) {
       const {palette, background} = theme();
       state.palette = palette;
       state.background = background;
-      const scene = buildScene(structure, {conformer: state.conformer, scheme: state.scheme, focus: state.focus, roles: state.roles,
-        radius: state.radius, extra: state.extra, centerAtoms: state.centerAtoms}, palette);
+      const options = {conformer: state.conformer, scheme: state.scheme, focus: state.focus, roles: state.roles,
+        radius: state.radius, extra: state.extra, centerAtoms: state.centerAtoms};
+      const key = JSON.stringify([options, palette === PALETTES.light ? 'light' : 'dark']);
+      if (!base || base.key !== key) {
+        base = {key, scene: buildScene(structure, options, palette)};
+        renderer.upload(renderer.kind === 'webgl' ? tessellate(base.scene) : null, base.scene, 'base');
+      }
       // Measurements are drawn as dashed lines between the atoms of the drawn conformer.
+      const lines = [];
       for (const measurement of state.measurements) {
         const points = measurement.atoms.map(a => at(structure.atoms[a]));
-        for (let k = 1; k < points.length; k += 1) scene.cylinders.push({a: points[k - 1], b: points[k], r: 0.055, c: palette.ink, dashed: true});
+        for (let k = 1; k < points.length; k += 1) lines.push({a: points[k - 1], b: points[k], r: 0.055, c: palette.ink, dashed: true});
       }
+      const scene = Object.assign({}, base.scene, {cylinders: base.scene.cylinders.concat(lines)});
       state.scene = scene;
-      renderer.upload(renderer.kind === 'webgl' ? tessellate(scene) : null, scene);
+      renderer.upload(renderer.kind === 'webgl' ? tessellate({ribbons: [], spheres: [], cylinders: lines}) : null, scene, 'overlay');
       if (!keepCamera) fit(true);
       labelNodes();
       request();
@@ -840,7 +925,7 @@ void main() {
         return {x: (x * f / aspect / -z * 0.5 + 0.5) * canvas.width, y: (0.5 - y * f / -z * 0.5) * canvas.height, z: -z};
       };
       const pixelsPerAngstrom = canvas.height * f / 2 / state.distance;
-      return {rotation, projection, offset, center: state.center, fog, background: state.background, project, pixelsPerAngstrom};
+      return {rotation, projection, offset, center: state.center, fog, background: state.background, project, pixelsPerAngstrom, near, f, aspect};
     }
 
     // Labels in priority order: a lower one that would overlap a higher one, or
@@ -948,21 +1033,29 @@ void main() {
     }
 
     // ---- picking: the atom drawn nearest the pointer, within 12 px ----
+    // The projection of view.project, written out so that a large assembly's
+    // hundreds of thousands of atoms are tested without making an object each.
     function pick(clientX, clientY) {
       const rect = canvas.getBoundingClientRect();
       const dpr = canvas.width / Math.max(1, rect.width);
       const x = (clientX - rect.left) * dpr, y = (clientY - rect.top) * dpr;
       const view = viewMatrix();
-      let best = null;
+      const [r0, r1, r2, r3, r4, r5, r6, r7, r8] = view.rotation, [cx, cy, cz] = view.center, [ox, oy, oz] = view.offset;
+      const sx = view.f / view.aspect * 0.5 * canvas.width, sy = view.f * 0.5 * canvas.height, nearest = view.near * 0.999;
       const limit = 12 * dpr;
+      let best = -1, bestZ = 0, bestD = 0;
       for (const a of state.scene.pickable) {
-        const p = view.project(at(structure.atoms[a]));
-        if (!p) continue;
-        const d = Math.hypot(p.x - x, p.y - y);
+        const atom = structure.atoms[a];
+        const dx = atom.x - cx, dy = atom.y - cy, dz = atom.z - cz;
+        const depth = -(r6 * dx + r7 * dy + r8 * dz + oz);
+        if (depth < nearest) continue;
+        const px = ((r0 * dx + r1 * dy + r2 * dz + ox) / depth) * sx + 0.5 * canvas.width;
+        const py = 0.5 * canvas.height - ((r3 * dx + r4 * dy + r5 * dz + oy) / depth) * sy;
+        const d = Math.hypot(px - x, py - y);
         if (d > limit) continue;
-        if (!best || p.z < best.z - 1.5 || (Math.abs(p.z - best.z) <= 1.5 && d < best.d)) best = {atom: a, z: p.z, d};
+        if (best < 0 || depth < bestZ - 1.5 || (Math.abs(depth - bestZ) <= 1.5 && d < bestD)) { best = a; bestZ = depth; bestD = d; }
       }
-      return best ? best.atom : null;
+      return best < 0 ? null : best;
     }
     function describe(a) {
       const atom = structure.atoms[a], residue = structure.residues[atom.residue];
@@ -1079,18 +1172,28 @@ void main() {
       pointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
       gesture = {startX: event.clientX, startY: event.clientY, time: Date.now(), moved: false,
         pan: event.button === 2 || event.button === 1 || event.shiftKey || event.ctrlKey || event.metaKey, pinch: pointers.size === 2 ? null : undefined};
+      hoverAt = null;
       tooltip.hidden = true;
     });
+    // What the pointer rests on is looked up once a frame, however often it moves.
+    let hoverAt = null, hoverPending = false;
+    function hover() {
+      hoverPending = false;
+      if (!hoverAt || !state.scene) return;
+      const {clientX, clientY} = hoverAt;
+      const a = pick(clientX, clientY);
+      if (a === null) { tooltip.hidden = true; return; }
+      const rect = host.getBoundingClientRect();
+      tooltip.textContent = '';
+      for (const line of describe(a)) { const row = doc.createElement('div'); row.textContent = line; tooltip.append(row); }
+      tooltip.style.transform = `translate(${Math.round(clientX - rect.left + 14)}px, ${Math.round(clientY - rect.top + 14)}px)`;
+      tooltip.hidden = false;
+    }
     listen(canvas, 'pointermove', event => {
       if (!pointers.has(event.pointerId)) {
         if (event.pointerType === 'mouse' && state.scene) {
-          const a = pick(event.clientX, event.clientY);
-          if (a === null) { tooltip.hidden = true; return; }
-          const rect = host.getBoundingClientRect();
-          tooltip.textContent = '';
-          for (const line of describe(a)) { const row = doc.createElement('div'); row.textContent = line; tooltip.append(row); }
-          tooltip.style.transform = `translate(${Math.round(event.clientX - rect.left + 14)}px, ${Math.round(event.clientY - rect.top + 14)}px)`;
-          tooltip.hidden = false;
+          hoverAt = {clientX: event.clientX, clientY: event.clientY};
+          if (!hoverPending) { hoverPending = true; (win.requestAnimationFrame || (fn => setTimeout(fn, 16)))(hover); }
         }
         return;
       }
@@ -1121,7 +1224,7 @@ void main() {
     };
     listen(canvas, 'pointerup', release);
     listen(canvas, 'pointercancel', release);
-    listen(canvas, 'pointerleave', () => { tooltip.hidden = true; });
+    listen(canvas, 'pointerleave', () => { hoverAt = null; tooltip.hidden = true; });
     listen(canvas, 'contextmenu', event => event.preventDefault());
     listen(canvas, 'dblclick', event => {
       const a = pick(event.clientX, event.clientY);
@@ -1170,7 +1273,7 @@ void main() {
     const themeChanged = () => rebuild();
     if (scheme && scheme.addEventListener) scheme.addEventListener('change', themeChanged);
     listen(canvas, 'webglcontextlost', event => { event.preventDefault(); });
-    listen(canvas, 'webglcontextrestored', () => { renderer.restore(); rebuild(); });
+    listen(canvas, 'webglcontextrestored', () => { renderer.restore(); base = null; rebuild(); });
 
     function describeView() {
       const scene = state.scene;

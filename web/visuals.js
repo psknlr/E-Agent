@@ -45,6 +45,11 @@
   const plainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const finite = value => typeof value === 'number' && Number.isFinite(value);
   const bytesText = n => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} bytes`);
+  // One painted frame, so a status written just before a long step is seen during it.
+  const nextFrame = () => new Promise(resolve => {
+    const raf = typeof scope.requestAnimationFrame === 'function' ? scope.requestAnimationFrame.bind(scope) : null;
+    if (raf) raf(() => setTimeout(resolve, 0)); else setTimeout(resolve, 0);
+  });
 
   function create(options = {}) {
     const doc = options.document || scope.document;
@@ -636,8 +641,11 @@
         action.disabled = true;
         action.textContent = `Loading ${id}…`;
         error.hidden = true;
+        const stop = loader.onProgress(({key, bytes}) => { if (key === id) action.textContent = `Loading ${id}… ${bytesText(bytes)} read`; });
         try {
           const record = await loader.load(id, {consent: true});
+          action.textContent = `Drawing ${id}…`;
+          await nextFrame();
           const {value, view} = T.summarize(record, {});
           const card = structureCard(record, {value, view, origin: 'person'});
           box.replaceWith(card.element);
@@ -647,6 +655,8 @@
           action.textContent = `Try ${id} again`;
           error.textContent = failure.message;
           error.hidden = false;
+        } finally {
+          stop();
         }
       });
       box.append(action, note, error);
@@ -867,11 +877,26 @@
     }
 
     // ---- opened by the person ---------------------------------------------------------------------
+    // A large entry takes a while to arrive and to read, so how far it has got
+    // is shown until its view is mounted.
     async function open(idOrFile, container) {
-      const record = typeof idOrFile === 'string' ? await loader.load(idOrFile, {consent: true}) : await loader.fromFile(idOrFile);
-      const {value, view} = T.summarize(record, {});
-      const card = structureCard(record, {value, view, origin: 'person'});
-      return mount(card, container);
+      const byId = typeof idOrFile === 'string';
+      const name = byId ? idOrFile.trim().toUpperCase() : String(idOrFile.name || 'structure').slice(0, 120);
+      const status = make('p', 'sv-progress', `Loading ${name}…`);
+      status.setAttribute('role', 'status');
+      if (container) container.append(status);
+      const stop = loader.onProgress(({key, bytes}) => { if (key === (byId ? name : `file:${name}`)) status.textContent = `Loading ${name}… ${bytesText(bytes)} read`; });
+      try {
+        const record = byId ? await loader.load(idOrFile, {consent: true}) : await loader.fromFile(idOrFile);
+        status.textContent = `Drawing ${name}…`;
+        await nextFrame();
+        const {value, view} = T.summarize(record, {});
+        const card = structureCard(record, {value, view, origin: 'person'});
+        return mount(card, container);
+      } finally {
+        stop();
+        status.remove();
+      }
     }
 
     function setDownloads(on) {

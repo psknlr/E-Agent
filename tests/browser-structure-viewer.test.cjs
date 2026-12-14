@@ -302,3 +302,92 @@ test('a view made again in another conformer replays every measurement in that c
   assert.equal(mine.origin, 'user');
   viewer.destroy();
 });
+
+// ---- large and unusual entries ------------------------------------------------------
+// C-alpha atoms only, `length` residues to a chain, as low-resolution cryo-EM
+// assemblies are often deposited; chains are named C0, C1, ... as mmCIF allows.
+function caOnly(chains, length) {
+  const lines = ['data_9BIG', 'loop_', ...['group_PDB', 'id', 'type_symbol', 'label_atom_id', 'label_comp_id', 'label_asym_id', 'label_seq_id', 'Cartn_x', 'Cartn_y', 'Cartn_z'].map((tag) => `_atom_site.${tag}`)];
+  let serial = 1;
+  for (let c = 0; c < chains; c += 1) {
+    for (let k = 1; k <= length; k += 1) lines.push(`ATOM ${serial++} C CA ALA C${c} ${k} ${(3.8 * k).toFixed(3)} ${(10 * (c % 20)).toFixed(3)} ${(10 * Math.floor(c / 20)).toFixed(3)}`);
+  }
+  return S.parse(lines.join('\n') + '\n', { filename: 'big.cif' });
+}
+function pdbText(atoms) {
+  return atoms.map(([record, name, resname, chain, resseq, [x, y, z], element], k) => record.padEnd(6) + String(k + 1).padStart(5) + ' ' + (name.length < 4 ? ` ${name}` : name).padEnd(4)
+    + ' ' + resname.padStart(3) + ' ' + chain + String(resseq).padStart(4) + '    ' + [x, y, z].map((v) => v.toFixed(3).padStart(8)).join('') + '  1.00 20.00          ' + element.padStart(2)).join('\n') + '\nEND\n';
+}
+const frameCount = (scene) => scene.ribbons.reduce((total, ribbon) => total + ribbon.frames.length, 0);
+const finiteUnit = (v) => v.every(Number.isFinite) && Math.abs(Math.hypot(...v) - 1) < 1e-9;
+
+test('a chain whose first residues have no carbonyl oxygen, or that has none at all, is still drawn', () => {
+  const atoms = [];
+  for (let k = 1; k <= 10; k += 1) {
+    const x = 3.8 * k;
+    atoms.push(['ATOM', 'N', 'ALA', 'A', k, [x - 1.2, 0.5, 0], 'N'], ['ATOM', 'CA', 'ALA', 'A', k, [x, 0, 0], 'C'], ['ATOM', 'C', 'ALA', 'A', k, [x + 1.2, 0.5, 0], 'C']);
+    // Residues 1 to 3 were deposited without their carbonyl oxygens.
+    if (k > 3) atoms.push(['ATOM', 'O', 'ALA', 'A', k, [x + 1.2, 1.7, 0.3 * (k % 2 ? 1 : -1)], 'O']);
+    atoms.push(['ATOM', 'CA', 'GLY', 'B', k, [x, 30, 0], 'C']);
+  }
+  const structure = S.parse(pdbText(atoms), { filename: 'partial.pdb', id: 'PART' });
+  const scene = V.buildScene(structure, {});
+  assert.deepEqual(scene.ribbons.map((ribbon) => ribbon.chain), ['A', 'B']);
+  for (const ribbon of scene.ribbons) {
+    assert.equal(ribbon.frames.length, 9 * 6 + 1);
+    for (const frame of ribbon.frames) assert.ok(finiteUnit(frame.n) && finiteUnit(frame.t) && finiteUnit(frame.b), `chain ${ribbon.chain}`);
+  }
+});
+
+test('an assembly of over 40,000 residues is drawn through its C-alpha atoms, one point a residue, however many atoms it has', () => {
+  // More atoms than a function's arguments can hold: nothing may be spread into a call.
+  const structure = caOnly(1, 135000);
+  const scene = V.buildScene(structure, {});
+  assert.equal(scene.ribbons.length, 1);
+  assert.equal(frameCount(scene), 135000);
+  assert.ok(scene.radius > 3.8 * 135000 / 2);
+  // Round a focus the cartoon keeps its six points a residue: here the 15
+  // residues whose C-alpha atoms are within 30 Å of the focus.
+  assert.equal(frameCount(V.buildScene(structure, { focus: [67500] })), 135000 + 15 * 5);
+  // A smaller entry keeps its smooth cartoon.
+  assert.equal(frameCount(V.buildScene(caOnly(1, 1000), {})), 999 * 6 + 1);
+});
+
+test('more chains than can be named or told apart: coloured by secondary structure, and the legend says why no chain is named', () => {
+  const many = caOnly(150, 4);
+  const scene = V.buildScene(many, {});
+  assert.equal(scene.scheme, 'ss');
+  assert.equal(scene.labels.filter((label) => label.kind === 'chain').length, 0);
+  assert.ok(scene.legend.some((entry) => entry.note === '150 protein chains: too many to name each in the view. Point at a residue, or tap it, to see its chain.'));
+  assert.ok(scene.legend.some((entry) => entry.label === 'Helix'));
+  // Asked for by chain, it is coloured by chain, still unnamed; round a focus it is neutral.
+  const byChain = V.buildScene(many, { scheme: 'chain' });
+  assert.equal(byChain.scheme, 'chain');
+  assert.equal(byChain.labels.filter((label) => label.kind === 'chain').length, 0);
+  assert.equal(V.buildScene(many, { focus: [0] }).scheme, 'neutral');
+  // At 120 chains or fewer every chain is named, and coloured by chain.
+  const fewer = V.buildScene(caOnly(100, 4), {});
+  assert.equal(fewer.scheme, 'chain');
+  assert.equal(fewer.labels.filter((label) => label.kind === 'chain').length, 100);
+  assert.ok(!fewer.legend.some((entry) => /too many to name/.test(entry.note || '')));
+});
+
+test('a nucleotide in a pocket is named at its base, as an amino acid is at its side chain', () => {
+  const backbone = [['P', 'P', 0, 12], ['OP1', 'O', -1, 13], ['OP2', 'O', 1, 13], ["O5'", 'O', 0, 11], ["C5'", 'C', 0.5, 10], ["C4'", 'C', 0, 9], ["O4'", 'O', 1, 8.5], ["C3'", 'C', -1, 8.5], ["O3'", 'O', -1.5, 9.5], ["C2'", 'C', -0.5, 7.5], ["C1'", 'C', 0.5, 7.2]];
+  const base = [['N9', 'N', 0.5, 5.8], ['C8', 'C', 1.5, 5.2], ['N7', 'N', 1.2, 4], ['C5', 'C', 0, 3.9], ['C6', 'C', -0.7, 2.8], ['N6', 'N', -0.2, 1.6], ['N1', 'N', -2, 3], ['C2', 'C', -2.5, 4.2], ['N3', 'N', -1.9, 5.3], ['C4', 'C', -0.5, 5.1]];
+  const atoms = [];
+  for (const k of [1, 2]) for (const [name, element, x, y] of [...backbone, ...base]) atoms.push(['ATOM', name, 'DA', 'B', k, [x + 10 * (k - 1), y, 3.4 * (k - 1)], element]);
+  for (let a = 0; a < 6; a += 1) atoms.push(['HETATM', `C${a + 1}`, 'LIG', 'C', 1, [10 + 1.4 * Math.cos(a), -2 + 1.4 * Math.sin(a), 3.4], 'C']);
+  const structure = S.parse(pdbText(atoms), { filename: 'dna.pdb', id: 'DNA1' });
+  const ligand = residueOf(structure, 'C', 'LIG', 1);
+  const nucleotide = residueOf(structure, 'B', 'DA', 2);
+  assert.equal(nucleotide.kind, 'nucleic');
+  const scene = V.buildScene(structure, { focus: [ligand.index] });
+  const label = scene.labels.find((item) => item.residue === nucleotide.index);
+  assert.ok(label, 'the nucleotide in the pocket is named');
+  assert.equal(label.kind, 'residue');
+  assert.equal(label.text, `${S.residueName(nucleotide)} (B)`);
+  const bases = nucleotide.atoms.map((a) => structure.atoms[a]).filter((atom) => base.some(([name]) => name === atom.name));
+  const centre = ['x', 'y', 'z'].map((axis) => bases.reduce((sum, atom) => sum + atom[axis], 0) / bases.length);
+  label.p.forEach((value, i) => assert.ok(Math.abs(value - centre[i]) < 1e-9));
+});

@@ -369,3 +369,144 @@ test('every cached full entry is read as Python reads it, and the browser assign
   // DSSP helix; the rest agrees.
   assert.ok(agree / total > 0.88, `Q3 ${(100 * agree / total).toFixed(1)}%`);
 });
+
+// ---- reading a file as it arrives ------------------------------------------------
+// A large entry is read in the pieces the network delivers, so how a file is
+// cut must never change what is read from it, nor why it is refused.
+const plain = (value) => JSON.parse(JSON.stringify(value, (key, item) => (item instanceof Set ? [...item] : item)));
+const snapshot = (structure) => plain({
+  id: structure.id, format: structure.format, model: structure.model, modelsPresent: structure.modelsPresent, parseNotes: structure.parseNotes,
+  meta: structure.meta, ssSource: structure.ssSource, altlocs: structure.altlocs, summary: structure.summary, sequences: structure.sequences,
+  chains: structure.chains, residues: structure.residues,
+  atoms: structure.atoms.map((a) => [a.serial, a.name, a.element, a.resname, a.chain, a.resseq, a.icode, a.altloc, a.x, a.y, a.z, a.occupancy, a.b, a.het, a.model, a.inferred, a.index, a.residue]),
+});
+const outcome = (read) => { try { return { structure: snapshot(read()) }; } catch (error) { return { error: `${error.name}: ${error.message}` }; } };
+function cut(text, random, most) {
+  const pieces = [];
+  for (let at = 0; at < text.length;) { const size = 1 + Math.floor(random() * most); pieces.push(text.slice(at, at + size)); at += size; }
+  return pieces;
+}
+function seeded(seed) {
+  return () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+}
+const inPieces = (pieces, options) => outcome(() => { const reader = S.reader(options); for (const piece of pieces) reader.push(piece); return reader.finish(); });
+// The reader holds the first 200,000 characters to tell the format, so a file
+// is padded with comment lines past that point for its pieces to reach the
+// mmCIF reader one by one, as those of a large entry do.
+const padded = (text) => { const at = text.indexOf('\n') + 1; return text.slice(0, at) + ('#' + ' '.repeat(99) + '\n').repeat(2001) + text.slice(at); };
+
+test('a file read in pieces as it arrives is the file read whole, however it is cut and whatever its line endings', () => {
+  const random = seeded(20261213);
+  for (const id of EXCERPTS) {
+    const text = fs.readFileSync(path.join(FIXTURES, `${id}_excerpt.cif`), 'utf8');
+    const options = { filename: `${id}_excerpt.cif`, id };
+    const whole = outcome(() => S.parse(text, options));
+    assert.ok(whole.structure, whole.error);
+    const long = padded(text);
+    assert.deepEqual(outcome(() => S.parse(long, options)), whole, `${id}: comment lines change nothing`);
+    for (const [label, body] of [['LF', long], ['CRLF', long.replace(/\n/g, '\r\n')]]) {
+      for (const most of [1, 7, 4096, 1 << 16]) {
+        assert.deepEqual(inPieces(cut(body, random, most), options), whole, `${id} ${label} in pieces of up to ${most}`);
+      }
+    }
+  }
+  // A text field, a quoted value with spaces and a CRLF pair are each cut at every point.
+  const cif = ['data_1ABC', '_entry.id 1ABC', '_struct.title', ';A title on', 'two lines', ';', "_exptl.method 'X-RAY DIFFRACTION'",
+    'loop_', ...['group_PDB', 'id', 'type_symbol', 'label_atom_id', 'label_comp_id', 'label_asym_id', 'label_seq_id', 'Cartn_x', 'Cartn_y', 'Cartn_z', 'occupancy', 'B_iso_or_equiv'].map((tag) => `_atom_site.${tag}`),
+    'ATOM 1 N N ALA A 1 0.000 0.000 0.000 1.00 10.00', 'ATOM 2 C CA ALA A 1 1.458 0.000 0.000 1.00 10.00', ''].join('\r\n');
+  const whole = outcome(() => S.parse(cif, { filename: '1abc.cif' }));
+  assert.equal(whole.structure.meta.title, 'A title on two lines');
+  const long = padded(cif.replace(/\r\n/g, '\n')).replace(/\n/g, '\r\n');
+  const content = long.indexOf('_entry.id');
+  assert.ok(content > 200000);
+  for (let at = content - 2; at < long.length; at += 1) {
+    assert.deepEqual(inPieces([long.slice(0, at), long.slice(at)], { filename: '1abc.cif' }), whole, `cut at ${at - content}`);
+  }
+  assert.deepEqual(inPieces(long.split(''), { filename: '1abc.cif' }), whole, 'one character at a time');
+});
+
+test('a file read in pieces is refused for the reason the whole file would be, the earliest kind of problem first', () => {
+  const tags = ['group_PDB', 'id', 'type_symbol', 'label_atom_id', 'label_comp_id', 'label_asym_id', 'label_seq_id', 'Cartn_x', 'Cartn_y', 'Cartn_z'];
+  const head = (names = tags) => ['data_1ABC', 'loop_', ...names.map((tag) => `_atom_site.${tag}`)];
+  const good = (n) => `ATOM ${n} C CA ALA A ${n} ${n}.000 0.000 0.000`;
+  const bad = (n) => `ATOM ${n} C CA ALA A ${n} ${n}.0x0 0.000 0.000`;
+  const cases = [
+    // A token error stops the reader where it is, ahead of a bad row before it.
+    [[...head(), good(1), bad(2), good(3), "_struct.title 'never closed"], /^StructureParseError: mmCIF line 16: unterminated ' quoted value$/],
+    [[...head(), good(1), bad(2), '_struct.title', ';never closed'], /^StructureParseError: mmCIF line 16: unterminated ';' multiline value$/],
+    // A loop that is not a whole number of rows outranks a bad row, wherever it is.
+    [[...head(), good(1), bad(2), 'ATOM 3 C'], /the _atom_site loop_ has 23 values for 10 tags/],
+    [[...head(), good(1), bad(2), 'loop_', '_struct_conf.id', '_struct_conf.beg_label_asym_id', 'H1'], /the _struct_conf loop_ has 1 values for 2 tags/],
+    // Then the coordinate tags, then the first bad row.
+    [[...head(tags.filter((tag) => tag !== 'type_symbol')).map((line) => line), 'ATOM 1 CA ALA A 1 1.x 0 0'], /has no _atom_site.type_symbol/],
+    [[...head(), good(1), bad(2), bad(3)], /_atom_site row 2.*Cartn_x is not a number: "2\.0x0"/],
+    [['data_1ABC', '_struct.title nothing'], /no '_atom_site' loop_ found/],
+    [['   ', '  '], /the coordinate file is empty/],
+  ];
+  for (const [lines, expected] of cases) {
+    const text = lines.join('\n') + '\n';
+    const options = { filename: '1abc.cif' };
+    const whole = outcome(() => S.parse(text, options));
+    assert.match(whole.error || 'parsed', expected, lines.join(' / '));
+    if (/is empty/.test(whole.error)) continue; // padded, it would not be
+    // In pieces, and with CRLF line ends cut between the two: the problem, and the line it is on, do not move.
+    const long = padded(text);
+    const wholeLong = outcome(() => S.parse(long, options));
+    assert.equal(wholeLong.error, whole.error && whole.error.replace(/line (\d+)/, (_, n) => `line ${Number(n) + 2001}`));
+    for (const most of [1, 3, 64]) {
+      const label = `${lines.join(' / ')} in pieces of up to ${most}`;
+      assert.deepEqual(inPieces(cut(long, seeded(most), most), options), wholeLong, label);
+      assert.deepEqual(inPieces(cut(long.replace(/\n/g, '\r\n'), seeded(most + 7), most), options), wholeLong, `${label}, CRLF`);
+    }
+  }
+  // A file too short to sniff is still read, when it is finished.
+  assert.equal(inPieces(['data_1ABC\nloop_\n', [...tags.map((tag) => `_atom_site.${tag}`), good(1)].join('\n')], { filename: '1abc.cif' }).structure.atoms.length, 1);
+});
+
+test('the residues round a site are the ones a search of every atom finds, nearest first, conformer by conformer', () => {
+  for (const id of ['6ZZO', '1IPF']) {
+    const structure = read(id);
+    const heavy = structure.atoms.filter((atom) => S.isHeavy(atom.element));
+    const sites = structure.residues.filter((residue) => residue.kind === 'ligand').concat(structure.residues.filter((_, index) => index % 37 === 0));
+    for (const site of sites) {
+      for (const altloc of [null, 'A', 'B']) {
+        const keep = (atom) => altloc === null || !atom.altloc || atom.altloc === altloc;
+        for (const radius of [3.5, 5]) {
+          for (const includeWater of [true, false]) {
+            const found = S.neighbourhood(structure, [site.index], { radius, altloc, includeWater });
+            const closest = new Map();
+            for (const a of site.atoms.map((index) => structure.atoms[index]).filter((atom) => keep(atom) && S.isHeavy(atom.element))) {
+              for (const b of heavy) {
+                if (b.residue === site.index || !keep(b)) continue;
+                if (!includeWater && structure.residues[b.residue].kind === 'water') continue;
+                const d = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+                if (d <= radius && (!closest.has(b.residue) || d < closest.get(b.residue))) closest.set(b.residue, d);
+              }
+            }
+            const expected = [...closest].sort((x, y) => x[1] - y[1] || x[0] - y[0]);
+            const label = `${id} ${S.residueLabel(site)} ${altloc} ${radius} ${includeWater}`;
+            assert.deepEqual(found.map((entry) => [entry.residue, entry.distance]), expected, label);
+            for (const entry of found) {
+              const [a, b] = [structure.atoms[entry.atom], structure.atoms[entry.partner]];
+              assert.equal(Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z), entry.distance, label);
+            }
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(S.neighbourhood(read('6ZZO'), []), []);
+});
+
+test('every atom of a file is built to one shape, mmCIF or PDB, so millions of them stay compact', () => {
+  const pdb = ['ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N',
+    'HETATM    2 ZN    ZN A 101       3.000   0.000   0.000  1.00 10.00          ZN', 'END'].join('\n');
+  for (const structure of [read('6ZZO'), read('1ZK4'), S.parse(pdb, { filename: 'x.pdb' })]) {
+    const shape = Object.getPrototypeOf(structure.atoms[0]);
+    const keys = Object.keys(structure.atoms[0]).join();
+    for (const atom of structure.atoms) {
+      assert.equal(Object.getPrototypeOf(atom), shape);
+      assert.equal(Object.keys(atom).join(), keys);
+    }
+  }
+});

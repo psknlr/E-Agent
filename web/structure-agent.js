@@ -28,8 +28,17 @@
   const TOOL = 'structure_view';
   const HOST = 'files.rcsb.org';
   const PDB_ID = /^[0-9][A-Za-z0-9]{3}$/;
-  const MAX_BYTES = 48 * 1024 * 1024;
+  // The largest entry this page reads, as text. A large assembly takes a few
+  // hundred bytes of memory per atom once read; past this the tab would run
+  // out of memory before it could show anything. The largest entries in the
+  // archive (over three million atoms) are refused with the reason.
+  const MAX_BYTES = 320 * 1024 * 1024;
+  // A download is stopped when nothing arrives for this long, not after a
+  // fixed time: a large entry takes minutes on a slow line and is not stalled.
   const TIMEOUT_MS = 60000;
+  // Loaded entries are kept for the tab up to this many atoms in all; past it
+  // the least recently used are let go (a view that shows one keeps it).
+  const CACHE_ATOMS = 4000000;
   const POCKET_RADIUS = 4.5;
   const LIMITS = Object.freeze({pocket: 16, ligands: 16, chains: 24, measurements: 6, notes: 4});
   // The agent loop passes on a result of at most 8000 bytes and cuts a longer
@@ -117,40 +126,150 @@
     return id;
   }
 
+  // ---- SHA-256 (FIPS 180-4), fed as the bytes arrive ----------------------------
+  // WebCrypto digests only a whole buffer. A file is hashed here piece by piece
+  // as it is read, so it never has to be held whole to be checked against its pin.
+  const SHA_K = new Int32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+  function sha256() {
+    const state = new Int32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    const w = new Int32Array(64), tail = new Uint8Array(64);
+    let fill = 0, length = 0, digest = null;
+    function blocks(bytes, start, end) {
+      let h0 = state[0], h1 = state[1], h2 = state[2], h3 = state[3], h4 = state[4], h5 = state[5], h6 = state[6], h7 = state[7];
+      for (let p = start; p < end; p += 64) {
+        for (let i = 0; i < 16; i += 1) {
+          const j = p + 4 * i;
+          w[i] = (bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3];
+        }
+        for (let i = 16; i < 64; i += 1) {
+          const x = w[i - 15], y = w[i - 2];
+          const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+          const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+          w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+        }
+        let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+        for (let i = 0; i < 64; i += 1) {
+          const t1 = (h + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + ((e & f) ^ (~e & g)) + SHA_K[i] + w[i]) | 0;
+          const t2 = ((((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+          h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+        }
+        h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+        h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+      }
+      state[0] = h0; state[1] = h1; state[2] = h2; state[3] = h3; state[4] = h4; state[5] = h5; state[6] = h6; state[7] = h7;
+    }
+    return {
+      update(bytes) {
+        if (digest !== null) throw new Error('this digest is finished');
+        length += bytes.length;
+        let offset = 0;
+        if (fill) {
+          offset = Math.min(64 - fill, bytes.length);
+          tail.set(bytes.subarray(0, offset), fill);
+          fill += offset;
+          if (fill < 64) return this;
+          blocks(tail, 0, 64);
+          fill = 0;
+        }
+        const whole = offset + (bytes.length - offset - ((bytes.length - offset) % 64));
+        if (whole > offset) blocks(bytes, offset, whole);
+        if (whole < bytes.length) { tail.set(bytes.subarray(whole), 0); fill = bytes.length - whole; }
+        return this;
+      },
+      hex() {
+        if (digest === null) {
+          const pad = new Uint8Array(fill + 9 <= 64 ? 64 : 128);
+          pad.set(tail.subarray(0, fill));
+          pad[fill] = 0x80;
+          const bits = length * 8, high = Math.floor(bits / 0x100000000), low = bits % 0x100000000;
+          for (let k = 0; k < 4; k += 1) {
+            pad[pad.length - 8 + k] = (high >>> (24 - 8 * k)) & 0xff;
+            pad[pad.length - 4 + k] = (low >>> (24 - 8 * k)) & 0xff;
+          }
+          blocks(pad, 0, pad.length);
+          digest = Array.from(state, word => (word >>> 0).toString(16).padStart(8, '0')).join('');
+        }
+        return digest;
+      },
+    };
+  }
+
   // ---- loading ------------------------------------------------------------------
-  async function readCapped(response, maxBytes, signal) {
-    const declared = Number(response.headers && response.headers.get && response.headers.get('content-length'));
-    // A compressed transfer declares its compressed size; the cap is applied to what is read.
-    if (!response.body || typeof response.body.getReader !== 'function') {
-      const buffer = new Uint8Array(await response.arrayBuffer());
-      if (buffer.byteLength > maxBytes) throw new Refusal(`The file is ${buffer.byteLength} bytes, over this page's ${maxBytes}-byte limit.`, 'too_large');
-      return buffer;
+  const megabytes = bytes => `${Math.round(bytes / (1024 * 1024))} MB`;
+  const overLimit = (what, maxBytes) => new Refusal(`${what} is larger than the ${megabytes(maxBytes)} of text this page reads; it was not read. An entry this large needs a structure viewer on a desktop computer.`, 'too_large');
+
+  // Pieces of a body as they arrive: a stream where there is one, otherwise the
+  // whole body as one piece.
+  function piecesOf(source) {
+    if (source.body && typeof source.body.getReader === 'function') {
+      const stream = source.body.getReader();
+      return {next: async () => { const {done, value} = await stream.read(); return done ? null : value; }, cancel: () => stream.cancel().catch(() => {})};
     }
-    if (Number.isFinite(declared) && declared > maxBytes) throw new Refusal(`The file is ${declared} bytes, over this page's ${maxBytes}-byte limit.`, 'too_large');
-    const reader = response.body.getReader();
-    const parts = [];
-    let total = 0;
+    if (typeof source.stream === 'function') {
+      const stream = source.stream().getReader();
+      return {next: async () => { const {done, value} = await stream.read(); return done ? null : value; }, cancel: () => stream.cancel().catch(() => {})};
+    }
+    let given = false;
+    return {next: async () => { if (given) return null; given = true; return new Uint8Array(await source.arrayBuffer()); }, cancel: () => {}};
+  }
+
+  // A file read as it arrives: each piece is counted against the limit, hashed,
+  // decoded and handed to the structure reader, so a file of hundreds of
+  // megabytes is never held whole, as bytes or as text. A problem the reader
+  // finds is kept until the whole file is read, so a file is refused for the
+  // first of these that is true of it, as it would be were it read whole: too
+  // large, not UTF-8 text, not a structure.
+  async function readStructure(source, {maxBytes, signal, filename, id, what, onBytes}) {
+    const pieces = piecesOf(source);
+    const hash = sha256();
+    const decoder = new TextDecoder('utf-8', {fatal: true});
+    const reader = Structure().reader({filename, id});
+    let total = 0, notText = false, problem = null;
+    const feed = text => {
+      if (problem || !text) return;
+      try { reader.push(text); } catch (error) { problem = error; }
+    };
     for (;;) {
-      if (signal && signal.aborted) { reader.cancel().catch(() => {}); throw new Refusal('The download was cancelled.', 'cancelled'); }
-      const {done, value} = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) { reader.cancel().catch(() => {}); throw new Refusal(`The file is over this page's ${maxBytes}-byte limit; it was not read.`, 'too_large'); }
-      parts.push(value);
+      if (signal && signal.aborted) { pieces.cancel(); throw new Refusal('The download was cancelled.', 'cancelled'); }
+      const bytes = await pieces.next();
+      if (!bytes) break;
+      total += bytes.byteLength;
+      if (total > maxBytes) { pieces.cancel(); throw overLimit(what, maxBytes); }
+      hash.update(bytes);
+      if (!notText) {
+        let text = '';
+        try { text = decoder.decode(bytes, {stream: true}); } catch (_) { notText = true; }
+        feed(text);
+      }
+      if (onBytes) onBytes(total);
     }
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const part of parts) { out.set(part, offset); offset += part.byteLength; }
-    return out;
+    if (signal && signal.aborted) throw new Refusal('The download was cancelled.', 'cancelled');
+    if (!notText) {
+      let text = '';
+      try { text = decoder.decode(); } catch (_) { notText = true; }
+      feed(text);
+    }
+    if (notText) throw new Refusal(`${what} is not UTF-8 text.`, 'unreadable');
+    let structure = null;
+    if (!problem) { try { structure = reader.finish(); } catch (error) { problem = error; } }
+    if (problem) throw new Refusal(`The file could not be read as a structure: ${problem.message}`, 'unreadable');
+    return {structure, sha: hash.hex(), bytes: total};
   }
 
   // `pins` is the parsed structure-pins.json, or a promise of it. Until it has
   // settled nothing is downloaded, so a file is never called unaudited only
   // because the list of audited files was still loading.
-  function createLoader({pins = null, fetch: fetchImpl = null, subtle = null, allowDownloads = () => true, maxBytes = MAX_BYTES, timeoutMs = TIMEOUT_MS, now = () => new Date()} = {}) {
+  function createLoader({pins = null, fetch: fetchImpl = null, allowDownloads = () => true, maxBytes = MAX_BYTES, timeoutMs = TIMEOUT_MS, cacheAtoms = CACHE_ATOMS, now = () => new Date()} = {}) {
     const doFetch = fetchImpl || (scope.fetch ? scope.fetch.bind(scope) : null);
-    const digestor = subtle || (scope.crypto && scope.crypto.subtle) || null;
-    const pending = new Map(), loaded = new Map(), views = new Map(), listeners = new Set();
+    const pending = new Map(), loaded = new Map(), views = new Map(), listeners = new Set(), watchers = new Set();
     let entries = null, hosts = [HOST], pinProblem = 'No list of pinned files was given.';
     const ready = Promise.resolve(pins).then(value => {
       if (value === null || value === undefined) return;
@@ -161,17 +280,25 @@
     }, error => { pinProblem = `The list of pinned files did not load (${error && error.message ? error.message : 'error'}).`; });
     const pin = id => (entries && own(entries, id) ? entries[id] : null);
 
-    async function sha256(bytes) {
-      if (!digestor) throw new Refusal('This browser cannot compute SHA-256 here (it needs a secure context), so a downloaded file could not be checked.', 'no_crypto');
-      return hex(await digestor.digest('SHA-256', bytes));
-    }
-    function read(text, name, id) {
-      try { return Structure().parse(text, {filename: name, id}); } catch (error) {
-        throw new Refusal(`The file could not be read as a structure: ${error.message}`, 'unreadable');
-      }
+    // How far a read has got, for a page that shows it: {key, bytes}.
+    const progress = key => bytes => {
+      for (const watcher of watchers) { try { watcher({key, bytes}); } catch (_) { /* a watcher cannot stop a load */ } }
+    };
+    // The most recently used entries are kept, up to CACHE_ATOMS atoms in all.
+    function touch(record) {
+      if (record && loaded.get(record.key) === record) { loaded.delete(record.key); loaded.set(record.key, record); }
+      return record;
     }
     function remember(record) {
+      loaded.delete(record.key);
       loaded.set(record.key, record);
+      let atoms = 0;
+      for (const kept of loaded.values()) atoms += kept.structure.atoms.length;
+      for (const [key, kept] of loaded) {
+        if (atoms <= cacheAtoms || kept === record) break;
+        loaded.delete(key);
+        atoms -= kept.structure.atoms.length;
+      }
       for (const listener of listeners) { try { listener(record); } catch (_) { /* a listener cannot stop a load */ } }
       return record;
     }
@@ -183,11 +310,13 @@
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const abort = () => controller && controller.abort();
       // A stalled download is stopped, and reported as the network failure it
-      // is; only the person's own cancel is a cancellation.
-      let timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; abort(); }, timeoutMs);
+      // is; only the person's own cancel is a cancellation. The clock starts
+      // again whenever a piece arrives.
+      let timedOut = false, timer = null;
+      const wait = () => { clearTimeout(timer); timer = setTimeout(() => { timedOut = true; abort(); }, timeoutMs); };
       const seconds = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)} s` : `${timeoutMs} ms`;
       if (signal) signal.addEventListener('abort', abort, {once: true});
+      wait();
       let response;
       try {
         response = await doFetch(url, {method: 'GET', mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'default', redirect: 'error', signal: controller ? controller.signal : undefined});
@@ -201,29 +330,34 @@
       try {
         if (response.status === 404) throw new Refusal(`The RCSB PDB has no entry ${id} (HTTP 404).`, 'not_found');
         if (!response.ok) throw new Refusal(`${HOST} answered HTTP ${response.status} for ${id}.`, 'http');
-        let bytes;
+        // A compressed transfer declares its compressed size, so this is only a first check; the limit is applied to what is read.
+        const declared = Number(response.headers && response.headers.get && response.headers.get('content-length'));
+        if (Number.isFinite(declared) && declared > maxBytes) throw overLimit(`The file of ${id}`, maxBytes);
+        const report = progress(id);
+        let read;
         try {
-          bytes = await readCapped(response, maxBytes, controller ? controller.signal : signal);
+          read = await readStructure(response, {maxBytes, signal: controller ? controller.signal : signal, filename: `${id}.cif`, id,
+            what: `The file served for ${id}`, onBytes: bytes => { wait(); report(bytes); }});
         } catch (error) {
-          if (error instanceof Refusal && error.kind === 'too_large') throw error;
+          if (error instanceof Refusal && (error.kind === 'too_large' || error.kind === 'unreadable')) throw error;
           if (signal && signal.aborted) throw new Refusal('The download was cancelled.', 'cancelled');
-          if (timedOut) throw new Refusal(`The download of ${id} from ${HOST} did not finish within ${seconds}.`, 'network');
+          if (timedOut) throw new Refusal(`The download of ${id} from ${HOST} stalled: nothing arrived for ${seconds}.`, 'network');
           if (error instanceof Refusal) throw error;
           throw new Refusal(`The download of ${id} from ${HOST} broke off (${error && error.message ? error.message : 'network error'}).`, 'network');
         }
-        const sha = await sha256(bytes);
-        let text;
-        try { text = new TextDecoder('utf-8', {fatal: true}).decode(bytes); } catch (_) { throw new Refusal(`The file served for ${id} is not UTF-8 text.`, 'unreadable'); }
-        const structure = read(text, `${id}.cif`, id);
+        const {structure, sha, bytes} = read;
         const pinned = pin(id);
         const integrity = !entries ? 'unchecked' : !pinned ? 'unpinned' : pinned.sha256 === sha ? 'verified' : 'differs_from_pin';
         return {key: id, id, structure, pin: integrity === 'verified' || integrity === 'differs_from_pin' ? pinned : null,
-          source: {kind: 'rcsb', host: HOST, url, bytes: bytes.byteLength, sha256: sha, integrity, pin_problem: entries ? '' : pinProblem,
+          source: {kind: 'rcsb', host: HOST, url, bytes, sha256: sha, integrity, pin_problem: entries ? '' : pinProblem,
             pinned_sha256: pinned ? pinned.sha256 : null, pinned_bytes: pinned ? pinned.bytes : null, pinned_at: pinned ? pinned.retrieved_at : null,
             retrieved_at: now().toISOString()}};
       } finally {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', abort);
+        // A body refused unread (an error page, a size over the limit) is not
+        // left downloading; after a whole read this does nothing.
+        abort();
       }
     }
 
@@ -232,7 +366,7 @@
     function load(idText, {signal = null, consent = false} = {}) {
       let id;
       try { id = normalizeId(idText); } catch (error) { return Promise.reject(error); }
-      if (loaded.has(id)) return Promise.resolve(loaded.get(id));
+      if (loaded.has(id)) return Promise.resolve(touch(loaded.get(id)));
       if (pending.has(id)) return pending.get(id);
       if (!consent && !allowDownloads()) {
         return Promise.reject(new Refusal(`Downloading structures is turned off in this browser, so ${id} was not fetched. The person can turn it on in the Structures panel, or open a file there.`, 'downloads_off'));
@@ -244,15 +378,11 @@
     }
 
     async function fromFile(file) {
-      if (!file || typeof file.arrayBuffer !== 'function') throw new Refusal('No file was given.', 'argument');
-      if (file.size > maxBytes) throw new Refusal(`${file.name} is ${file.size} bytes, over this page's ${maxBytes}-byte limit.`, 'too_large');
-      await ready;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const sha = await sha256(bytes);
+      if (!file || (typeof file.arrayBuffer !== 'function' && typeof file.stream !== 'function')) throw new Refusal('No file was given.', 'argument');
       const name = String(file.name || 'structure').slice(0, 120);
-      let text;
-      try { text = new TextDecoder('utf-8', {fatal: true}).decode(bytes); } catch (_) { throw new Refusal(`${name} is not UTF-8 text.`, 'unreadable'); }
-      const structure = read(text, name, null);
+      if (file.size > maxBytes) throw overLimit(name, maxBytes);
+      await ready;
+      const {structure, sha, bytes} = await readStructure(file, {maxBytes, signal: null, filename: name, id: null, what: name, onBytes: progress(`file:${name}`)});
       const named = structure.meta && structure.meta.entry ? String(structure.meta.entry).toUpperCase() : '';
       const id = PDB_ID.test(named) ? named : name.replace(/\.[^.]*$/, '').slice(0, 40) || 'file';
       const pinned = PDB_ID.test(id) ? pin(id) : null;
@@ -260,7 +390,7 @@
       // and hashes to that pin, it is that file; if it hashes to something else,
       // it is not, and the audited reaction site is not applied to it.
       const same = Boolean(pinned && pinned.sha256 === sha);
-      const record = {key: `file:${sha.slice(0, 16)}`, id, structure, pin: pinned || null, source: {kind: 'file', name, bytes: bytes.byteLength, sha256: sha,
+      const record = {key: `file:${sha.slice(0, 16)}`, id, structure, pin: pinned || null, source: {kind: 'file', name, bytes, sha256: sha,
         integrity: same ? 'verified' : 'local_file', pinned_sha256: pinned ? pinned.sha256 : null, pinned_at: pinned ? pinned.retrieved_at : null, retrieved_at: now().toISOString()}};
       return remember(record);
     }
@@ -270,10 +400,11 @@
       get pins() { return entries || {}; },
       get pinProblem() { return pinProblem; },
       hosts: () => hosts.slice(),
-      cached: key => loaded.get(String(key)) || loaded.get(String(key).toUpperCase()) || null,
+      cached: key => touch(loaded.get(String(key)) || loaded.get(String(key).toUpperCase()) || null),
       records: () => [...loaded.values()],
       allowDownloads: () => Boolean(allowDownloads()),
       onLoad(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+      onProgress(watcher) { watchers.add(watcher); return () => watchers.delete(watcher); },
       // What a tool result showed, by its citation row, so the page draws the same view.
       remember: (row, view) => { views.set(row, view); if (views.size > 200) views.delete(views.keys().next().value); },
       view: row => views.get(row) || null,
@@ -476,10 +607,11 @@
     value.ligands = ligands.slice().sort((x, y) => (x.kind === y.kind ? heavy.get(y.index) - heavy.get(x.index) : x.kind === 'ligand' ? -1 : 1)).slice(0, LIMITS.ligands).map(residue => {
       const atoms = residue.atoms.map(a => structure.atoms[a]).filter(atom => S.isHeavy(atom.element));
       const letters = [...new Set(atoms.map(atom => atom.altloc).filter(Boolean))].sort();
-      const occupancies = atoms.map(atom => atom.occupancy).filter(v => v !== null);
+      let lowest = null;
+      for (const atom of atoms) if (atom.occupancy !== null && (lowest === null || atom.occupancy < lowest)) lowest = atom.occupancy;
       const out = {residue: S.residueLabel(residue), name: clip(structure.meta.chemNames[residue.resname], 120), heavy_atoms: heavy.get(residue.index)};
       if (letters.length) out.alternate_locations = letters;
-      if (occupancies.length && Math.min(...occupancies) < 1) out.lowest_occupancy = round(Math.min(...occupancies), 2);
+      if (lowest !== null && lowest < 1) out.lowest_occupancy = round(lowest, 2);
       return out;
     });
     if (ligands.length > LIMITS.ligands) value.ligands_not_listed = ligands.length - LIMITS.ligands;
@@ -499,6 +631,10 @@
         return withheld ? {residue: S.residueLabel(residue), closest_angstrom: null, withheld: 'alternate locations and no conformer chosen'} : {residue: S.residueLabel(residue), closest_angstrom: round(entry.distance, 3)};
       });
       if (pocket.length > LIMITS.pocket) value.focus.pocket_not_listed = pocket.length - LIMITS.pocket;
+    } else {
+      // Nothing to centre on is said, so the whole model in view is not read as a choice of site.
+      notes.push(ligands.length ? 'No residue was asked for and the file holds no ligand other than ions, so the view shows the whole model, not a site.'
+        : 'No residue was asked for and the file holds no ligand, so the view shows the whole model, not a site.');
     }
 
     if (binding) {
@@ -659,7 +795,7 @@
     });
   }
 
-  const api = {ARTIFACT, TOOL, HOST, SCHEMA, ADDENDUM, LIMITS, RESULT_BUDGET, Refusal, compose, createLoader, summarize, fitResult, planStructures, normalizeId, splitMeasures, splitLabels, canonical, rowFor};
+  const api = {ARTIFACT, TOOL, HOST, SCHEMA, ADDENDUM, LIMITS, RESULT_BUDGET, MAX_BYTES, CACHE_ATOMS, Refusal, compose, createLoader, summarize, fitResult, planStructures, normalizeId, splitMeasures, splitLabels, canonical, rowFor, sha256};
   scope.EAgentStructureTools = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

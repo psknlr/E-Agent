@@ -106,11 +106,34 @@ What happens, and what is promised:
 
 - **One download, only when a view is shown.** The page fetches
   `https://files.rcsb.org/download/<ID>.cif` (no cookies, no referrer, no
-  redirects, at most 48 MB). The request carries the PDB ID and nothing else
-  from the conversation. A structure already loaded in the tab is reused. The
-  panel's *Let agents download public structures from files.rcsb.org* switch
-  stops a model or the router from downloading. With it off, a refused view
-  offers a button, so a download happens only when you press it.
+  redirects, at most 320 MB of text). The request carries the PDB ID and nothing
+  else from the conversation. A structure already loaded in the tab is reused.
+  The panel's *Let agents download public structures from files.rcsb.org*
+  switch stops a model or the router from downloading. With it off, a refused
+  view offers a button, so a download happens only when you press it.
+- **Large entries are read as they arrive.** A file is hashed, decoded and read
+  piece by piece as it downloads, so it is never held whole. Ribosomes and
+  whole viral capsids work. In a test with the file served locally, 3J3Q, the HIV-1
+  capsid (2.4 million atoms, 231 MB of text, 47 MB on the wire), was drawn in
+  about ten seconds, and the tab used 0.5–0.8 GB of memory. 7Y7A (2.5 million
+  atoms, 262 MB), the largest entry the page reads, took sixteen seconds and
+  about 0.9 GB. So a desktop computer is the place for entries this size. While
+  an entry loads, the page shows how many megabytes it has read. A slow line is
+  not a failure: a download is stopped only when nothing arrives for 60
+  seconds. A file over 320 MB of text is refused with that reason and is not
+  read in part. In December 2026 that is nine PDB entries, 8J07 and the eight
+  larger ones (above about 3.1 million atoms). Whatever else is wrong with a
+  file, the refusal follows the same order: too large, then not UTF-8 text,
+  then not a structure. The tab keeps the entries it has read, up to four
+  million atoms in all, and drops the least recently used first.
+- **A whole assembly is drawn whole.** Above 40,000 residues the cartoon takes
+  one point per residue instead of six, except within 30 Å of a focus, where the
+  view starts. Above 120 polymer chains, *automatic* colour shows secondary
+  structure, because three hues cannot tell that many chains apart. Above 120
+  protein chains, chains are not labelled one by one. The key says so, and
+  pointing at a residue names its chain. The 2D fallback draws a large cartoon
+  through every few residues of each continuous stretch, never across a gap.
+  Measuring and pointing still use every atom.
 - **Audited entries are checked.** The 19 KRED entries are checked against the
   SHA-256 pinned in the coordinate manifest (`web/structure-pins.json`, exported
   by `scripts/build_browser_bundle.py`). The card shows **PIN VERIFIED**,
@@ -134,6 +157,9 @@ What happens, and what is promised:
   numbers are not the ones in the answer. A measurement that cannot be made in
   the conformer shown is listed as *not shown*, with the reason, and comes back
   with its conformer.
+- **A view without a site says so.** With no residue asked for and no ligand
+  but ions (or none at all), the result says that the view shows the whole
+  model, not a site, so a model cannot take it for one.
 - **A result always fits.** A model reads at most 8000 bytes of a tool result.
   Lists of chains, ligands and pocket residues are capped. If a result would
   still be too long, the longest lists are shortened. The `*_not_listed` fields

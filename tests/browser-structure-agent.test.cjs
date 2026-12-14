@@ -207,7 +207,7 @@ test('a download that stalls is stopped and refused as a network failure; only t
       options.signal.addEventListener('abort', () => stream.error(abortError()));
     },
   }), { status: 200 });
-  for (const [fetch, message] of [[silent, /files\.rcsb\.org did not answer within 30 ms for 6ZZO/], [stalled, /The download of 6ZZO from files\.rcsb\.org did not finish within 30 ms/]]) {
+  for (const [fetch, message] of [[silent, /files\.rcsb\.org did not answer within 30 ms for 6ZZO/], [stalled, /The download of 6ZZO from files\.rcsb\.org stalled: nothing arrived for 30 ms/]]) {
     const loader = T.createLoader({ pins: pinsFor(['6ZZO']), fetch, timeoutMs: 30 });
     await assert.rejects(loader.load('6ZZO'), (error) => {
       assert.equal(error.kind, 'network', error.message);
@@ -561,4 +561,158 @@ test('every audited entry in the coordinate cache loads verified and gives a res
     assert.equal(result.value.source.integrity, 'verified', id);
     assert.ok(Buffer.byteLength(JSON.stringify(result.value)) < 8000, id);
   }
+});
+
+// ---- large entries: read as they arrive ------------------------------------------
+// A body served in pieces, `chunk` bytes at a time, `delay` ms apart, as a
+// large download arrives; `cancelled` is set when the reader stops it.
+function streamed(bytes, { chunk = 1024, delay = 0, headers = {} } = {}) {
+  const state = { cancelled: false, served: 0 };
+  const fetch = async () => new Response(new ReadableStream({
+    async pull(stream) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      if (state.served >= bytes.length) { stream.close(); return; }
+      stream.enqueue(new Uint8Array(bytes.subarray(state.served, state.served + chunk)));
+      state.served += chunk;
+    },
+    cancel() { state.cancelled = true; },
+  }, { highWaterMark: 0 }), { status: 200, headers });
+  return { fetch, state };
+}
+// Comment lines make a file of any size that is still the same entry.
+const grown = (bytes, size) => Buffer.concat([Buffer.from(('#' + ' '.repeat(99) + '\n').repeat(Math.ceil(size / 101))), bytes]);
+
+test('SHA-256 is worked out piece by piece as a file arrives, and is the digest of the whole file', () => {
+  let seed = 7;
+  const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const lengths = [0, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000, 4096, 65537];
+  for (const length of lengths) {
+    const bytes = crypto.randomBytes(length);
+    for (let trial = 0; trial < 4; trial += 1) {
+      const hash = T.sha256();
+      for (let at = 0; at < length;) {
+        const size = trial === 0 ? length || 1 : 1 + Math.floor(random() * (trial === 1 ? 3 : 200));
+        hash.update(bytes.subarray(at, at + size));
+        at += size;
+      }
+      assert.equal(hash.hex(), sha256(bytes), `${length} bytes, trial ${trial}`);
+    }
+  }
+  assert.equal(T.sha256().hex(), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+});
+
+test('a download is read as it arrives: verified against its pin, its progress reported, and a slow line is not a stalled one', async () => {
+  const id = '6ZZO';
+  const { fetch, state } = streamed(excerpt(id), { chunk: 512, delay: 12 });
+  const loader = T.createLoader({ pins: pinsFor([id]), fetch, timeoutMs: 80 });
+  const seen = [];
+  const stop = loader.onProgress((report) => seen.push(report));
+  const started = Date.now();
+  const record = await loader.load(id);
+  stop();
+  // Thirty-odd pieces 12 ms apart take several times the 80 ms the line may be silent for.
+  assert.ok(Date.now() - started > 160, `${Date.now() - started} ms`);
+  assert.equal(record.source.integrity, 'verified');
+  assert.equal(record.source.bytes, excerpt(id).length);
+  assert.equal(record.source.sha256, sha256(excerpt(id)));
+  assert.equal(state.cancelled, false);
+  assert.ok(seen.length > 20);
+  assert.ok(seen.every((report) => report.key === id));
+  assert.ok(seen.every((report, k) => k === 0 || report.bytes > seen[k - 1].bytes), 'progress only grows');
+  assert.equal(seen[seen.length - 1].bytes, excerpt(id).length);
+});
+
+test('a file over the limit is refused as it is read, and the download is stopped; too large is said before anything else', async () => {
+  const limit = 1024 * 1024;
+  const big = grown(excerpt('6ZZO'), 2 * limit);
+  const over = (loader) => assert.rejects(loader.load('6ZZO'), (error) => {
+    assert.equal(error.kind, 'too_large', error.message);
+    assert.match(error.message, /^The file served for 6ZZO is larger than the 1 MB of text this page reads; it was not read\. An entry this large needs a structure viewer on a desktop computer\.$/);
+    return true;
+  });
+  const { fetch, state } = streamed(big, { chunk: 64 * 1024 });
+  await over(T.createLoader({ pins: pinsFor(['6ZZO']), fetch, maxBytes: limit }));
+  assert.equal(state.cancelled, true, 'the rest of the file is not downloaded');
+  assert.ok(state.served < 1.2 * limit, `${state.served} bytes served`);
+  // Read to the limit, the same file is still the entry.
+  const record = await T.createLoader({ pins: pinsFor(['6ZZO']), fetch: streamed(big, { chunk: 64 * 1024 }).fetch, maxBytes: 3 * limit }).load('6ZZO');
+  assert.equal(record.structure.atoms.length, 205);
+  assert.equal(record.source.integrity, 'differs_from_pin');
+  // Too large, whatever else is wrong with the file: not text, not a structure.
+  for (const body of [Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.alloc(2 * limit, 0x41)]), Buffer.alloc(2 * limit, 0x41)]) {
+    await over(T.createLoader({ pins: pinsFor(['6ZZO']), fetch: streamed(body, { chunk: 64 * 1024 }).fetch, maxBytes: limit }));
+  }
+  // A declared size over the limit is refused before any of it is read.
+  const declared = T.createLoader({ pins: pinsFor(['6ZZO']), fetch: streamed(big, { headers: { 'content-length': String(big.length) } }).fetch, maxBytes: limit });
+  await assert.rejects(declared.load('6ZZO'), (error) => error.kind === 'too_large' && /^The file of 6ZZO is larger than the 1 MB/.test(error.message));
+  // Under the limit, text that is not UTF-8 is refused as unreadable, wherever the bad byte is.
+  for (const body of [Buffer.from([0xff, 0x41]), Buffer.concat([excerpt('6ZZO'), Buffer.from([0xc3])]), Buffer.concat([grown(Buffer.alloc(0), 300000), Buffer.from([0x80]), excerpt('6ZZO')])]) {
+    await assert.rejects(T.createLoader({ pins: pinsFor(['6ZZO']), fetch: streamed(body, { chunk: 4096 }).fetch }).load('6ZZO'), (error) => {
+      assert.equal(error.kind, 'unreadable');
+      assert.equal(error.message, 'The file served for 6ZZO is not UTF-8 text.');
+      return true;
+    });
+  }
+});
+
+test('loaded entries are kept, most recently used first, up to the atoms the page holds', async () => {
+  const ids = ['6ZZO', '1ZK4', '2AE2'];
+  const log = [];
+  const files = Object.fromEntries(ids.map((id) => [id, excerpt(id)]));
+  // 205, 183 and 212 atoms; room for 6ZZO and 2AE2 together.
+  const loader = T.createLoader({ pins: pinsFor(ids), fetch: fakeFetch(files, log), cacheAtoms: 205 + 212 });
+  const kept = () => loader.records().map((record) => record.id);
+  await loader.load('6ZZO');
+  await loader.load('1ZK4');
+  assert.deepEqual(kept(), ['6ZZO', '1ZK4']);
+  await loader.load('6ZZO');
+  assert.equal(log.length, 2, 'a kept entry is not downloaded again');
+  await loader.load('2AE2');
+  assert.deepEqual(kept(), ['6ZZO', '2AE2'], 'the least recently used goes first');
+  assert.equal(loader.cached('1ZK4'), null);
+  await loader.load('1ZK4');
+  assert.equal(log.length, 4);
+  assert.deepEqual(kept(), ['2AE2', '1ZK4']);
+  // An entry larger than the whole allowance is still kept while it is the newest.
+  const small = T.createLoader({ pins: pinsFor(ids), fetch: fakeFetch(files), cacheAtoms: 1 });
+  await small.load('6ZZO');
+  assert.deepEqual(small.records().map((record) => record.id), ['6ZZO']);
+  await small.load('1ZK4');
+  assert.deepEqual(small.records().map((record) => record.id), ['1ZK4']);
+  assert.equal(T.CACHE_ATOMS, 4000000);
+  assert.equal(T.MAX_BYTES, 320 * 1024 * 1024);
+});
+
+test('a file from this device is read as a stream where it can be, its progress reported under its name', async () => {
+  const bytes = excerpt('6ZZO');
+  const { loader } = loaderFor(['6ZZO']);
+  const seen = [];
+  loader.onProgress((report) => seen.push(report));
+  let at = 0;
+  const file = { name: '6ZZO.cif', size: bytes.length, stream: () => new ReadableStream({
+    pull(stream) {
+      if (at >= bytes.length) { stream.close(); return; }
+      stream.enqueue(new Uint8Array(bytes.subarray(at, at + 1000)));
+      at += 1000;
+    },
+  }) };
+  const record = await loader.fromFile(file);
+  assert.equal(record.source.integrity, 'verified');
+  assert.equal(record.source.bytes, bytes.length);
+  assert.ok(seen.length >= 16 && seen.every((report) => report.key === 'file:6ZZO.cif'));
+  assert.equal(seen[seen.length - 1].bytes, bytes.length);
+  await rejects(loader.fromFile({ name: 'x.cif', size: 3 }), 'argument');
+});
+
+test('with no residue asked for and no ligand to centre on, the result says the view is the whole model, not a site', async () => {
+  const loader = T.createLoader({ pins: { schema_version: 1, hosts: PINS.hosts, entries: {} } });
+  const bare = T.summarize(await loader.fromFile(fileLike('9xyz.cif', syntheticCif({ chains: 2 })))).value;
+  assert.equal(bare.focus, undefined);
+  assert.ok(bare.notes.includes('No residue was asked for and the file holds no ligand, so the view shows the whole model, not a site.'));
+  const ions = T.summarize(await loader.fromFile(fileLike('9xyz.cif', syntheticCif({ ligands: [{ comp: 'ZN', chain: 'A', seq: 401, atoms: [['ZN', 'ZN', '', 1, 2, 3]] }] })))).value;
+  assert.equal(ions.focus, undefined);
+  assert.ok(ions.notes.includes('No residue was asked for and the file holds no ligand other than ions, so the view shows the whole model, not a site.'));
+  const ligand = T.summarize(await loader.fromFile(fileLike('9xyz.cif', syntheticCif({ ligands: [{ comp: 'LIG', chain: 'A', seq: 401, atoms: ring(6, [3, 3, 3]) }] })))).value;
+  assert.equal(ligand.focus.residue, 'A/LIG401');
+  assert.ok(!(ligand.notes || []).some((note) => /No residue was asked for/.test(note)));
 });

@@ -19,6 +19,9 @@
     progressLabel: byId("progress-label"), apiResolved: byId("api-url-resolved"),
     testBox: byId("connection-test-box"), testButton: byId("test-connection"), testResult: byId("connection-test"),
     runLocal: byId("run-local"),
+    structureForm: byId("structure-open"), structureId: byId("structure-id"), structureFile: byId("structure-file"),
+    structureFileButton: byId("structure-file-button"), structureDownloads: byId("structure-downloads"), structureError: byId("structure-error"),
+    structurePicks: byId("structure-picks"), structurePanel: byId("structures-panel"),
   };
   const state = { execution: "browser", backend: "", token: "", health: null, history: [], verified: false, busy: false, connecting: false, controller: null, generation: 0, computeHint: false };
   const storageKey = "eagent.backend_url";
@@ -34,6 +37,9 @@
   let templates = [];
   let testController = null;
   let localRunning = false;
+  // Counts cleared conversations: a browser run started before a reset does not
+  // answer into the conversation that follows it.
+  let conversation = 0;
   const verdictKind = { reachable: "ok", wrong_path: "warn", provider_error: "warn", blocked: "bad", unreachable: "bad", timeout: "bad" };
   const localHost = (hostname) => ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
   const make = (tag, className, text) => {
@@ -55,6 +61,18 @@
   // The runtime gets a compute option only when there is one, so a page without the
   // engine passes exactly the arguments it always did.
   const computeArgument = () => { const option = computeOption(); return option ? { compute: option } : {}; };
+
+  // Structure views: present when their scripts loaded. The pins name the files
+  // E-Agent audited; until they arrive nothing is downloaded.
+  const visuals = (() => {
+    if (!window.EAgentVisuals || !window.EAgentStructureTools || !window.EAgentStructureViewer || !window.EAgentStructure) return null;
+    const pins = fetch("./structure-pins.json", { cache: "no-cache", credentials: "omit" })
+      .then((response) => { if (!response.ok) throw new Error("HTTP " + response.status); return response.json(); });
+    try { return window.EAgentVisuals.create({ pins, storage: safeStorage }); } catch (_) { return null; }
+  })();
+  // The structure view is offered to the model only in browser mode, where it runs.
+  const structureArgument = () => (visuals && state.execution === "browser" ? { structures: visuals.loader } : {});
+  const visualRun = (label) => (visuals ? visuals.run(ui.messages, { label }) : null);
 
   function validateBackend(value) {
     const text = value.trim();
@@ -181,8 +199,10 @@
   }
 
   function clearConversation() {
+    conversation += 1;
     state.history = [];
     state.verified = false;
+    visuals?.reset();
     ui.messages.replaceChildren();
     ui.welcome.hidden = false;
     ui.message.value = "";
@@ -227,7 +247,7 @@
     status("Loading browser tools", "Preparing local calculations and enzyme evidence. No backend connection is required.", "checking");
     try {
       if (!window.EAgentBrowserRuntime?.prepare) throw new Error("Browser runtime did not load. Refresh this page to load the latest E-Agent scripts.");
-      const data = await window.EAgentBrowserRuntime.prepare({ signal: controller.signal });
+      const data = await window.EAgentBrowserRuntime.prepare({ signal: controller.signal, ...structureArgument() });
       if (generation !== state.generation) return;
       if (data?.runtime_ready !== true || !Array.isArray(data.tools)) throw new Error("The browser tools could not be prepared. Reload them and try again.");
       showHealth({ ...data, ready: false, authentication_required: false });
@@ -711,14 +731,14 @@
     return history;
   }
 
-  async function browserChat(message, history, configuration, generation) {
+  async function browserChat(message, history, configuration, generation, onResult) {
     const controller = new AbortController();
     state.controller = controller;
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 245000);
     try {
       return await window.EAgentBrowserRuntime.chat({
-        message, history, model_config: configuration, signal: controller.signal, ...computeArgument(),
+        message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...(onResult ? { onResult } : {}),
         onProgress: (detail) => {
           if (generation === state.generation && typeof detail === "string") ui.progressLabel.textContent = detail;
         },
@@ -762,13 +782,17 @@
     ui.progressLabel.textContent = state.execution === "browser" ? (computeOption() ? "Calling your model API and running agents on this device…" : "Calling your model API and running browser tools…") : "Working with the connected Python tools…";
     status("Request running", "Waiting for the model and E-Agent tool loop to finish.", "checking");
     scrollToLatest();
+    // Visual results (a 3D structure, an alignment) appear as each tool returns.
+    const visual = state.execution === "browser" ? visualRun("STRUCTURE · SHOWN BY THE AGENT") : null;
+    const onResult = visual ? (result) => { if (generation === state.generation) { visual.add(result); scrollToLatest(); } } : null;
     try {
       const headers = { "Content-Type": "application/json", Accept: "application/json" };
       if (state.token) headers.Authorization = "Bearer " + state.token;
-      const data = state.execution === "browser" ? await browserChat(message, history, configuration, generation) : await jsonRequest(state.backend + "/api/chat", { method: "POST", headers, body: payload }, 245000);
+      const data = state.execution === "browser" ? await browserChat(message, history, configuration, generation, onResult) : await jsonRequest(state.backend + "/api/chat", { method: "POST", headers, body: payload }, 245000);
       if (generation !== state.generation) return;
       if (typeof data.answer !== "string" || !data.answer.trim()) throw new Error("The agent returned no answer. Check the tool trace before retrying.");
       const article = appendMessage("assistant", data.answer);
+      visual?.attach(article);
       addTrace(article, data.transcript, data);
       state.history.push({ role: "user", content: message }, { role: "assistant", content: data.answer });
       state.verified = data.completion_verified === true;
@@ -778,6 +802,7 @@
     } catch (error) {
       if (generation !== state.generation) return;
       const article = appendMessage("assistant", error.message + "\n\nYour question was not added to the model’s conversation history. You can edit it and retry after resolving the issue.", true);
+      visual?.attach(article);
       // A bare network error cannot say whether the host is down or CORS blocked the reply; the test can.
       if (state.execution === "browser" && /could not reach|CORS/i.test(error.message)) article.append(make("div", "run-notice neutral", "Not sure which? Press Test connection in Model settings. It tells an unreachable host from a CORS block or a wrong URL."));
       if (error.data?.transcript) addTrace(article, error.data.transcript, error.data);
@@ -830,25 +855,82 @@
     const message = (explicit ? text : ui.message.value).trim();
     if (state.execution !== "browser" || state.busy || state.connecting || localRunning || !message) return;
     if (state.health?.runtime_ready !== true || typeof window.EAgentBrowserRuntime?.local !== "function") return;
-    const generation = state.generation;
+    const generation = state.generation, thread = conversation;
+    const current = () => generation === state.generation && thread === conversation;
     localRunning = true;
     syncComposer();
     if (echo) appendMessage("user", message);
     if (!explicit) { ui.message.value = ""; resizeInput(); }
     scrollToLatest();
+    // A page without the structure view passes exactly the arguments it always did.
+    const visual = visualRun("STRUCTURE · RUN IN THE BROWSER");
+    const visualArgument = visual ? { onResult: (result) => { if (current()) { visual.add(result); scrollToLatest(); } } } : {};
     try {
-      const data = await window.EAgentBrowserRuntime.local({ message, ...computeArgument() });
-      if (generation !== state.generation) return;
+      const data = await window.EAgentBrowserRuntime.local({ message, ...computeArgument(), ...structureArgument(), ...visualArgument });
+      if (!current()) return;
       const article = appendMessage("assistant", data.answer, false, computeOption() ? "BROWSER AGENTS · NO MODEL" : "BROWSER TOOLS · NO MODEL");
+      visual?.attach(article);
       if (data.transcript?.tool_calls_made) addTrace(article, data.transcript, data, true);
     } catch (error) {
-      if (generation !== state.generation) return;
-      appendMessage("assistant", error.message, true);
+      if (!current()) return;
+      const article = appendMessage("assistant", error.message, true);
+      visual?.attach(article);
     } finally {
       localRunning = false;
       syncComposer();
-      if (generation === state.generation) scrollToLatest();
+      if (current()) scrollToLatest();
     }
+  }
+
+  // ---- the Structures panel: open a PDB entry or a file, and the download switch ----
+  function structureProblem(message) {
+    ui.structureError.textContent = message || "";
+    ui.structureError.hidden = !message;
+  }
+
+  async function openStructure(what) {
+    structureProblem("");
+    const id = typeof what === "string" ? what.trim().toUpperCase() : "";
+    if (typeof what === "string" && !/^[0-9][A-Z0-9]{3}$/.test(id)) { structureProblem("Enter a four-character PDB ID such as 6ZZO."); return; }
+    const local = typeof what !== "string";
+    const article = appendMessage("assistant", local
+      ? "Opened " + what.name + " from this device. It was read in this browser and sent nowhere; it is not part of the conversation a model sees."
+      : "Opened " + id + " at your request: downloaded from files.rcsb.org and read in this browser. It is not part of the conversation a model sees.", false, "3D VIEW · OPENED BY YOU");
+    scrollToLatest();
+    try {
+      const card = await visuals.open(local ? what : id, article);
+      card.element.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "nearest" });
+    } catch (error) {
+      article.classList.add("error");
+      article.append(make("p", "field-error", error.message));
+      structureProblem(error.message);
+    }
+  }
+
+  function setupStructures() {
+    if (!ui.structurePanel) return;
+    if (!visuals) { ui.structurePanel.hidden = true; return; }
+    ui.structurePanel.hidden = false;
+    ui.structureDownloads.checked = visuals.downloadsAllowed();
+    ui.structureDownloads.addEventListener("change", () => visuals.setDownloads(ui.structureDownloads.checked));
+    ui.structureForm.addEventListener("submit", (event) => { event.preventDefault(); openStructure(ui.structureId.value); });
+    ui.structureFileButton.addEventListener("click", () => ui.structureFile.click());
+    ui.structureFile.addEventListener("change", () => {
+      const file = ui.structureFile.files && ui.structureFile.files[0];
+      ui.structureFile.value = "";
+      if (file) openStructure(file);
+    });
+    visuals.loader.ready.then(() => {
+      const pins = visuals.loader.pins;
+      ui.structurePicks.replaceChildren(...Object.keys(pins).sort().map((id) => {
+        const entry = pins[id];
+        const pick = make("button", "sv-entry-pick", id);
+        pick.type = "button";
+        pick.title = [entry.enzyme, entry.variant, entry.resolution_A ? entry.resolution_A + " Å" : "", entry.role ? "workbook role: " + entry.role.replace(/_/g, " ") : ""].filter(Boolean).join(" · ");
+        pick.addEventListener("click", () => openStructure(id));
+        return pick;
+      }));
+    });
   }
 
   function resizeInput() {
@@ -927,6 +1009,7 @@
   }));
 
   async function initialize() {
+    setupStructures();
     applyProfile({ provider: "minimax", ...presets.minimax });
     updateExecutionFields();
     ui.feedback.textContent = "";

@@ -17,6 +17,7 @@
   const STATUS_TEXT = {runs: 'runs here', partial: 'partly here', needs_program: 'needs a program'};
   const KIND_TITLE = {
     evidence: 'Evidence · read-only lookups',
+    structure: 'Structure view · 3D, measured here',
     calculator: 'Calculator',
     compute: 'Compute · Python on this device',
   };
@@ -173,7 +174,7 @@
       if (!catalog) { el.agentsPanel.hidden = !active || referenceNames.length === 0; renderReferenceOnly(); return; }
       const view = agents.registryView({referenceSchemas: referenceSchemas.length ? referenceSchemas : referenceNames.map(name => ({name, description: ''})),
         catalog, engineReady: ready()});
-      const groups = ['evidence', 'calculator', 'compute'];
+      const groups = ['evidence', 'structure', 'calculator', 'compute'];
       el.agentsGroups.replaceChildren(...groups.flatMap(kind => {
         const members = view.filter(agent => agent.kind === kind);
         if (!members.length) return [];

@@ -298,6 +298,24 @@ test("Run in browser works with no API key, calls no model, and is neither verif
   assert.equal(h.browserCalls[0].history.length, 0, "the local exchange is not part of the model's context");
 });
 
+test("a browser run that ends after the conversation was cleared does not answer into the new one", async () => {
+  let finish;
+  const h = await harness({ local: () => new Promise((resolve) => { finish = resolve; }) });
+  h.input("message", "Calculate 2 * 3 + 4");
+  const running = h.ui("run-local").click();
+  await flush();
+  assert.equal(h.ui("messages").childElementCount, 1, "the question is shown while it runs");
+  h.ui("reset-chat").click();
+  assert.equal(h.ui("messages").childElementCount, 0);
+  finish({ answer: "Ran 1 stored-reference tool in this browser.", notes: [], completion_verified: false, execution: "browser-local", transcript: { turns: [], tool_calls_made: 0 } });
+  await running;
+  await flush();
+  assert.equal(h.ui("messages").childElementCount, 0, "the old run's answer is not added to the cleared conversation");
+  assert.equal(h.ui("welcome").hidden, false);
+  h.input("message", "Calculate 1 + 1");
+  assert.equal(h.ui("run-local").disabled, false, "a new run can start");
+});
+
 test("after a failed model request one click runs the same question locally, without repeating it", async () => {
   const h = await harness({ chat: async () => { throw new Error("The browser could not reach this model API. CORS may block it."); } });
   h.input("provider-key", "test-provider-key");

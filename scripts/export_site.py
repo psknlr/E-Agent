@@ -49,11 +49,13 @@ WEB = ROOT / "web"
 REQUIRED = ("index.html", "styles.css", "app.js", "browser-agent.js",
             "endpoint.js", "reference-tools.js", "reference-data.json", "config.json",
             "agents.js", "agent-catalog.json", "compute-ui.js", "engine-client.js",
-            "engine-install.js", "engine-worker.js")
+            "engine-install.js", "engine-worker.js", "structure.js", "structure-viewer.js",
+            "structure-agent.js", "visuals.js", "structure-pins.json")
 
 #: What index.html must still reference, or the page would not load.
 PAGE_ASSETS = ("styles.css", "app.js", "browser-agent.js", "endpoint.js", "reference-tools.js",
-               "agents.js", "compute-ui.js", "engine-client.js", "engine-install.js")
+               "agents.js", "compute-ui.js", "engine-client.js", "engine-install.js",
+               "structure.js", "structure-viewer.js", "structure-agent.js", "visuals.js")
 
 #: A redirect target is embedded in HTML, JavaScript, JSON and several servers'
 #: config languages, so it is held to the characters none of them treat as syntax.
@@ -204,6 +206,10 @@ def check_integrity(out: Path, *, with_engine: bool = True) -> None:
     catalog = json.loads((out / "agent-catalog.json").read_text(encoding="utf-8"))
     if catalog.get("schema") != "eagent.engine.v1" or not catalog.get("agents"):
         raise SystemExit("agent-catalog.json has an unexpected shape; rebuild it with "
+                         "scripts/build_browser_bundle.py before exporting")
+    pins = json.loads((out / "structure-pins.json").read_text(encoding="utf-8"))
+    if pins.get("schema_version") != 1 or not isinstance(pins.get("entries"), dict):
+        raise SystemExit("structure-pins.json has an unexpected shape; rebuild it with "
                          "scripts/build_browser_bundle.py before exporting")
     if with_engine:
         check_engine(out)

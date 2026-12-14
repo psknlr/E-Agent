@@ -37,6 +37,7 @@ def web(tmp_path, monkeypatch, checked):
         "config.json": "{}",
         "reference-data.json": json.dumps({"schema_version": 1, "system_prompt": "x"}),
         "agent-catalog.json": json.dumps({"schema": "eagent.engine.v1", "agents": [{"name": "wilson_interval"}]}),
+        "structure-pins.json": json.dumps({"schema_version": 1, "entries": {}}),
         "engine/manifest.json": "{}",
         "engine/pyodide/pyodide.mjs": "// loader",
         "engine/__pycache__/junk.pyc": "x",
@@ -87,7 +88,8 @@ class TestTheSiteCopy:
         with pytest.raises(SystemExit, match="refusing to use .* as an output directory"):
             export_site.copy_site(web)
 
-    @pytest.mark.parametrize("missing", ["engine-worker.js", "agents.js", "agent-catalog.json", "reference-data.json"])
+    @pytest.mark.parametrize("missing", ["engine-worker.js", "agents.js", "agent-catalog.json", "reference-data.json",
+                                         "structure-pins.json", "visuals.js"])
     def test_a_missing_required_file_stops_the_export(self, web, tmp_path, missing):
         (web / missing).unlink()
         with pytest.raises(SystemExit, match=re.escape(missing)):
@@ -106,6 +108,10 @@ class TestTheSiteCopy:
         (web / "agent-catalog.json").write_text(json.dumps({"schema": "other", "agents": []}))
         with pytest.raises(SystemExit, match="agent-catalog.json has an unexpected shape"):
             run("--out", tmp_path / "b", "--without-engine")
+        (web / "agent-catalog.json").write_text(json.dumps({"schema": "eagent.engine.v1", "agents": [{"name": "x"}]}))
+        (web / "structure-pins.json").write_text(json.dumps({"schema_version": 2, "entries": []}))
+        with pytest.raises(SystemExit, match="structure-pins.json has an unexpected shape"):
+            run("--out", tmp_path / "c", "--without-engine")
 
     def test_a_missing_engine_is_a_clear_instruction(self, tmp_path):
         out = tmp_path / "bare"

@@ -209,6 +209,8 @@
   // each tool ran. It never invents an argument; every id it offers comes from
   // the exported tool data itself.
   const MAX_LOCAL_CALLS = 8;
+  const MAX_ID_WORDS = 6;
+  const MAX_NAMED_RECORDS = 4;
   const ARITHMETIC_TOKEN = /(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|\*\*|[()+\-*\/%^,]|(?:abs|sqrt|log10|log|exp|floor|ceil|round|sin|cos|tan|min|max|pow)(?=\s*\()|pi(?![A-Za-z0-9_])/y;
   const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const unique = list => [...new Set(list)];
@@ -232,6 +234,77 @@
     }
     flush();
     return runs;
+  }
+
+  // ---- which stored ids a question names ------------------------------------
+  // Only the letters and digits of an id carry its meaning, so "ssal kred",
+  // "Ssal_KRED" and "Ssal-KRED" are one id and a question need not be typed in
+  // the data's own punctuation. Two rules keep this from guessing: the longest
+  // id wins where two overlap, so "Ort-EZM-20_1" is never read as
+  // "Ort-EZM-20"; and where two real ids differ only in their separators
+  // ("Ort-RDM-23-2" and "Ort-RDM-23_2"), a loose spelling matches neither and
+  // is reported as ambiguous instead.
+  const WORD = /[A-Za-z0-9]+/g;
+  const flatten = value => value.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  function namedIds(text, groups) {
+    const index = new Map();
+    for (const kind of Object.keys(groups)) {
+      for (const id of groups[kind]) {
+        const flat = flatten(id);
+        if (!flat) continue;
+        if (!index.has(flat)) index.set(flat, []);
+        index.get(flat).push({kind, id});
+      }
+    }
+    const words = [...text.matchAll(WORD)];
+    const found = Object.fromEntries(Object.keys(groups).map(kind => [kind, []]));
+    const ambiguous = [];
+    let consumed = -1;
+    for (let start = 0; start < words.length; start += 1) {
+      if (start <= consumed) continue;
+      for (let size = Math.min(MAX_ID_WORDS, words.length - start); size >= 1; size -= 1) {
+        const end = start + size - 1;
+        const span = text.slice(words[start].index, words[end].index + words[end][0].length);
+        // Only a separator may stand between the words of one id.
+        if (/[^A-Za-z0-9\-_ ]/.test(span)) continue;
+        const candidates = index.get(flatten(span));
+        if (!candidates) continue;
+        const exact = candidates.filter(entry => entry.id.toLowerCase() === span.toLowerCase());
+        const byKind = new Map();
+        for (const entry of (exact.length ? exact : candidates)) byKind.set(entry.kind, [...(byKind.get(entry.kind) || []), entry.id]);
+        for (const kind of byKind.keys()) {
+          const list = byKind.get(kind);
+          if (list.length === 1) found[kind].push(list[0]);
+          else ambiguous.push({written: span, candidates: list});
+        }
+        consumed = end;
+        break;
+      }
+    }
+    for (const kind of Object.keys(found)) found[kind] = unique(found[kind]);
+    return {found, ambiguous};
+  }
+
+  // "What can you do?" is the first thing most people type, and it names no id
+  // and no tool. It is answered by saying what this can answer, built from the
+  // tools and ids that are actually here.
+  const CAPABILITY = /\bwhat\s+(?:can|could|should)\s+(?:you|i|we|this|it)\b|\bwhat\s+(?:do|does)\s+(?:you|this|it)\s+(?:do|know|offer|have)\b|\bwhat\s+(?:tools?|agents?|data|questions?)\b[^.?!]{0,30}\b(?:are|do|can|is)\b|\bhow\s+do\s+i\s+(?:use|start|begin)\b|\bwhat\s+are\s+you\s+for\b|\bcapabilit\w*|\bget\s+started\b|\bwhere\s+do\s+i\s+start\b/i;
+  const asksWhatItCanDo = text => typeof text === 'string' && (CAPABILITY.test(text) || /^\s*(?:help|\?+)[\s!?.]*$/i.test(text));
+
+  // A substitution named on its own ("the N145A variant", "the wild type"):
+  // the records whose own id carries it as one of its parts. The code is never
+  // turned into a record that does not exist.
+  const MUTATION = /(?<![A-Za-z0-9])([A-Za-z]\d{1,4}[A-Za-z])(?![A-Za-z0-9])/g;
+  const idParts = id => id.split(/[^A-Za-z0-9]+/).filter(Boolean).map(part => part.toLowerCase());
+  function recordsNaming(text, labelIds) {
+    const codes = unique([...text.matchAll(MUTATION)].map(match => match[1].toLowerCase()));
+    if (/\bwild[\s-]?types?\b|\bwt\b/i.test(text)) codes.push('wt');
+    const named = [];
+    for (const code of codes) {
+      const matches = labelIds.filter(id => idParts(id).includes(code));
+      if (matches.length) named.push({code, matches});
+    }
+    return named;
   }
 
   function arithmeticExpression(text) {
@@ -373,7 +446,7 @@
         } else {
           if (!own(data.results, name)) throw new Error('No data was exported for this tool.');
           const key = canonical(args), exported = data.results[name];
-          if (!own(exported, key)) throw new Error('The requested ID, tier or argument combination is not in the curated reference set.');
+          if (!own(exported, key)) throw new Error(missingArgument(name, args));
           Object.assign(result, clone(exported[key]));
         }
       } catch (error) {
@@ -474,41 +547,87 @@
       }
       return unique(values);
     }
+    // A tool serves only the exact ids it exported, and nothing here quietly
+    // substitutes another. But a caller who wrote one the way a person would —
+    // the wrong case, a hyphen for an underscore — is told which id that is,
+    // so the next call can be right instead of the question ending here.
+    const SUGGESTED_VALUES = 8;
+    function missingArgument(tool, args) {
+      const meant = [], choices = [];
+      for (const field of Object.keys(args)) {
+        const values = argumentValues(tool, field), given = String(args[field]);
+        if (!values.length || values.includes(given)) continue;
+        const same = values.filter(value => flatten(value) === flatten(given));
+        if (same.length === 1) meant.push(`${field} “${given}” is written “${same[0]}” here`);
+        else if (same.length > 1) meant.push(`${field} “${given}” could be ${same.map(value => `“${value}”`).join(' or ')}, which differ only in punctuation`);
+        else choices.push(`${field} takes ${values.slice(0, SUGGESTED_VALUES).map(value => `“${value}”`).join(', ')}`
+          + (values.length > SUGGESTED_VALUES ? `, and ${values.length - SUGGESTED_VALUES} more that the list_ tools enumerate` : ''));
+      }
+      const detail = [...meant, ...choices].join('; ');
+      return 'The requested ID, tier or argument combination is not in the curated reference set'
+        + (detail ? `: ${detail}.` : '.') + (meant.length ? ` Call ${tool} again with the exact id.` : '');
+    }
+
     const ids = () => ({pdb_ids: argumentValues('structure_entry', 'pdb_id'), label_ids: argumentValues('kinetic_record', 'label_id'),
       enzyme_ids: argumentValues('activity_endpoint', 'enzyme_id'), substrate_ids: argumentValues('activity_endpoint', 'substrate_id'),
       tiers: argumentValues('list_kinetic_records', 'tier')});
 
     function plan(text) {
-      const calls = [], notes = [];
+      const calls = [], notes = [], advice = [];
       if (typeof text !== 'string' || !text.trim()) return {calls, notes: ['Enter a question or an id.']};
       const lower = text.toLowerCase(), known = ids();
-      const mentions = id => new RegExp('(?<![A-Za-z0-9_-])' + escapeRegExp(id.toLowerCase()) + '(?![A-Za-z0-9_-])').test(lower);
       const add = (name, args, why) => {
         if (calls.some(call => call.interface === name && canonical(call.arguments) === canonical(args))) return;
         if (calls.length >= MAX_LOCAL_CALLS) { if (!notes.length) notes.push(`Only the first ${MAX_LOCAL_CALLS} lookups were run.`); return; }
         calls.push({interface: name, arguments: args, rationale: why});
       };
+      const example = known.enzyme_ids.includes('Ssal-KRED') ? 'Ssal-KRED' : known.enzyme_ids[0];
 
       const expression = arithmeticExpression(text);
       if (expression) add('calculate', {expression}, `The message contains the arithmetic expression “${expression}”.`);
 
-      const pdbIds = unique((text.match(/(?<![A-Za-z0-9_])[0-9][A-Za-z0-9]{3}(?![A-Za-z0-9_])/g) || []).map(id => id.toUpperCase())).filter(id => known.pdb_ids.includes(id));
-      if (/\b(?:structures?|pdb|crystal)\b/.test(lower) && (/\b(?:list|show|enumerate|available|which|all|audited)\b/.test(lower) || !pdbIds.length)) {
+      // One scan over every kind of id, so the longest id in the text wins:
+      // "6ZZO_PaHBDH_AAE" is that kinetic record, not the entry 6ZZO inside it.
+      const named = namedIds(text, {pdb: known.pdb_ids, label: known.label_ids, enzyme: known.enzyme_ids, substrate: known.substrate_ids});
+      const pdbIds = named.found.pdb;
+      const structures = /\b(?:structures?|pdb|crystal|entr(?:y|ies)|coordinates|resolution|apo|holo)\b/.test(lower);
+      if (structures && (/\b(?:list|show|enumerate|available|which|all|audited|have|hold)\b/.test(lower) || !pdbIds.length)) {
         add('list_structure_entries', {}, 'The message asks about the audited structures.');
       }
       for (const id of pdbIds) add('structure_entry', {pdb_id: id}, `“${id}” is an audited structure id named in the message.`);
 
-      const labels = known.label_ids.filter(mentions);
+      // A record is named by its id, or by the substitution it carries.
+      const labels = [...named.found.label];
       for (const id of labels) add('kinetic_record', {label_id: id}, `“${id}” is a kinetic record id named in the message.`);
-      if (!labels.length && /\b(?:kinetics?|kcat|km|turnover|michaelis)\b/.test(lower)) {
-        const tier = known.tiers.find(name => new RegExp('\\b' + escapeRegExp(name) + '\\b').test(lower)) || '';
+      const kinetics = /\b(?:kinetics?|kcat|km|turnover|michaelis|catalytic efficienc\w*|specific activity|rate constant|how fast)\b|\bkcat\s*\/\s*km\b/.test(lower);
+      if (!labels.length) {
+        for (const {code, matches} of recordsNaming(text, known.label_ids)) {
+          if (matches.length > MAX_NAMED_RECORDS) {
+            advice.push(`“${code.toUpperCase()}” names ${matches.length} kinetic records (${matches.slice(0, 3).join(', ')}, …); name one of them to see its numbers.`);
+            continue;
+          }
+          for (const id of matches) {
+            labels.push(id);
+            add('kinetic_record', {label_id: id}, `“${code.toUpperCase()}” is the substitution the record ${id} is named for.`);
+          }
+        }
+      }
+      // A tier named on its own — "what is in the sensitivity tier" — is a question
+      // about those records, and needs no kinetics word beside it.
+      const tier = known.tiers.find(name => new RegExp('\\b' + escapeRegExp(name) + '\\b').test(lower)) || '';
+      if (!labels.length && (kinetics || (tier && /\btiers?\b|\brecords?\b/.test(lower)))) {
         add('list_kinetic_records', {tier}, tier ? `The message asks about the ${tier}-tier kinetic records.` : 'The message asks about the kinetic records.');
       }
 
-      const enzymes = known.enzyme_ids.filter(mentions), substrates = known.substrate_ids.filter(mentions);
-      const activity = /\b(?:activity|activities|orthologs?|enantio\w*|ee|conversion|censor\w*|detection limit)\b/.test(lower);
+      const enzymes = named.found.enzyme, substrates = named.found.substrate;
+      // "Active site" is a part of a structure, not a measured activity.
+      const activity = /\b(?:activity|activities|orthologs?|constructs?|enantio\w*|ee|conversion|convert\w*|censor\w*|detection limit|selectivit\w*|substrate scope|works? on|accepts?|product)\b|\bactive\b(?!\s*[-\s]?sites?\b)/.test(lower);
       // An independence question is answered by its own tool, not by the generic activity summary too.
       const independence = /\bindependen\w*/.test(lower);
+      // Asking which construct is "best" is a real question with no single
+      // number behind it; it is answered with the measured endpoints and with
+      // what this project refuses to do, never with a ranking.
+      const ranking = /\b(?:best|better|top|rank\w*|recommend\w*|most (?:active|promising|suitable|selective)|which (?:one |enzyme |construct |ortholog )?(?:should|would|do you)|pick|choose|shortlist)\b/.test(lower);
       if (enzymes.length) {
         for (const enzyme of enzymes.slice(0, 2)) {
           for (const substrate of substrates.length ? substrates : known.substrate_ids) {
@@ -516,6 +635,13 @@
               `“${enzyme}” is an ortholog id and ${substrates.length ? `“${substrate}” a substrate id` : 'no substrate was named, so every substrate is shown'}.`);
           }
         }
+      } else if (substrates.length) {
+        // In this data a substrate id is an activity question, whatever words
+        // surround it. There are too many construct-substrate pairs to read
+        // out, so the constructs and the whole data set are what can be shown.
+        add('list_activity_constructs', {}, `“${substrates[0]}” is a substrate id and no construct was named, so the constructs with activity data are listed.`);
+        add('activity_summary', {}, 'The message asks about activity on a substrate, so the ortholog data set is summarised.');
+        advice.push(`Name a construct as well — “${example} on ${substrates[0]}” — for one measured endpoint with its detection limit and censoring.`);
       } else if (activity && !independence) {
         if (/\b(?:constructs?|list|which)\b/.test(lower)) add('list_activity_constructs', {}, 'The message asks which constructs have activity data.');
         else add('activity_summary', {}, 'The message asks about the ortholog activity data.');
@@ -524,16 +650,32 @@
         if (activity || enzymes.length) add('activity_independence_groups', {}, 'The message asks about independence of the soluble orthologs.');
         else add('reference_summary', {}, 'The message asks about independence, which the reference summary reports.');
       }
-      if (/\b(?:audit|eligib\w*|calibrat\w*|verdict)\b/.test(lower)) add('audit_verdict', {}, 'The message asks for the audit or calibration verdict.');
-      if (/\b(?:summary|overview|reference set|how many|counts?)\b/.test(lower)) add('reference_summary', {}, 'The message asks for an overview of the reference set.');
-      if (/\b(?:source verification|verif(?:y|ied|ication)|printed table)\b/.test(lower)) add('source_verification', {}, 'The message asks whether the numbers match their sources.');
-
-      if (!calls.length) {
-        const enzyme = known.enzyme_ids.includes('Ssal-KRED') ? 'Ssal-KRED' : known.enzyme_ids[0];
-        notes.push('I could not match this to a stored tool. This looks words and ids up directly; it does not interpret free text the way a model does. Try a structure id such as '
-          + `${known.pdb_ids[0] || '6ZZO'}, “list the structures”, “${enzyme} activity on ${known.substrate_ids[0] || '2a'}”, “kinetic records”, “audit verdict”, “summary”, or an expression such as (2.5 + 3.5) * 4.`);
+      if (ranking && (activity || kinetics || enzymes.length || substrates.length)) {
+        add('activity_independence_groups', {}, 'A question about which construct to pick is bounded by how few independent groups the soluble orthologs form.');
+        advice.push('Nothing here ranks constructs by one number: the axes carry different units, and this project holds no calibration that maps a weighted total onto the probability that an enzyme turns over a substrate. '
+          + 'What it can show is each measured endpoint, what an absent value means, and how independent the soluble orthologs are.');
       }
-      return {calls, notes};
+      if (ranking && structures) {
+        advice.push('Each entry is listed with its resolution, method and audited verdict; nothing here orders them, '
+          + 'and a finer resolution does not by itself make an entry the right one for a measurement.');
+      }
+      if (/\b(?:audit|eligib\w*|calibrat\w*|verdict|trust\w*|reliab\w*)\b/.test(lower)) add('audit_verdict', {}, 'The message asks for the audit or calibration verdict.');
+      if (/\b(?:summar(?:y|ies|i[sz]\w*)|overview|reference set|how many|counts?|everything you (?:know|have|hold))\b/.test(lower)) add('reference_summary', {}, 'The message asks for an overview of the reference set.');
+      if (/\b(?:source verification|verif(?:y|ied|ication)|printed table|cross[\s-]?check\w*|provenance|trust\w*|reliab\w*)\b|\bmatch(?:es|ed)?\s+(?:the\s+)?(?:printed\s+|published\s+|original\s+)?(?:sources?|tables?|papers?)\b/.test(lower)) {
+        add('source_verification', {}, 'The message asks whether the numbers match their sources.');
+      }
+
+      for (const {written, candidates} of named.ambiguous) {
+        advice.push(`“${written}” could be ${candidates.slice(0, 3).join(' or ')}; these differ only in their punctuation, so write one of them exactly.`);
+      }
+      if (!calls.length) {
+        notes.push((asksWhatItCanDo(text) ? 'This runs without a model: it matches the words and ids in your question to the stored tools, and says why each one ran. It can show'
+          : 'I could not match this to a stored tool. This looks words and ids up directly; it does not interpret free text the way a model does. It can show')
+          + ` an audited structure (“tell me about ${known.pdb_ids[0] || '6ZZO'}”, “list the structures”), one construct on one substrate (“${example} on ${known.substrate_ids[0] || '2a'}”),`
+          + ' the kinetic records (“core kinetic records”, or a substitution such as “N145A”), the ortholog activity data and how independent the soluble orthologs are,'
+          + ' the audit and calibration verdict, whether the numbers match their printed sources, and arithmetic such as (2.5 + 3.5) * 4.');
+      }
+      return {calls, notes: [...notes, ...advice]};
     }
 
     return {systemPrompt: data.system_prompt, bundleDigest: data.bundle_digest,
@@ -541,7 +683,7 @@
       schemas: () => clone(schemaList), execute, inspect, guard: inspect, ids, plan, registerComputed};
   }
 
-  const api = {create, systemPrompt: '', fieldUnit};
+  const api = {create, systemPrompt: '', fieldUnit, asksWhatItCanDo, namedIds};
   scope.EAgentBrowserTools = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

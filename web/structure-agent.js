@@ -47,6 +47,7 @@
   const RESULT_BUDGET = 7600;
   const BURGI_DUNITZ_LITERATURE = '105-107 degrees (Burgi, Dunitz and Shefter, J. Am. Chem. Soc. 95 (1973) 5065)';
   const Structure = () => scope.EAgentStructure;
+  const Reference = () => scope.EAgentBrowserTools;
 
   const SCHEMA = Object.freeze({
     name: TOOL,
@@ -690,7 +691,10 @@
   // message asks to see a structure and names its PDB ID, and passes on only
   // labels the user wrote. An ID that is all digits is read as a number unless
   // it is an audited entry.
-  const SEE = /\b(?:3-?d|three[- ]dimensional|visuali[sz]\w*|viewer|render\w*)\b|\b(?:show|view|display|see|look\s+at|picture)\b[^.?!\n]{0,80}\b(?:structures?|pocket|active[- ]sites?|binding[- ]sites?|reaction[- ]sites?)\b/i;
+  const SEE = /\b(?:3-?d|three[- ]dimensional|visuali[sz]\w*|viewer|render\w*)\b|\b(?:show|view|display|see|look\s+at|picture|draw|open)\b[^.?!\n]{0,80}\b(?:structures?|pocket|active[- ]sites?|binding[- ]sites?|reaction[- ]sites?|fold|cofactor|ligand|substrate)\b/i;
+  // "What does 6ZZO look like" asks to see it, and so does "draw 6ZZO", but
+  // only where an entry is named: on its own, each is about something else.
+  const SEE_NAMED = /\blooks?\s+like\b|\bwhat\s+(?:it|this|that)\s+looks\b|\b(?:draw|picture|visuali[sz]e|open|show|display|view|render)\b|\b(?:active|binding|reaction|catalytic)[-\s]?sites?\b|\bpocket\b/i;
   const ID_TOKEN = /(?<![A-Za-z0-9_/.:-])([0-9][A-Za-z0-9]{3})(?![A-Za-z0-9_/])/g;
   const ATOM_TOKEN = /(?<![A-Za-z0-9_/])([A-Za-z0-9]{1,4}\/[A-Za-z]{1,3}[0-9][A-Za-z0-9]{0,9}\/[A-Za-z0-9']{1,6}(?:\.[A-Za-z0-9])?)(?![A-Za-z0-9_/])/g;
   const RESIDUE_TOKEN = /(?<![A-Za-z0-9_/])([A-Za-z0-9]{1,4}\/[A-Za-z]{1,3}[0-9][A-Za-z0-9]{0,9}|[A-Za-z]{1,4}:-?\d{1,5}[A-Za-z]?)(?![A-Za-z0-9_/:])/;
@@ -699,10 +703,18 @@
 
   function planStructures(text, pins) {
     const calls = [], notes = [];
-    if (typeof text !== 'string' || !SEE.test(text)) return {calls, notes};
+    if (typeof text !== 'string' || !text.trim()) return {calls, notes};
     const audited = new Set(Object.keys(pins || {}));
     const ids = [...new Set([...text.matchAll(ID_TOKEN)].map(match => match[1].toUpperCase()))]
       .filter(id => audited.has(id) || /[A-Z]/.test(id));
+    if (!SEE.test(text) && !(ids.length && SEE_NAMED.test(text))) {
+      // A question about what this can do is told that the view is here too.
+      if (Reference() && typeof Reference().asksWhatItCanDo === 'function' && Reference().asksWhatItCanDo(text)) {
+        notes.push(`It can also show a PDB entry as an interactive 3D structure, drawn and measured in this browser: “show ${[...audited][0] || '6ZZO'} in 3D”, `
+          + '“show the pocket around B/AAE302 in 6ZZO”, or “show 6ZZP in 3D, conformer B”.');
+      }
+      return {calls, notes};
+    }
     if (!ids.length) {
       notes.push('To see a structure in 3D, name its four-character PDB ID, for example “show 6ZZO in 3D”.');
       return {calls, notes};

@@ -113,11 +113,22 @@
   // counts, coordinates, a task id), and says why each agent ran.
   const RESIDUES = 'ACDEFGHIKLMNPQRSTVWY';
   const SEQUENCE = new RegExp(`(?<![A-Za-z0-9_])[${RESIDUES}]{8,}(?![A-Za-z0-9_])`, 'g');
-  const VARIANT = new RegExp(`(?<![A-Za-z0-9_])[${RESIDUES}]\\d{1,5}[${RESIDUES}](?![A-Za-z0-9_])`, 'g');
-  // Ordinary capitalised words that happen to be spelled with residue letters.
-  const NOT_SEQUENCES = new Set(['ALIGNMENT', 'IDENTITY', 'SIMILARITY', 'DISTANCE', 'ACTIVITY', 'INTERVAL']);
+  // A sequence pasted in lower case is still a sequence, and people paste
+  // FASTA as it came. Ordinary words are spelled in these letters too, so a
+  // lower-case run has to be long before it is read as residues, and a word
+  // that reaches that length is still refused by name.
+  const LOWER_SEQUENCE = new RegExp(`(?<![A-Za-z0-9_])[${RESIDUES.toLowerCase()}]{${12},}(?![A-Za-z0-9_])`, 'g');
+  // A substitution is read however it is typed ("I5L", "i5l"); it is passed on
+  // in the one-letter code the checker reads, and the reason says what was sent.
+  const VARIANT = new RegExp(`(?<![A-Za-z0-9_])[${RESIDUES}]\\d{1,5}[${RESIDUES}](?![A-Za-z0-9_])`, 'gi');
+  // Ordinary words that happen to be spelled with residue letters.
+  const NOT_SEQUENCES = new Set(['ALIGNMENT', 'ALIGNMENTS', 'IDENTITY', 'IDENTITIES', 'SIMILARITY', 'SIMILARITIES', 'DISTANCE', 'DISTANCES',
+    'ACTIVITY', 'ACTIVITIES', 'INTERVAL', 'INTERVALS', 'SIGNIFICANT', 'SIGNIFICANTLY', 'CHARACTERISTIC', 'CHARACTERISTICS', 'DIFFERENCE',
+    'DIFFERENCES', 'CATALYTIC', 'MISMATCH', 'MISMATCHES', 'PERCENTAGE', 'PERCENTAGES', 'STRUCTBRES', 'SELECTIVITY', 'SPECIFICITY']);
   const POINT = /(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/g;
   const COUNTS = /(?<![\w.])(\d{1,6})\s*(?:\/|of|out of)\s*(\d{1,6})(?![\w.])/i;
+  // The same two counts written out: "3 successes in 12 trials", "3 hits of 12 wells".
+  const COUNTS_NAMED = /(?<![\w.])(\d{1,6})\s*(?:successes|success|hits?|positives?|actives?|conversions?|colonies|clones?|variants?|wells?)\s*(?:\/|in|of|out of|from|among)\s*(\d{1,6})(?![\w.])/i;
   const unique = list => [...new Set(list)];
   const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -127,33 +138,46 @@
     const has = pattern => pattern.test(text);
     const add = (interfaceName, args, why) => calls.push({interface: interfaceName, arguments: args, rationale: why});
     const names = new Set(catalog.agents.map(agent => agent.name));
-    const found = unique([...text.matchAll(SEQUENCE)].map(match => match[0]).filter(token => !NOT_SEQUENCES.has(token)));
+    const upper = unique([...text.matchAll(SEQUENCE)].map(match => match[0]).filter(token => !NOT_SEQUENCES.has(token)));
+    const lower = unique([...text.matchAll(LOWER_SEQUENCE)].map(match => match[0].toUpperCase()).filter(token => !NOT_SEQUENCES.has(token)));
+    // A sequence written in capitals is the unambiguous one, so it is used
+    // first; a lower-case run is read as residues only where no capital
+    // sequence stands in its place, and what was read is said in the reason.
+    const found = unique([...upper, ...lower]);
+    const fromLowerCase = (...used) => (used.some(sequence => !upper.includes(sequence)) ? ', read as residues from the lower case they were written in' : '');
 
     const wantsDistance = has(/\b(?:hamming|k-?mer|jaccard|sequence distance|distance between (?:the )?sequences)\b/i);
-    const wantsAlignment = has(/\b(?:align\w*|identity|identical|homolog\w*|compare (?:the )?sequences|sequence comparison|percent identity)\b/i);
+    // "Align these" asks for an alignment whether or not a sequence follows, so
+    // it is worth saying what is missing. "How similar are they" is also asked
+    // about constructs and structures, so it only means an alignment once two
+    // sequences are actually in the message, and otherwise says nothing.
+    const saysAlignment = has(/\b(?:align\w*|homolog\w*|percent identity|sequence comparison|compare (?:the )?sequences)\b/i);
+    const impliesAlignment = has(/\b(?:identity|identical|similar\w*|how close|differen\w+ between|compare)\b/i);
+    const wantsAlignment = saysAlignment || (impliesAlignment && found.length >= 2);
     if (names.has('sequence_distance') && wantsDistance) {
       if (found.length >= 2) {
         const args = {sequence_a: found[0], sequence_b: found[1]};
         if (has(/\bhamming\b/i)) args.method = 'hamming';
-        add('sequence_distance', args, `The message asks for a sequence distance and names two sequences (${found[0].length} and ${found[1].length} residues).`);
+        add('sequence_distance', args, `The message asks for a sequence distance and names two sequences (${found[0].length} and ${found[1].length} residues${fromLowerCase(found[0], found[1])}).`);
       } else notes.push(`A sequence distance needs two sequences written in capital one-letter codes (at least 8 residues each); I found ${found.length}.`);
     } else if (names.has('align_sequences') && wantsAlignment) {
       if (found.length >= 2) {
         add('align_sequences', {sequence_a: found[0], sequence_b: found[1]},
-          `The message asks to align or compare sequences and names two (${found[0].length} and ${found[1].length} residues).`);
-      } else notes.push(`An alignment needs two sequences written in capital one-letter codes (at least 8 residues each); I found ${found.length}.`);
+          `The message asks to align or compare sequences and names two (${found[0].length} and ${found[1].length} residues${fromLowerCase(found[0], found[1])}).`);
+      } else if (saysAlignment) notes.push(`An alignment needs two sequences in one-letter code (at least 8 residues each, 12 if written in lower case); I found ${found.length}.`);
     }
 
-    const variants = unique([...text.matchAll(VARIANT)].map(match => match[0]));
-    if (names.has('variant_check') && variants.length && has(/\b(?:variants?|mutations?|mutants?|substitutions?|residues?|positions?|numbering)\b/i)) {
+    const variants = unique([...text.matchAll(VARIANT)].map(match => match[0].toUpperCase()));
+    if (names.has('variant_check') && variants.length
+        && has(/\b(?:variants?|mutations?|mutants?|substitutions?|residues?|positions?|numbering|check\w*|verif\w*|correct|right|valid\w*|real|exists?)\b/i)) {
       if (found.length) {
         const parent = [...found].sort((a, b) => b.length - a.length)[0];
         add('variant_check', {sequence: parent, variants: variants.join(', ')},
-          `The message lists substitutions (${variants.join(', ')}) and a parent sequence of ${parent.length} residues.`);
-      } else notes.push('Checking variants needs the parent sequence, written in capital one-letter codes (at least 8 residues).');
+          `The message lists substitutions (${variants.join(', ')}) and a parent sequence of ${parent.length} residues${fromLowerCase(parent)}.`);
+      } else notes.push('Checking variants needs the parent sequence in one-letter code (at least 8 residues, 12 if written in lower case).');
     }
 
-    const counts = COUNTS.exec(text);
+    const counts = COUNTS_NAMED.exec(text) || COUNTS.exec(text);
     if (names.has('wilson_interval') && counts && has(/\b(?:wilson|confidence interval|interval|poses?|successes?|robust\w*|hits?|replicates?|binomial|proportion|fraction)\b/i)) {
       const successes = Number(counts[1]), trials = Number(counts[2]);
       if (trials >= 1 && successes <= trials) {

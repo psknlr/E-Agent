@@ -243,22 +243,61 @@ It understands:
 | --- | --- | --- |
 | an audited structure | `inspect 6ZZO` | `structure_entry` |
 | the structure list | `list the audited structures` | `list_structure_entries` |
-| a kinetic record or tier | `kinetic records in the core tier` | `kinetic_record`, `list_kinetic_records` |
+| a kinetic record or tier | `kinetic records in the core tier`, `what is in the sensitivity tier?` | `kinetic_record`, `list_kinetic_records` |
 | ortholog activity | `Ssal-KRED activity on 2a` | `activity_endpoint`, `activity_summary`, `list_activity_constructs` |
 | independence of the sets | `how independent are the orthologs?` | `activity_independence_groups`, `reference_summary` |
 | the verdicts | `audit verdict`, `overview`, `are the numbers verified?` | `audit_verdict`, `reference_summary`, `source_verification` |
 | arithmetic | `calculate (2.5 + 3.5) * 4` | `calculate` |
 | a structure in 3D | `show 6ZZO in 3D`, `show 6ZZP in 3D, conformer B` | `structure_view` |
-| two sequences (capital one-letter codes, 8 or more residues) | `align MKTAYIAKQR with MKTAYLAKQR` | `align_sequences` (compute) |
+| two sequences (one-letter code, 8 or more residues, 12 if written in lower case) | `align MKTAYIAKQR with MKTAYLAKQR` | `align_sequences` (compute) |
 | a sequence distance | `hamming distance between …` | `sequence_distance` (compute) |
 | substitutions on a sequence | `check K2A and Y9F on MKTAYIAKQR` | `variant_check` (compute) |
-| an interval on a count | `Wilson interval for 7 of 20 poses at 99% confidence` | `wilson_interval` (compute) |
+| an interval on a count | `Wilson interval for 7 of 20 poses at 99% confidence`, `95% CI for 3 successes in 12 trials` | `wilson_interval` (compute) |
 | coordinates | `distance between 0,0,0 and 3,4,0` | `geometry_measure` (compute) |
 | what a task still lacks | `what is unresolved for KRED_PILOT_001` | `task_gate_report` (compute) |
 | what runs in a browser | `which pipeline steps can run in a browser?` | `pipeline_catalog` (compute) |
 | the controller on a task | `run KRED_PILOT_001 through the pipeline` | `run_pipeline` (compute) |
 
 The rows marked *compute* need the compute engine to be running.
+
+### How a question is read
+
+Each of these is a match against the exported tool data, so every id it offers
+is an id this bundle actually holds.
+
+- **An id as you write it.** Case and separators are ignored while matching, so
+  `ssal-kred on 2a` and `SSAL_KRED on 2A` reach the same endpoint, and the
+  longest id in the text wins: `6ZZO_PaHBDH_AAE` is that kinetic record, not the
+  entry `6ZZO` inside its name. Where two real ids differ only in punctuation —
+  this data holds both `Ort-RDM-11` and `Ort-RDM-1_1`, nine such pairs in all —
+  nothing is guessed: it names the candidates and asks for one of them exactly.
+  A *call* that writes an id loosely is refused the same way, and told the
+  spelling this data uses; no id is ever substituted for you.
+- **A substitution instead of an id.** `tell me about the E145S substitution`
+  finds the records named for it. A code carried by more than four records says
+  how many there are and asks which.
+- **The words used at the bench.** Turnover, kcat/KM, catalytic efficiency, ee,
+  conversion, selectivity, detection limit, substrate scope, provenance, “does
+  it work on 4a”, “are these numbers trustworthy” and “which entry has the best
+  resolution” each reach the tool that holds the answer. “The active site of
+  1IPF” is a question about a structure, not about measured activity.
+- **Sequences and counts as they are pasted.** One-letter code written in lower
+  case is read as residues — 12 or more of them, so ordinary prose is not
+  mistaken for a sequence — and the tool's reason says that is how it was read.
+  `3 successes in 12 trials` is the same question as `3/12`.
+- **Asking to see something.** `display 6ZZS`, `what does 6ZZP look like` and
+  `which residues line the pocket of 6ZZO` open the 3D view of the named entry.
+- **Asking what it can do.** `what can you do?` or `help` answers with what is
+  stored, using real ids from this bundle, rather than nothing.
+- **A question with no single tool behind it.** *Which construct is best* is
+  answered with the measured endpoints and with how few independent groups the
+  soluble orthologs form, together with the reason nothing here ranks
+  constructs by one number: the axes carry different units, and this project
+  holds no calibration that maps a weighted total onto the probability that an
+  enzyme turns over a substrate. *Which entry has the best resolution* lists the
+  entries with the resolution printed for each, and says that nothing here
+  orders them and that a finer resolution does not by itself make an entry the
+  right one for a measurement.
 
 When it cannot place a question it says so and shows examples with real ids,
 rather than guessing a tool. A run makes at most 8 lookups and says when it

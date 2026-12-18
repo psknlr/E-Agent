@@ -190,6 +190,37 @@ What happens, and what is promised:
 What it is not: the view draws deposited coordinates. It does not predict or
 dock. It fetches nothing from the AlphaFold DB, and it draws no hydrogens.
 
+## When a provider refuses the request and says why
+
+Services disagree, and keep changing their minds, about how a chat request is
+written: OpenAI's reasoning models reject `max_tokens` and name
+`max_completion_tokens` in its place, MiniMax has
+[deprecated `max_tokens`](https://platform.minimax.io/docs/api-reference/text/api/openapi-chat-openai.json)
+in favour of the same field, older Claude models cap the output far below the
+8192 this page asks for, some models have no system role, and a gateway may not
+know an extra such as `reasoning_split`. A table of model names for that is
+wrong by the next release, so this page keeps none.
+
+Instead, a **400** is read for the one thing it asks to be changed, that change
+is made, and the request is sent again — at most three attempts, and only for a
+400, because a 401, 403, 404 or 5xx is about the key, the path or the service
+and no rewriting answers it. The changes it will make are: moving the output
+limit to the field the refusal names, lowering it to a ceiling the refusal
+states, moving the system instructions into the first user message (losing
+none of them), and dropping an extra the refusal names. The model and the
+messages are never dropped, and a refusal that names nothing recognisable is
+reported as it stands.
+
+Nothing is adjusted silently. Every change is listed in the answer's notice —
+“the provider refused the first request and named what to change, so the agent
+…” — and in the transcript as `provider_adaptations`. What one model asked for
+is remembered for the rest of the conversation, so a six-turn exchange pays a
+refusal once rather than once per turn.
+
+The same rule holds in Python backend mode, where `LLMClient` requires that no
+implementation retry silently: a client may send a request again only when the
+provider named the change, and only if it records it.
+
 ## When the page says it could not reach your API
 
 A browser reports a CORS block, a wrong path that answers without CORS headers,

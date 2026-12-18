@@ -31,7 +31,8 @@ import urllib.error
 from typing import Any
 from unittest import mock
 
-from eagent.harness.llm import AnthropicMessagesClient, LLMClient, LLMError
+from eagent.harness.llm import (MAX_ADAPTED_ATTEMPTS, AnthropicMessagesClient,
+                                LLMClient, LLMError)
 from eagent.harness.providers import (
     PROVIDERS, ROUTE_MARKERS, OpenAIChatClient, ProviderNotConfiguredError,
     build_client, configured_providers, probe_route, provider_report, redact,
@@ -387,3 +388,165 @@ class TheRouteProbeChecksForTheProvidersOwnError(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ==========================================================================
+class ARefusalThatNamesItsFixIsObeyedOnceAndRecorded(unittest.TestCase):
+    """The one retry the contract allows, and the limits on it.
+
+    Services disagree about which field carries the output limit, how large it
+    may be, whether a system role exists and which extras they tolerate, and
+    they change their minds between releases. Guessing from the model name is
+    what goes stale, so nothing here does: a 400 states the change, that one
+    change is made, and it is recorded on the client for a caller to show. A
+    refusal that states nothing, and every status that is not 400, is raised
+    as it stands -- the "no silent retries" contract is kept by making the
+    retry impossible to miss, not by refusing to send it.
+    """
+
+    @staticmethod
+    def _refusing(message: str, then: Any, *, sink: list[Any] | None = None,
+                  code: int = 400, times: int = 1):
+        state = {"left": times}
+
+        def opener(request, timeout=None):        # noqa: ANN001
+            if sink is not None:
+                sink.append(json.loads(request.data.decode()))
+            if state["left"] > 0:
+                state["left"] -= 1
+                raise urllib.error.HTTPError(
+                    "u", code, "Bad Request", {},
+                    io.BytesIO(json.dumps({"error": {"message": message}}).encode()))
+            return _Reply(then)
+        return opener
+
+    @staticmethod
+    def _answer(text: str = '{"reasoning": "ok"}') -> dict[str, Any]:
+        return {"choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+
+    def test_the_output_limit_field_the_model_names_is_the_one_resent(self) -> None:
+        sent: list[Any] = []
+        client = OpenAIChatClient("o-series", opener=self._refusing(
+            "Unsupported parameter: 'max_tokens' is not supported with this "
+            "model. Use 'max_completion_tokens' instead.",
+            self._answer(), sink=sent))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            self.assertEqual(client.complete("s", [{"role": "user", "content": "x"}]),
+                             '{"reasoning": "ok"}')
+        self.assertEqual(len(sent), 2, "one refusal, one corrected request")
+        self.assertIn("max_tokens", sent[0])
+        self.assertNotIn("max_tokens", sent[1])
+        self.assertEqual(sent[1]["max_completion_tokens"], sent[0]["max_tokens"])
+        self.assertEqual(sent[1]["messages"], sent[0]["messages"],
+                         "the prompt is not touched")
+        self.assertEqual(len(client.adaptations), 1)
+        self.assertIn("max_completion_tokens", client.adaptations[0])
+
+    def test_a_stated_ceiling_is_used_and_never_a_guess(self) -> None:
+        sent: list[Any] = []
+        client = AnthropicMessagesClient("claude-3-haiku-20240307", max_tokens=8192,
+                                         opener=self._refusing(
+                                             "max_tokens: 8192 > 4096, which is the maximum "
+                                             "allowed number of output tokens for "
+                                             "claude-3-haiku-20240307",
+                                             {"content": [{"type": "text", "text": "hi"}]},
+                                             sink=sent))
+        with mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": KEY}, clear=True):
+            self.assertEqual(client.complete("s", [{"role": "user", "content": "x"}]), "hi")
+        self.assertEqual(sent[0]["max_tokens"], 8192)
+        self.assertEqual(sent[1]["max_tokens"], 4096)
+        self.assertEqual(sent[1]["system"], "s", "Anthropic still takes the system field")
+        self.assertIn("4096", client.adaptations[0])
+
+    def test_instructions_survive_a_model_with_no_system_role(self) -> None:
+        sent: list[Any] = []
+        client = OpenAIChatClient("o1-mini", opener=self._refusing(
+            "Unsupported value: 'messages[0].role' does not support 'system' with this model.",
+            self._answer(), sink=sent))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            client.complete("SYSTEM RULES", [{"role": "user", "content": "question"}])
+        self.assertNotIn("system", [m["role"] for m in sent[1]["messages"]])
+        self.assertIn("SYSTEM RULES", sent[1]["messages"][0]["content"])
+        self.assertIn("question", sent[1]["messages"][0]["content"])
+
+    def test_a_fixed_temperature_model_is_told_in_the_record(self) -> None:
+        sent: list[Any] = []
+        client = OpenAIChatClient("o-series", opener=self._refusing(
+            "Unsupported value: 'temperature' does not support 0.0 with this "
+            "model. Only the default (1) value is supported.",
+            self._answer(), sink=sent))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertIn("temperature", sent[0])
+        self.assertNotIn("temperature", sent[1])
+        # Sampling is the one change that alters what comes back, so the record
+        # says the reply was not requested at the setting the harness asks for.
+        self.assertIn("not requested at the setting", client.adaptations[0])
+
+    def test_nothing_is_rewritten_for_a_status_that_is_not_400(self) -> None:
+        for code in (401, 403, 404, 429, 500):
+            sent: list[Any] = []
+            client = OpenAIChatClient("m", opener=self._refusing(
+                "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.",
+                self._answer(), sink=sent, code=code, times=1))
+            with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+                with self.assertRaisesRegex(LLMError, f"HTTP {code}"):
+                    client.complete("s", [{"role": "user", "content": "x"}])
+            self.assertEqual(len(sent), 1, f"HTTP {code} is not a request to rewrite")
+            self.assertEqual(list(client.adaptations), [])
+
+    def test_a_400_that_names_no_change_is_raised_as_it_stands(self) -> None:
+        sent: list[Any] = []
+        client = OpenAIChatClient("m", opener=self._refusing(
+            "Your credit balance is too low to access the API.",
+            self._answer(), sink=sent))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            with self.assertRaisesRegex(LLMError, "credit balance"):
+                client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(list(client.adaptations), [])
+
+    def test_a_service_that_keeps_refusing_stops(self) -> None:
+        sent: list[Any] = []
+        client = OpenAIChatClient("m", opener=self._refusing(
+            "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.",
+            self._answer(), sink=sent, times=99))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            with self.assertRaises(LLMError) as caught:
+                client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertLessEqual(len(sent), MAX_ADAPTED_ATTEMPTS)
+        self.assertIn("after it asked for, and was given", str(caught.exception))
+
+    def test_the_key_is_not_in_an_adaptation_record(self) -> None:
+        client = OpenAIChatClient("m", opener=self._refusing(
+            f"Unsupported parameter: 'max_tokens' with key {KEY}. "
+            "Use 'max_completion_tokens' instead.", self._answer()))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertNotIn(KEY, " ".join(client.adaptations))
+
+    def test_what_one_model_asked_for_is_remembered_for_its_next_call(self) -> None:
+        sent: list[Any] = []
+
+        def opener(request, timeout=None):        # noqa: ANN001
+            body = json.loads(request.data.decode())
+            sent.append(body)
+            if "max_tokens" in body:              # this model takes only the other
+                raise urllib.error.HTTPError(
+                    "u", 400, "Bad Request", {}, io.BytesIO(json.dumps(
+                        {"error": {"message": "Unsupported parameter: 'max_tokens' is not "
+                                              "supported with this model. Use "
+                                              "'max_completion_tokens' instead."}}).encode()))
+            return _Reply({"choices": [{"finish_reason": "stop",
+                                        "message": {"content": '{"reasoning": "ok"}'}}]})
+
+        client = OpenAIChatClient("o4-mini", opener=opener)
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            for _ in range(3):
+                client.complete("s", [{"role": "user", "content": "x"}])
+        refused = [body for body in sent if "max_tokens" in body]
+        self.assertEqual(len(refused), 1,
+                         "a run of turns pays the refusal once, not once a turn")
+        self.assertEqual(len(sent), 4, "one refused, then three straight through")
+        # The record is per call, so a later call that needed no change says so.
+        self.assertEqual(list(client.adaptations), [])

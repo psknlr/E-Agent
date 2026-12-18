@@ -438,6 +438,35 @@ test("a message that merely resembles a request is not routed", () => {
   assert.deepEqual(names(route("approve the synthesis for KRED_PILOT_001")), ["task_gate_report"], "reading what is open is not approving it");
 });
 
+test("a sequence is read as it was pasted, in capitals or not, and the reason says which", () => {
+  const lower = route(`how similar are these: ${SEQ_A.toLowerCase()} ${SEQ_B.toLowerCase()}`);
+  assert.deepEqual(names(lower), ["align_sequences"]);
+  assert.deepEqual(plain(lower.calls[0].arguments), { sequence_a: SEQ_A, sequence_b: SEQ_B }, "and is handed on in the one-letter code the agent reads");
+  assert.match(lower.calls[0].rationale, /read as residues from the lower case they were written in/);
+  assert.equal(/lower case/.test(route(`align ${SEQ_A} with ${SEQ_B}`).calls[0].rationale), false, "capitals need no such remark");
+  // Mixed: the capital sequence is the unambiguous one and comes first.
+  const mixed = route(`align ${SEQ_A} with ${SEQ_B.toLowerCase()}`);
+  assert.deepEqual(plain(mixed.calls[0].arguments), { sequence_a: SEQ_A, sequence_b: SEQ_B });
+  // A short lower-case run is a word, not a sequence.
+  assert.deepEqual(names(route("how similar are kcat and km")), []);
+  assert.deepEqual(names(route("how similar are these: catalytic significantly")), [], "long words spelled in residue letters are still words");
+  // "How similar" on its own is asked of constructs and structures too, so with
+  // no sequence in the message it routes nothing and complains about nothing.
+  const vague = route("how similar are 6ZZO and 6ZZP?");
+  assert.deepEqual(names(vague), []);
+  assert.deepEqual(vague.notes, []);
+  assert.match(route("align these two").notes.join(), /needs two sequences/, "but a plain request to align still says what is missing");
+});
+
+test("a substitution is checked however it is written, and only against a parent that is there", () => {
+  const asked = route(`is i5l right for ${SEQ_A.toLowerCase()}`);
+  assert.deepEqual(names(asked), ["variant_check"]);
+  assert.deepEqual(plain(asked.calls[0].arguments), { sequence: SEQ_A, variants: "I5L" });
+  assert.deepEqual(plain(route(`check whether I5L is correct for ${SEQ_A}`).calls[0].arguments), { sequence: SEQ_A, variants: "I5L" });
+  assert.deepEqual(plain(route(`do residues K2A and I5L exist in ${SEQ_A}`).calls[0].arguments), { sequence: SEQ_A, variants: "K2A, I5L" });
+  assert.match(route("check variant i5l").notes.join(), /needs the parent sequence/);
+});
+
 test("the registry plans reference and compute requests together, within one bound", () => {
   const { agents } = composed();
   const both = agents.plan(`List the structures, then align ${SEQ_A} with ${SEQ_B}`);
@@ -588,4 +617,19 @@ test("the compute caveat is shown only when a compute agent produced a result", 
   // Run in browser: a question that only reaches the stored tools does not claim compute.
   const stored = await quiet.runtime.local({ message: "list the structures", compute: { engine, catalog } });
   assert.doesNotMatch(stored.transcript.caveat, /Compute agents ran/);
+});
+
+test('two counts reach the Wilson interval however they are written out', () => {
+  for (const text of ['95% CI for 3 successes in 12 trials', '3 hits of 12 wells, what is the interval?',
+    '3/12 with a 95% confidence interval', 'confidence interval for 3 out of 12']) {
+    const plan = route(text);
+    assert.deepEqual(names(plan), ['wilson_interval'], text);
+    const args = plain(plan.calls[0].arguments);
+    assert.equal(args.successes, '3', text);
+    assert.equal(args.trials, '12', text);
+    // A confidence is carried only where one was written, never defaulted in silently.
+    assert.equal(args.confidence, /95/.test(text) ? '0.95' : undefined, text);
+  }
+  // Still never invented: a count with nothing to divide it by asks for both numbers.
+  assert.deepEqual(names(route('what is the confidence interval?')), []);
 });

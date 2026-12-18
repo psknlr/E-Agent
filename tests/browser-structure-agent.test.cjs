@@ -534,6 +534,28 @@ test('the composed tool refuses bad calls with a reason, and reports why a downl
   assert.equal(calc.value.value, 2);
 });
 
+test('asking to see an entry opens it, however the asking is phrased, and only where an entry is named', async () => {
+  const { loader } = loaderFor(['6ZZO', '6ZZP']);
+  await loader.ready;
+  const tools = T.compose({ tools: Reference.create(bundle), loader });
+  const viewed = (text) => tools.plan(text).calls.filter((call) => call.interface === 'structure_view').map((call) => call.arguments.pdb_id);
+  for (const text of ['What does 6ZZP look like?', 'draw 6ZZP', 'picture of 6ZZP', 'open 6ZZP', 'show me 6zzp', 'visualise 6ZZP',
+    'display 6ZZP', 'view 6ZZP', 'render 6ZZP',
+    // A question about a site or a pocket in a named entry is asking to see it.
+    "what's the angle at the reaction site of 6ZZP?", 'which residues line the pocket of 6ZZP?']) {
+    assert.deepEqual(viewed(text), ['6ZZP'], text);
+  }
+  assert.deepEqual(viewed('show 6ZZO in 3D, conformer B'), ['6ZZO']);
+  assert.deepEqual(tools.plan('show 6ZZO in 3D, conformer B').calls.find((call) => call.interface === 'structure_view').arguments.conformer, 'B');
+  // The same words with no entry named open nothing.
+  for (const text of ['what does the data look like?', 'draw me a conclusion', 'open the panel']) assert.deepEqual(viewed(text), [], text);
+  // Asking what this can do says the 3D view is here, and still opens nothing.
+  const help = tools.plan('what can you do?');
+  assert.deepEqual(help.calls, []);
+  assert.match(help.notes.join('\n'), /show a PDB entry as an interactive 3D structure/);
+  assert.match(help.notes.join('\n'), /in 3D/);
+});
+
 test('the composed plan adds structure views to the other routers\' calls', async () => {
   const { loader } = loaderFor(['6ZZO']);
   await loader.ready;

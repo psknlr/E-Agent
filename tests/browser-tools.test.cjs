@@ -406,3 +406,149 @@ test('a seeded fuzz of hostile text never makes the guard throw, hang, or contra
     for (const token of [...report.verified_quantities, ...report.declared_quantities]) assert.ok(report.cited_quantities.includes(token), token);
   }
 });
+
+// ---- asking in one's own words ---------------------------------------------
+// The point of the router is that a person types a question, not an argument
+// list. So it has to read an id the way people write one, read a substitution
+// that is not an id at all, and answer the questions that name no tool — while
+// still never offering a call the exported data cannot serve.
+test('an id is matched however its case and separators are typed, and the longest id in the text wins', () => {
+  const runtime = tools(), known = runtime.ids();
+  const argumentsOf = (text) => runtime.plan(text).calls.map(call => call.arguments);
+  for (const [text, expected] of [
+    ['how does ssal kred do on substrate 2a', [{enzyme_id: 'Ssal-KRED', substrate_id: '2a'}]],
+    ['SSAL-KRED on 2a', [{enzyme_id: 'Ssal-KRED', substrate_id: '2a'}]],
+    ['ssal_kred on 2a', [{enzyme_id: 'Ssal-KRED', substrate_id: '2a'}]],
+    ['what is in 6zzo?', [{pdb_id: '6ZZO'}]],
+    // The record carries a PDB id and a substrate id inside its own name; it is one id, not three.
+    ['record 6ZZO_PaHBDH_AAE', [{label_id: '6ZZO_PaHBDH_AAE'}]],
+    ['record Ssal2024_WT_1a', [{label_id: 'Ssal2024_WT_1a'}]],
+    ['Ort-EZM-20_1 on 1a', [{enzyme_id: 'Ort-EZM-20_1', substrate_id: '1a'}]],
+    // Ort-EZM-20 is a real id too, and is not what "Ort-EZM-20_1" says.
+    ['Ort-EZM-20 on 1a', [{enzyme_id: 'Ort-EZM-20', substrate_id: '1a'}]],
+  ]) assert.deepEqual(argumentsOf(text), expected, text);
+  // Every id still routes to exactly itself, written as the data writes it.
+  for (const id of known.pdb_ids) assert.deepEqual(argumentsOf(`tell me about ${id.toLowerCase()}`), [{pdb_id: id}], id);
+  for (const id of known.label_ids) assert.deepEqual(argumentsOf(`the ${id} record`), [{label_id: id}], id);
+});
+
+test('two real ids that differ only in punctuation are never guessed between, in a question or in a call', async () => {
+  const runtime = tools(), known = runtime.ids();
+  // The exported set really holds both of these, so a loose spelling is ambiguous.
+  assert.ok(known.enzyme_ids.includes('Ort-RDM-11') && known.enzyme_ids.includes('Ort-RDM-1_1'));
+  const loose = runtime.plan('ort rdm 1 1 activity on 1a');
+  assert.equal(loose.calls.some(call => call.arguments.enzyme_id), false, 'neither id is chosen');
+  assert.match(loose.notes.join('\n'), /“ort rdm 1 1” could be Ort-RDM-11 or Ort-RDM-1_1; these differ only in their punctuation/);
+  for (const id of ['Ort-RDM-11', 'Ort-RDM-1_1']) {
+    assert.deepEqual(runtime.plan(`${id} on 1a`).calls.map(call => call.arguments), [{enzyme_id: id, substrate_id: '1a'}], id);
+  }
+  const refused = await runtime.execute({interface: 'activity_endpoint', arguments: {enzyme_id: 'ort rdm 1 1', substrate_id: '1a'}});
+  assert.equal(refused.ok, false);
+  assert.match(refused.refusal, /could be “Ort-RDM-11” or “Ort-RDM-1_1”, which differ only in punctuation/);
+  // The matcher itself, on a set built for the case, keeps the exact spelling.
+  const both = {enzyme: ['Ort-RDM-23-2', 'Ort-RDM-23_2']};
+  assert.deepEqual(api.namedIds('Ort-RDM-23_2 please', both), {found: {enzyme: ['Ort-RDM-23_2']}, ambiguous: []});
+  assert.deepEqual(api.namedIds('ort rdm 23 2 please', both).found.enzyme, []);
+});
+
+test('a call that names an id the way a person writes it is told the id it meant, and nothing is substituted', async () => {
+  const runtime = tools();
+  for (const [call, expected] of [
+    [{interface: 'structure_entry', arguments: {pdb_id: '6zzo'}}, /pdb_id “6zzo” is written “6ZZO” here\. Call structure_entry again with the exact id\./],
+    [{interface: 'activity_endpoint', arguments: {enzyme_id: 'ssal-kred', substrate_id: '2a'}}, /enzyme_id “ssal-kred” is written “Ssal-KRED” here\./],
+    [{interface: 'list_kinetic_records', arguments: {tier: 'Core'}}, /tier “Core” is written “core” here\./],
+    // Nothing close: the values themselves are offered, bounded.
+    [{interface: 'activity_endpoint', arguments: {enzyme_id: 'Ssal-KRED', substrate_id: '9z'}}, /substrate_id takes “1a”, “2a”, “3a”, “4a”, “5a”\./],
+    [{interface: 'structure_entry', arguments: {pdb_id: '9XYZ'}}, /pdb_id takes “1IPF”.*and 11 more that the list_ tools enumerate/],
+  ]) {
+    const result = await runtime.execute(call);
+    assert.equal(result.ok, false, JSON.stringify(call.arguments));
+    assert.equal(result.value, null, 'a near miss is never served as a result');
+    assert.match(result.refusal, /not in the curated reference set/);
+    assert.match(result.refusal, expected);
+  }
+});
+
+test('a substitution names the records that carry it, and a substitution with too many records asks which', () => {
+  const runtime = tools();
+  const planned = (text) => runtime.plan(text).calls.map(call => call.arguments.label_id);
+  assert.deepEqual(planned('How fast is the N145A variant?'), ['AbHBDH_N145A_AAE_activity_only']);
+  assert.deepEqual(planned("What's the Km of the Y190F mutant?"), ['PNAS2015_Y190F_1', 'PNAS2015_Y190F_2']);
+  assert.deepEqual(planned('kcat for H150A'), ['PaHBDH_H150A_AAE_activity_only']);
+  // Every record it offers is one the tool can serve.
+  const known = new Set(runtime.ids().label_ids);
+  for (const text of ['N145A', 'the Y190F records', 'E145S', 'A94F', 'G37D']) {
+    for (const id of planned(text)) assert.ok(known.has(id), `${text} offered ${id}`);
+  }
+  // A substitution that is not in any record id is not turned into one.
+  assert.deepEqual(planned('is the Q99Z variant faster?'), []);
+  // "Wild type" names four records, which is still a short enough list to read.
+  assert.deepEqual(planned('catalytic efficiency of the wild type').length, 4);
+});
+
+test('a question that names no tool is answered: what this can do, a substrate on its own, and which construct is "best"', () => {
+  const runtime = tools(), known = runtime.ids();
+  for (const text of ['What can you do?', 'help', 'what should I ask?', 'how do I start?']) {
+    const planned = runtime.plan(text);
+    assert.deepEqual(planned.calls, [], text);
+    assert.match(planned.notes[0], /^This runs without a model/, text);
+    assert.equal(/could not match/.test(planned.notes[0]), false, text);
+    assert.ok(planned.notes[0].includes(known.pdb_ids[0]) && planned.notes[0].includes('Ssal-KRED'), 'the examples are ids that exist');
+  }
+  // A substrate with no construct: the pairs are too many to read out, so what
+  // exists is listed and the question is narrowed, never answered by picking one.
+  const substrate = runtime.plan('Which enzymes convert 4a?');
+  assert.deepEqual(names(substrate), ['list_activity_constructs', 'activity_summary']);
+  assert.match(substrate.notes.join('\n'), /Name a construct as well — “Ssal-KRED on 4a”/);
+  // "Best" is a real question with no single number behind it, asked with a
+  // substrate, with an ortholog, or with nothing but the project's own word for
+  // the things that carry activity data.
+  for (const text of ['Which enzyme is best for 2a?', 'which construct is best?', 'which construct would you recommend?']) {
+    const asked = runtime.plan(text);
+    assert.ok(names(asked).includes('activity_independence_groups'), text);
+    assert.match(asked.notes.join('\n'), /Nothing here ranks constructs by one number/, text);
+  }
+  const best = runtime.plan('Which enzyme is best for 2a?');
+  assert.ok(names(best).includes('activity_independence_groups'));
+  assert.match(best.notes.join('\n'), /Nothing here ranks constructs by one number/);
+  assert.match(best.notes.join('\n'), /no calibration that maps a weighted total onto the probability/);
+  // Naming both constructs still reads out both measured endpoints.
+  assert.deepEqual(runtime.plan('Compare Ssal-KRED and Ort-RDM-1 on 2a').calls.map(call => call.arguments),
+    [{enzyme_id: 'Ssal-KRED', substrate_id: '2a'}, {enzyme_id: 'Ort-RDM-1', substrate_id: '2a'}]);
+});
+
+test('the words enzyme engineers use reach the tool that holds the answer, and "active site" is not an activity question', () => {
+  for (const [text, expected] of [
+    ['what conversion does Ssal-KRED give on 2a?', ['activity_endpoint']],
+    ['which constructs show selectivity?', ['list_activity_constructs']],
+    ['catalytic efficiency of the core records', ['list_kinetic_records']],
+    ['do the kinetic numbers match the source tables?', ['list_kinetic_records', 'source_verification']],
+    ['cross-check the numbers against the paper', ['source_verification']],
+    ['which PDB entries do you have?', ['list_structure_entries']],
+    // A pocket question is about a structure, and must not pull in the activity data.
+    ['what is in the active site of 1IPF?', ['structure_entry']],
+  ]) assert.deepEqual(names(planOf(text)), expected, text);
+  // With no entry named, a pocket question has nothing to look up, and says so
+  // rather than reaching for the activity data.
+  const bare = planOf('show the active-site residues');
+  assert.deepEqual(bare.calls, []);
+  assert.match(bare.notes[0], /could not match/);
+});
+
+test('a question answered by a plain property, a tier, or a word for trust reaches its tool', () => {
+  for (const [text, expected] of [
+    // "entry" and "resolution" are structure words, so the entries are listed
+    // with the resolution printed for each.
+    ['which entry has the best resolution?', ['list_structure_entries']],
+    ['summarise everything you know', ['reference_summary']],
+    // A tier names its records on its own; "core" alone is too common a word to.
+    ["what's in the sensitivity tier?", ['list_kinetic_records']],
+    ['how reliable are these numbers?', ['audit_verdict', 'source_verification']],
+  ]) assert.deepEqual(names(planOf(text)), expected, text);
+  assert.equal(planOf("what's in the sensitivity tier?").calls[0].arguments.tier, 'sensitivity');
+  assert.deepEqual(planOf('the core tier records').calls[0].arguments, {tier: 'core'});
+  assert.deepEqual(planOf('at the core of this question').calls, []);
+  // Asking which entry is best is told that nothing here orders them.
+  assert.ok(planOf('which entry has the best resolution?').notes.some(note => /nothing here orders them/.test(note)),
+    'a ranking question about entries is answered with the numbers and not an ordering');
+});

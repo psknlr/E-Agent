@@ -150,6 +150,15 @@ class ProviderSpec:
                 "notes": self.notes}
 
 
+#: Both MiniMax hosts, which take the same request.
+MINIMAX_PROVIDERS = frozenset({"minimax", "minimax_cn"})
+#: The models MiniMax's own OpenAPI document lists, for both hosts (read
+#: 2026-12-18). The model field is editable; this is the documented set, not a
+#: claim that one account may call every one of them.
+MINIMAX_DOCUMENTED_MODELS = ("MiniMax-M4", "MiniMax-M4-Highspeed",
+                             "MiniMax-M3.1-Flash", "MiniMax-M3")
+
+
 #: Strings that only the provider's own error body carries. A 401 with one of
 #: these in it proves the real API answered; a CDN page or a login wall has
 #: none of them. Used by :func:`probe_route`, in the spirit of
@@ -158,6 +167,7 @@ ROUTE_MARKERS: Mapping[str, tuple[str, ...]] = {
     "anthropic": ("authentication_error", "x-api-key"),
     "openai": ("Authorization", "Bearer"),
     "minimax": ("authorized_error", "Authorization"),
+    "minimax_cn": ("authorized_error", "Authorization"),
 }
 
 
@@ -192,12 +202,33 @@ PROVIDERS: Mapping[str, ProviderSpec] = {
         base_url_env="EAGENT_MINIMAX_BASE_URL",
         documentation="https://platform.minimax.io/docs/api-reference/text-chat-openai",
         route_answers=True,
-        documented_models=("MiniMax-M2.7", "MiniMax-M3"),
+        documented_models=MINIMAX_DOCUMENTED_MODELS,
         notes=("Uses the current /v1/chat/completions endpoint. An "
-               "unauthenticated probe on 2026-10-09 returned authorized_error "
+               "unauthenticated probe on 2026-12-18 returned authorized_error "
                "naming Authorization; no authenticated completion was tested. "
+               "The model list is MiniMax's own, read from their OpenAPI "
+               "document on 2026-12-18; an account may not hold all of them. "
                "Reasoning is requested separately from message content. "
-               "EAGENT_MINIMAX_BASE_URL can select a regional endpoint. "
+               "EAGENT_MINIMAX_BASE_URL can select another endpoint, and "
+               "minimax_cn is the mainland-China host as its own provider. "
+               "Legacy base_resp errors inside HTTP 200 remain checked.")),
+    "minimax_cn": ProviderSpec(
+        key="minimax_cn", display_name="MiniMax China (OpenAI-compatible endpoint)",
+        wire="openai_chat", api_key_env="MINIMAX_API_KEY",
+        base_url="https://api.minimax.cn/v1",
+        base_url_env="EAGENT_MINIMAX_CN_BASE_URL",
+        documentation="https://platform.minimax.cn/docs/api-reference/text-chat-openai",
+        route_answers=True,
+        documented_models=MINIMAX_DOCUMENTED_MODELS,
+        notes=("The mainland-China host. MiniMax publishes one OpenAPI "
+               "document per host; read on 2026-12-18 they carry the same "
+               "path, the same bearer scheme, no GroupId parameter and the "
+               "same model list, so the only difference this client needs is "
+               "the base URL -- which is why it is a provider of its own "
+               "rather than a note telling the reader to override one. An "
+               "unauthenticated probe on 2026-12-18 returned authorized_error "
+               "naming Authorization. A key is issued per host: a Global key "
+               "will not authenticate here, and the refusal says so. "
                "Legacy base_resp errors inside HTTP 200 remain checked.")),
 }
 
@@ -206,6 +237,7 @@ PROVIDERS: Mapping[str, ProviderSpec] = {
 _CHAT_PATHS: Mapping[str, str] = {
     "openai": "/chat/completions",
     "minimax": "/chat/completions",
+    "minimax_cn": "/chat/completions",
 }
 
 
@@ -244,13 +276,20 @@ class OpenAIChatClient(LLMClient):
     One provider-specific hazard is handled: MiniMax returns failures inside a
     200 response as ``base_resp.status_code``, so a non-zero status there is
     raised rather than parsed as an empty completion.
+
+    ``max_tokens`` defaults to None, and that is deliberate. In this wire
+    format the field is optional, so leaving it out lets whichever model was
+    selected answer up to its own maximum rather than a number written here
+    that would truncate a long one. Pass an integer to cap it. A service that
+    requires the field despite the format says so in its 400, and
+    :func:`~eagent.harness.llm.adapt_request` supplies it then.
     """
 
     name = "openai-chat"
     runs_remotely = True
 
     def __init__(self, model: str, *, provider: str = "openai",
-                 max_tokens: int = 1024, timeout_s: float = 60.0,
+                 max_tokens: int | None = None, timeout_s: float = 60.0,
                  base_url: str | None = None, path: str | None = None,
                  api_key_env: str | None = None,
                  opener: Callable[..., Any] | None = None) -> None:
@@ -283,14 +322,20 @@ class OpenAIChatClient(LLMClient):
         if not key:
             raise ProviderNotConfiguredError(self.provider, self.api_key_env)
         body: dict[str, Any] = {
-            "model": self.model, "max_tokens": self.max_tokens,
+            "model": self.model,
             "temperature": temperature,
             "messages": ([{"role": "system", "content": system}] if system else [])
                         + [{"role": m["role"], "content": m["content"]}
                            for m in messages],
         }
-        if self.provider == "minimax":
-            body["max_completion_tokens"] = body.pop("max_tokens")
+        if self.max_tokens is not None:
+            # Only a cap that was actually asked for is sent. MiniMax
+            # documents max_tokens as deprecated in favour of
+            # max_completion_tokens, so the ask is spelled their way.
+            field = ("max_completion_tokens" if self.provider in MINIMAX_PROVIDERS
+                     else "max_tokens")
+            body[field] = self.max_tokens
+        if self.provider in MINIMAX_PROVIDERS:
             body["reasoning_split"] = True
         if seed is not None:
             body["seed"] = seed
@@ -340,8 +385,12 @@ class OpenAIChatClient(LLMClient):
         if not isinstance(choices, list) or not choices:
             raise LLMError(f"the {self.provider} reply has no choices")
         if choices[0].get("finish_reason") == "length":
-            raise LLMError(f"the {self.provider} reply reached its token limit; "
-                           "increase the configured output budget")
+            raise LLMError(
+                f"the {self.provider} reply reached its output token limit; "
+                + ("raise or remove max_tokens, which this client set to "
+                   f"{self.max_tokens}" if self.max_tokens is not None else
+                   "this client sent no limit, so the ceiling is the model's "
+                   "own and a shorter answer must be asked for instead"))
         message = (choices[0] or {}).get("message") or {}
         text = message.get("content")
         if isinstance(text, list):          # some services return content parts
@@ -349,12 +398,13 @@ class OpenAIChatClient(LLMClient):
                            if isinstance(part, Mapping))
         if not isinstance(text, str) or not text.strip():
             raise LLMError(f"the {self.provider} reply holds no message content")
-        if self.provider == "minimax":
+        if self.provider in MINIMAX_PROVIDERS:
             # A legacy/regional endpoint may still embed thinking despite the
             # split request. Only final content belongs in the JSON protocol.
             text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
             if "<think>" in text or not text:
-                raise LLMError("the minimax reply holds no final message content")
+                raise LLMError(
+                    f"the {self.provider} reply holds no final message content")
         return text
 
 

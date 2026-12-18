@@ -31,11 +31,12 @@ import urllib.error
 from typing import Any
 from unittest import mock
 
-from eagent.harness.llm import (MAX_ADAPTED_ATTEMPTS, AnthropicMessagesClient,
-                                LLMClient, LLMError)
+from eagent.harness.llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT,
+                                AnthropicMessagesClient, LLMClient, LLMError)
 from eagent.harness.providers import (
-    PROVIDERS, ROUTE_MARKERS, OpenAIChatClient, ProviderNotConfiguredError,
-    build_client, configured_providers, probe_route, provider_report, redact,
+    MINIMAX_DOCUMENTED_MODELS, PROVIDERS, ROUTE_MARKERS, OpenAIChatClient,
+    ProviderNotConfiguredError, build_client, configured_providers,
+    probe_route, provider_report, redact,
 )
 
 KEY = "sk-test-0123456789abcdef"
@@ -70,10 +71,40 @@ def opener_for(reply: Any, sink: list[Any] | None = None):
 
 # ==========================================================================
 class TheRegistryIsHonestAboutWhatIsEstablished(unittest.TestCase):
-    def test_three_providers_over_two_wire_formats(self) -> None:
-        self.assertEqual(sorted(PROVIDERS), ["anthropic", "minimax", "openai"])
+    def test_four_providers_over_two_wire_formats(self) -> None:
+        self.assertEqual(sorted(PROVIDERS),
+                         ["anthropic", "minimax", "minimax_cn", "openai"])
         self.assertEqual({s.wire for s in PROVIDERS.values()},
                          {"anthropic_messages", "openai_chat"})
+
+    def test_both_minimax_hosts_are_providers_in_their_own_right(self) -> None:
+        """A documented host is a choice, not an override the reader must find.
+
+        The two hosts take the same request and answer with the same model
+        names; the difference is the base URL and which key authenticates. A
+        reader told to set EAGENT_MINIMAX_BASE_URL has to know that before the
+        first question, so each host is named instead.
+        """
+        globally, china = PROVIDERS["minimax"], PROVIDERS["minimax_cn"]
+        self.assertEqual(globally.base_url, "https://api.minimax.io/v1")
+        self.assertEqual(china.base_url, "https://api.minimax.cn/v1")
+        self.assertNotEqual(globally.base_url_env, china.base_url_env)
+        self.assertEqual(globally.wire, china.wire)
+        self.assertEqual(globally.api_key_env, china.api_key_env)
+        self.assertEqual(globally.documented_models, china.documented_models)
+        self.assertEqual(OpenAIChatClient("m", provider="minimax_cn").endpoint,
+                         "https://api.minimax.cn/v1/chat/completions")
+
+    def test_the_minimax_model_list_is_the_published_one(self) -> None:
+        """MiniMax-M2.7 was in this file and is not in MiniMax's own document.
+
+        A preset that names a retired model fails on the user's first
+        question, so the list is the one their OpenAPI document carries.
+        """
+        for key in ("minimax", "minimax_cn"):
+            self.assertEqual(PROVIDERS[key].documented_models,
+                             MINIMAX_DOCUMENTED_MODELS)
+            self.assertNotIn("MiniMax-M2.7", PROVIDERS[key].documented_models)
 
     def test_every_route_answers_and_no_request_shape_is_verified(self) -> None:
         """The honest state: the hosts are real, nothing has been authenticated."""
@@ -236,11 +267,33 @@ class TheTwoWireFormatsAreBuiltCorrectly(unittest.TestCase):
         self.assertEqual(OpenAIChatClient("m", provider="minimax").endpoint,
                          "https://api.minimax.io/v1/chat/completions")
 
-    def test_minimax_separates_thinking_and_uses_current_token_budget(self) -> None:
-        body = self.body_of(OpenAIChatClient("MiniMax-M2.7", provider="minimax"),
+    def test_minimax_separates_thinking_on_both_hosts(self) -> None:
+        for provider in ("minimax", "minimax_cn"):
+            body = self.body_of(OpenAIChatClient("MiniMax-M4", provider=provider),
+                                {"MINIMAX_API_KEY": KEY})
+            self.assertTrue(body["reasoning_split"], provider)
+
+    def test_no_output_limit_is_sent_where_the_format_makes_it_optional(self) -> None:
+        """The selected model's own maximum, not a number written in this file.
+
+        A fixed limit truncates whichever model can say more than it, and the
+        field's name is itself contested. The format allows its absence, so it
+        is absent, and a service that insists on one says so in a 400.
+        """
+        for provider in ("openai", "minimax", "minimax_cn"):
+            body = self.body_of(OpenAIChatClient("m", provider=provider),
+                                {"OPENAI_API_KEY": KEY, "MINIMAX_API_KEY": KEY})
+            self.assertNotIn("max_tokens", body, provider)
+            self.assertNotIn("max_completion_tokens", body, provider)
+
+    def test_a_cap_that_was_asked_for_is_sent_in_the_field_the_host_documents(self) -> None:
+        body = self.body_of(OpenAIChatClient("m", provider="openai", max_tokens=256),
+                            {"OPENAI_API_KEY": KEY})
+        self.assertEqual(body["max_tokens"], 256)
+        body = self.body_of(OpenAIChatClient("MiniMax-M4", provider="minimax_cn",
+                                             max_tokens=256),
                             {"MINIMAX_API_KEY": KEY})
-        self.assertTrue(body["reasoning_split"])
-        self.assertEqual(body["max_completion_tokens"], 1024)
+        self.assertEqual(body["max_completion_tokens"], 256)
         self.assertNotIn("max_tokens", body)
 
     def test_minimax_legacy_thinking_is_not_returned_as_final_content(self) -> None:
@@ -425,8 +478,12 @@ class ARefusalThatNamesItsFixIsObeyedOnceAndRecorded(unittest.TestCase):
         return {"choices": [{"finish_reason": "stop", "message": {"content": text}}]}
 
     def test_the_output_limit_field_the_model_names_is_the_one_resent(self) -> None:
+        # A cap is in the body only because this caller asked for one; the
+        # default sends none at all. Which field carries it is still the
+        # service's to name.
         sent: list[Any] = []
-        client = OpenAIChatClient("o-series", opener=self._refusing(
+        client = OpenAIChatClient("o-series", max_tokens=OPENING_OUTPUT_LIMIT,
+                                  opener=self._refusing(
             "Unsupported parameter: 'max_tokens' is not supported with this "
             "model. Use 'max_completion_tokens' instead.",
             self._answer(), sink=sent))
@@ -495,6 +552,53 @@ class ARefusalThatNamesItsFixIsObeyedOnceAndRecorded(unittest.TestCase):
             self.assertEqual(len(sent), 1, f"HTTP {code} is not a request to rewrite")
             self.assertEqual(list(client.adaptations), [])
 
+    def test_a_required_output_limit_is_supplied_and_then_remembered(self) -> None:
+        """The other half of sending no limit: a service may insist on one.
+
+        Nothing here decides in advance which services those are. The request
+        goes without the field, and if the answer is a 400 asking for it, it
+        is sent -- in the field the refusal names, at an opening value the
+        service may then lower.
+        """
+        sent: list[Any] = []
+
+        def opener(request, timeout=None):        # noqa: ANN001
+            body = json.loads(request.data.decode())
+            sent.append(body)
+            if "max_completion_tokens" not in body:
+                raise urllib.error.HTTPError(
+                    "u", 400, "Bad Request", {}, io.BytesIO(json.dumps(
+                        {"error": {"message": "Missing required parameter: "
+                                              "'max_completion_tokens'."}}).encode()))
+            return _Reply(self._answer())
+
+        client = OpenAIChatClient("gateway-model", provider="minimax", opener=opener)
+        with mock.patch.dict("os.environ", {"MINIMAX_API_KEY": KEY}, clear=True):
+            for _ in range(3):
+                client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertNotIn("max_completion_tokens", sent[0], "asked for nothing first")
+        self.assertEqual(sent[1]["max_completion_tokens"], OPENING_OUTPUT_LIMIT)
+        self.assertEqual(len(sent), 4, "one refused, then three straight through")
+        self.assertEqual([body.get("max_completion_tokens") for body in sent[1:]],
+                         [OPENING_OUTPUT_LIMIT] * 3, "and it is not re-learned")
+
+    def test_a_refusal_naming_a_field_the_body_does_not_carry_is_not_satisfied(self) -> None:
+        """"Use max_completion_tokens instead" cannot be obeyed with nothing to move.
+
+        The body carries no limit, so there is no field to rename and nothing
+        here invents a value from a complaint that asked for none. The refusal
+        is raised, which is the contract: no silent retries, and no guesses.
+        """
+        sent: list[Any] = []
+        client = OpenAIChatClient("m", opener=self._refusing(
+            "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.",
+            self._answer(), sink=sent))
+        with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
+            with self.assertRaisesRegex(LLMError, "HTTP 400"):
+                client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(list(client.adaptations), [])
+
     def test_a_400_that_names_no_change_is_raised_as_it_stands(self) -> None:
         sent: list[Any] = []
         client = OpenAIChatClient("m", opener=self._refusing(
@@ -508,7 +612,8 @@ class ARefusalThatNamesItsFixIsObeyedOnceAndRecorded(unittest.TestCase):
 
     def test_a_service_that_keeps_refusing_stops(self) -> None:
         sent: list[Any] = []
-        client = OpenAIChatClient("m", opener=self._refusing(
+        client = OpenAIChatClient("m", max_tokens=OPENING_OUTPUT_LIMIT,
+                                  opener=self._refusing(
             "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.",
             self._answer(), sink=sent, times=99))
         with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
@@ -518,7 +623,8 @@ class ARefusalThatNamesItsFixIsObeyedOnceAndRecorded(unittest.TestCase):
         self.assertIn("after it asked for, and was given", str(caught.exception))
 
     def test_the_key_is_not_in_an_adaptation_record(self) -> None:
-        client = OpenAIChatClient("m", opener=self._refusing(
+        client = OpenAIChatClient("m", max_tokens=OPENING_OUTPUT_LIMIT,
+                                  opener=self._refusing(
             f"Unsupported parameter: 'max_tokens' with key {KEY}. "
             "Use 'max_completion_tokens' instead.", self._answer()))
         with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
@@ -540,7 +646,8 @@ class ARefusalThatNamesItsFixIsObeyedOnceAndRecorded(unittest.TestCase):
             return _Reply({"choices": [{"finish_reason": "stop",
                                         "message": {"content": '{"reasoning": "ok"}'}}]})
 
-        client = OpenAIChatClient("o4-mini", opener=opener)
+        client = OpenAIChatClient("o4-mini", max_tokens=OPENING_OUTPUT_LIMIT,
+                                  opener=opener)
         with mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY}, clear=True):
             for _ in range(3):
                 client.complete("s", [{"role": "user", "content": "x"}])

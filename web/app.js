@@ -27,8 +27,12 @@
   const storageKey = "eagent.backend_url";
   const templatesKey = "eagent.model_templates.v1";
   const presets = {
-    minimax: { protocol: "openai_chat", model: "MiniMax-M2.7", api_url: "https://api.minimax.io/v1/chat/completions" },
-    minimax_cn: { protocol: "openai_chat", model: "MiniMax-M3", api_url: "https://api.minimax.cn/v1" },
+    // Model names are MiniMax's own, read from their OpenAPI documents on
+    // 2026-12-18; both hosts list the same set. A preset that names a model the
+    // service has retired fails on the first question, so this field is filled
+    // from the document rather than from memory, and it stays editable.
+    minimax: { protocol: "openai_chat", model: "MiniMax-M4", api_url: "https://api.minimax.io/v1/chat/completions" },
+    minimax_cn: { protocol: "openai_chat", model: "MiniMax-M4", api_url: "https://api.minimax.cn/v1/chat/completions" },
     openai: { protocol: "openai_chat", model: "", api_url: "https://api.openai.com/v1/chat/completions" },
     anthropic: { protocol: "anthropic_messages", model: "", api_url: "https://api.anthropic.com/v1/messages" },
     custom: { protocol: "openai_chat", model: "", api_url: "" },

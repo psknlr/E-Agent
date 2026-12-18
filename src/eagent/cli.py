@@ -2775,7 +2775,8 @@ def model_providers(probe: bool, allow_network: bool) -> None:
 @model_group.command("ask")
 @click.argument("question")
 @click.option("--provider", required=True,
-              help="anthropic, openai or minimax (see `eagent model providers`).")
+              help="anthropic, openai, minimax or minimax_cn "
+                   "(see `eagent model providers`).")
 @click.option("--model", "model_id", required=True,
               help="The model identifier. There is no default: a run that does "
                    "not name its model is not reproducible.")

@@ -160,32 +160,47 @@ test("default Browser + API prepares local tools and chats without a backend con
   assert.equal(h.requests.length, 1);
 });
 
-test("the MiniMax China preset fills M3 and its base URL, shows the endpoint it will call, and sends that", async () => {
+test("the MiniMax China preset is ready to send: a documented model and the full endpoint", async () => {
   const h = await harness();
   assert.equal(h.ui("api-url-resolved").hidden, true, "a full endpoint needs no notice");
   h.ui("model-provider").value = "minimax_cn";
   h.ui("model-provider").listeners.change(event);
-  assert.equal(h.ui("model-name").value, "MiniMax-M3");
-  assert.equal(h.ui("api-url").value, "https://api.minimax.cn/v1");
-  assert.equal(h.ui("api-url-resolved").hidden, false);
-  assert.equal(h.ui("api-url-resolved").textContent, "Requests will be sent to https://api.minimax.cn/v1/chat/completions");
+  // The model name comes from MiniMax's own list for this host. A preset that
+  // named a retired model would fail on the reader's first question.
+  assert.equal(h.ui("model-name").value, "MiniMax-M4");
+  assert.equal(h.ui("api-url").value, "https://api.minimax.cn/v1/chat/completions");
+  assert.equal(h.ui("api-url-resolved").hidden, true, "nothing is left to complete");
   h.input("provider-key", "test-provider-key");
   await h.send("Calculate 2 * 3 + 4");
   assert.equal(h.browserCalls[0].model_config.provider, "minimax_cn");
   assert.equal(h.browserCalls[0].model_config.api_url, "https://api.minimax.cn/v1/chat/completions");
-  h.input("api-url", "https://api.minimax.cn/v1/chat/completions");
-  assert.equal(h.ui("api-url-resolved").hidden, true);
+});
+
+test("a base URL typed for either MiniMax host is completed, shown, and sent completed", async () => {
+  for (const [provider, base] of [["minimax", "https://api.minimax.io/v1"], ["minimax_cn", "https://api.minimax.cn/v1"]]) {
+    const h = await harness();
+    h.ui("model-provider").value = provider;
+    h.ui("model-provider").listeners.change(event);
+    h.input("api-url", base);
+    assert.equal(h.ui("api-url-resolved").hidden, false, provider);
+    assert.equal(h.ui("api-url-resolved").textContent, "Requests will be sent to " + base + "/chat/completions");
+    h.input("provider-key", "test-provider-key");
+    await h.send("Calculate 2 * 3 + 4");
+    assert.equal(h.browserCalls[0].model_config.api_url, base + "/chat/completions", provider);
+    h.input("api-url", base + "/chat/completions");
+    assert.equal(h.ui("api-url-resolved").hidden, true, provider);
+  }
 });
 
 test("templates keep the completed China endpoint and import back into the same preset", async () => {
   const h = await harness();
   h.ui("model-provider").value = "minimax_cn";
   h.ui("model-provider").listeners.change(event);
-  h.ui("template-name").value = "China M3";
+  h.ui("template-name").value = "China M4";
   h.ui("save-template").click();
   const saved = JSON.parse(h.storage.get("eagent.model_templates.v1"))[0];
   assert.equal(saved.provider, "minimax_cn");
-  assert.equal(saved.model, "MiniMax-M3");
+  assert.equal(saved.model, "MiniMax-M4");
   assert.equal(saved.api_url, "https://api.minimax.cn/v1/chat/completions");
   h.ui("model-provider").value = "openai";
   h.ui("model-provider").listeners.change(event);

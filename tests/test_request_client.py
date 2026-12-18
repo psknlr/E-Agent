@@ -10,7 +10,7 @@ from unittest import mock
 import urllib.error
 import urllib.request
 
-from eagent.harness.llm import LLMError
+from eagent.harness.llm import OPENING_OUTPUT_LIMIT, LLMError
 from eagent.harness.request_client import (
     RequestModelClient, RequestModelConfig, _PinnedHTTPSHandler, _RejectRedirects,
     validate_api_url,
@@ -72,12 +72,16 @@ class RequestClientTests(unittest.TestCase):
                     self.assertNotIn("Authorization", headers)
                     self.assertEqual(body["system"], "System instructions")
                     self.assertEqual(body["messages"], [{"role": "user", "content": "Hello"}])
-                    self.assertEqual(body["max_tokens"], 8192)
+                    # This API requires an output limit, so one is sent as an
+                    # opening ask; a lower ceiling arrives in the model's 400.
+                    self.assertEqual(body["max_tokens"], OPENING_OUTPUT_LIMIT)
                 else:
                     self.assertEqual(headers["Authorization"], "Bearer " + KEY)
                     self.assertEqual(body["messages"][0]["role"], "system")
-                    token_field = "max_tokens" if provider == "custom" else "max_completion_tokens"
-                    self.assertEqual(body[token_field], 8192)
+                    # This format makes the limit optional, so none is sent and
+                    # the selected model answers up to its own maximum.
+                    self.assertNotIn("max_tokens", body)
+                    self.assertNotIn("max_completion_tokens", body)
                     self.assertEqual(body.get("reasoning_split"), True if provider.startswith("minimax") else None)
 
     def test_configuration_requires_every_field_and_compatible_protocol(self):
@@ -217,6 +221,106 @@ class RequestClientTests(unittest.TestCase):
         with self.assertRaisesRegex(LLMError, "token limit"):
             RequestModelClient(configuration(provider="anthropic", protocol="anthropic_messages"),
                 opener=lambda *a, **kw: Response({"stop_reason": "max_tokens", "content": []})).complete("", [])
+
+
+# ==========================================================================
+class TheRequestScopedClientObeysARefusalThatNamesItsFix(unittest.TestCase):
+    """The browser-supplied path adapts exactly as the server-default one does.
+
+    This is the client behind "Browser + API" when the page posts through the
+    Python backend, so a reader's own key and model reach it. A service refuses
+    with a 400 naming one change; that change is made, recorded for the caveat,
+    and remembered so a six-turn run pays the refusal once.
+    """
+
+    @staticmethod
+    def _refusing(message, then, *, sink=None, code=400, times=1):
+        state = {"left": times}
+
+        def opener(request, timeout=None):
+            if sink is not None:
+                sink.append(json.loads(request.data))
+            if state["left"] > 0:
+                state["left"] -= 1
+                raise urllib.error.HTTPError(
+                    URL, code, "Bad Request", {},
+                    io.BytesIO(json.dumps({"error": {"message": message}}).encode()))
+            return Response(then)
+        return opener
+
+    ANSWER = {"choices": [{"finish_reason": "stop", "message": {"content": "answer"}}]}
+
+    def test_a_required_output_limit_is_supplied_in_the_field_named(self):
+        sent = []
+        client = RequestModelClient(configuration(), opener=self._refusing(
+            "Missing required parameter: 'max_completion_tokens'.", self.ANSWER, sink=sent))
+        self.assertEqual(client.complete("s", [{"role": "user", "content": "x"}]), "answer")
+        self.assertNotIn("max_completion_tokens", sent[0])
+        self.assertEqual(sent[1]["max_completion_tokens"], OPENING_OUTPUT_LIMIT)
+        self.assertEqual(len(client.adaptations), 1)
+        self.assertIn("requires", client.adaptations[0])
+
+    def test_a_stated_ceiling_lowers_the_anthropic_opening_ask(self):
+        sent = []
+        client = RequestModelClient(
+            configuration(provider="anthropic", protocol="anthropic_messages",
+                          api_url="https://93.184.216.34/v1/messages"),
+            opener=self._refusing(
+                "max_tokens: 8192 > 4096, which is the maximum allowed number of "
+                "output tokens for claude-3-haiku-20240307",
+                {"content": [{"type": "text", "text": "answer"}]}, sink=sent))
+        self.assertEqual(client.complete("s", [{"role": "user", "content": "x"}]), "answer")
+        self.assertEqual(sent[0]["max_tokens"], OPENING_OUTPUT_LIMIT)
+        self.assertEqual(sent[1]["max_tokens"], 4096, "the model's number, not a guess")
+        self.assertIn("4096", client.adaptations[0])
+
+    def test_nothing_is_rewritten_for_a_status_that_is_not_400(self):
+        for code in (401, 403, 429, 500):
+            with self.subTest(code=code):
+                sent = []
+                client = RequestModelClient(configuration(), opener=self._refusing(
+                    "Missing required parameter: 'max_tokens'.", self.ANSWER,
+                    sink=sent, code=code))
+                with self.assertRaisesRegex(LLMError, f"HTTP {code}"):
+                    client.complete("s", [{"role": "user", "content": "x"}])
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(list(client.adaptations), [])
+
+    def test_a_400_that_names_no_change_is_raised_as_it_stands(self):
+        sent = []
+        client = RequestModelClient(configuration(), opener=self._refusing(
+            "Your credit balance is too low to access the API.", self.ANSWER, sink=sent))
+        with self.assertRaisesRegex(LLMError, "credit balance"):
+            client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(list(client.adaptations), [])
+
+    def test_the_key_never_reaches_an_adaptation_record_or_the_refusal(self):
+        client = RequestModelClient(configuration(), opener=self._refusing(
+            f"Missing required parameter: 'max_tokens'. Key {KEY} was accepted.",
+            self.ANSWER))
+        client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertNotIn(KEY, " ".join(client.adaptations))
+
+    def test_what_the_service_asked_for_is_remembered_across_turns(self):
+        sent = []
+
+        def opener(request, timeout=None):
+            body = json.loads(request.data)
+            sent.append(body)
+            if "max_completion_tokens" not in body:
+                raise urllib.error.HTTPError(
+                    URL, 400, "Bad Request", {}, io.BytesIO(json.dumps(
+                        {"error": {"message": "Missing required parameter: "
+                                              "'max_completion_tokens'."}}).encode()))
+            return Response(self.ANSWER)
+
+        client = RequestModelClient(configuration(), opener=opener)
+        for _ in range(3):
+            client.complete("s", [{"role": "user", "content": "x"}])
+        self.assertEqual(len(sent), 4, "one refused, then three straight through")
+        self.assertEqual(list(client.adaptations), [],
+                         "the record is per call, and this call needed no change")
 
 
 if __name__ == "__main__":

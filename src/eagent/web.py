@@ -186,8 +186,11 @@ class AgentService:
             if not config.model:
                 self._reason = "Set EAGENT_MODEL to an explicit provider model identifier."
                 return
-            client = build_client(config.provider, config.model,
-                                  max_tokens=8192, timeout_s=60.0)
+            # No max_tokens: each client's own default applies, which is no
+            # output limit at all where the wire format makes it optional, so
+            # the selected model answers up to its own maximum rather than a
+            # number chosen here. See OPENING_OUTPUT_LIMIT in harness.llm.
+            client = build_client(config.provider, config.model, timeout_s=60.0)
             self.loop = self._new_loop(client)
         except Exception as exc:  # configuration or loader failure: never pretend ready
             self._reason = str(_redact(f"Runtime initialization failed: {exc}", config.token))

@@ -18,7 +18,8 @@ from urllib.parse import quote, quote_plus, urlsplit
 import urllib.error
 import urllib.request
 
-from .llm import LLMClient, LLMError
+from .llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT, LLMClient,
+                  LLMError, adapt_request, new_memo, replay_adaptations)
 
 PROVIDER_PROTOCOLS = {
     "minimax": "openai_chat", "minimax_cn": "openai_chat", "openai": "openai_chat",
@@ -203,7 +204,7 @@ class RequestModelClient(LLMClient):
     runs_remotely = True
 
     def __init__(self, config: RequestModelConfig, *, allow_local: bool = False,
-                 max_tokens: int = 8192, timeout_s: float = 60.0,
+                 max_tokens: int = OPENING_OUTPUT_LIMIT, timeout_s: float = 60.0,
                  opener: Callable[..., Any] | None = None) -> None:
         self.config = config
         self.allow_local = allow_local
@@ -229,43 +230,64 @@ class RequestModelClient(LLMClient):
                                             for m in messages]}
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if config.protocol == "anthropic_messages":
+            # The Messages API requires an output limit. It is an opening ask,
+            # not a claim about this model: a lower ceiling is stated in a 400
+            # and adapt_request lowers it to the model's own number.
             body.update(system=system, max_tokens=self.max_tokens)
             headers.update({"x-api-key": config.api_key, "anthropic-version": "2023-06-01"})
         else:
             body["messages"] = ([{"role": "system", "content": system}] if system else []) + body["messages"]
             headers["Authorization"] = "Bearer " + config.api_key
-            # New GPT reasoning models reject temperature and seed; omit both.
-            if config.provider == "openai" or config.provider in MINIMAX_PROVIDERS:
-                body["max_completion_tokens"] = self.max_tokens
-            else:
-                body["max_tokens"] = self.max_tokens
+            # No output limit: the chat-completions format makes it optional,
+            # so leaving it out lets each model answer up to its own maximum
+            # instead of a number chosen here, and sidesteps the disagreement
+            # over whether the field is max_tokens or max_completion_tokens.
+            # A service that requires one says so, and adapt_request supplies
+            # it. New GPT reasoning models reject temperature and seed; both
+            # are omitted.
             if config.provider in MINIMAX_PROVIDERS:
                 body["reasoning_split"] = True
-        request = urllib.request.Request(config.api_url, data=json.dumps(body).encode("utf-8"),
-                                         method="POST", headers=headers)
-        try:
-            opener = self._opener or _request_opener(addresses)
-            with opener(request, timeout=self.timeout_s) as response:
-                status = int(getattr(response, "status", 200) or 200)
-                if 300 <= status < 400:
-                    raise LLMError("The API endpoint redirected; use its final URL in model settings.")
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise LLMError("The provider response exceeded the size limit.")
-                payload = json.loads(raw.decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if 300 <= exc.code < 400:
-                raise LLMError("The API endpoint redirected; use its final URL in model settings.") from exc
+        # A 400 is the one status a differently written request could satisfy.
+        # The service names the change, that one change is made and recorded,
+        # and what it asked for is remembered for this client's later calls.
+        self.adaptations: list[str] = []
+        self._learned = getattr(self, "_learned", None) or new_memo()
+        replay_adaptations(body, self._learned)
+        payload = None
+        for attempt in range(1, MAX_ADAPTED_ATTEMPTS + 1):
+            request = urllib.request.Request(config.api_url, data=json.dumps(body).encode("utf-8"),
+                                             method="POST", headers=headers)
             try:
-                detail = exc.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
-            except Exception:
-                detail = str(exc.reason)
-            # Redact before truncation so a long error cannot reveal a key prefix.
-            raise LLMError(f"HTTP {exc.code} from {config.provider}: {self._redact(detail)[:500]}") from exc
-        except LLMError as exc:
-            raise LLMError(self._redact(exc)) from exc
-        except Exception as exc:
-            raise LLMError(f"The {config.provider} call failed: {self._redact(exc)}") from exc
+                opener = self._opener or _request_opener(addresses)
+                with opener(request, timeout=self.timeout_s) as response:
+                    status = int(getattr(response, "status", 200) or 200)
+                    if 300 <= status < 400:
+                        raise LLMError("The API endpoint redirected; use its final URL in model settings.")
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_RESPONSE_BYTES:
+                        raise LLMError("The provider response exceeded the size limit.")
+                    payload = json.loads(raw.decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                if 300 <= exc.code < 400:
+                    raise LLMError("The API endpoint redirected; use its final URL in model settings.") from exc
+                try:
+                    detail = exc.read(MAX_RESPONSE_BYTES).decode("utf-8", "replace")
+                except Exception:
+                    detail = str(exc.reason)
+                change = (adapt_request(body, detail, self._learned)
+                          if exc.code == 400 and attempt < MAX_ADAPTED_ATTEMPTS else "")
+                if not change:
+                    asked = (f" (after it asked for, and was given: "
+                             f"{'; '.join(self.adaptations)})" if self.adaptations else "")
+                    # Redact before truncation so a long error cannot reveal a key prefix.
+                    raise LLMError(f"HTTP {exc.code} from {config.provider}: "
+                                   f"{self._redact(detail)[:500]}{asked}") from exc
+                self.adaptations.append(change)
+            except LLMError as exc:
+                raise LLMError(self._redact(exc)) from exc
+            except Exception as exc:
+                raise LLMError(f"The {config.provider} call failed: {self._redact(exc)}") from exc
         if not isinstance(payload, dict):
             raise LLMError("The provider returned an invalid response object.")
         base_resp = payload.get("base_resp")

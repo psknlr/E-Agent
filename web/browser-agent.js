@@ -210,6 +210,10 @@
   // that names nothing recognisable is raised as it stands.
   const MAX_ADAPTED_ATTEMPTS = 3;
   const LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
+  // Only ever an opening ask where a limit is required, never a statement
+  // about what a model can do. Large enough for an agent turn in this
+  // protocol, and lowered to whatever ceiling a model names for itself.
+  const OPENING_OUTPUT_LIMIT = 8192;
 
   function limitField(body) {
     return LIMIT_FIELDS.find((field) => typeof body[field] === "number");
@@ -266,7 +270,7 @@
   // and URL, because the answer differs between them, and bounded.
   const MAX_REMEMBERED_MODELS = 8;
   const learned = new Map();
-  const freshMemo = () => ({ limit: "", ceiling: 0, fold: false, dropped: [] });
+  const freshMemo = () => ({ limit: "", ceiling: 0, fold: false, dropped: [], require: "" });
   function memoFor(config) {
     const key = config.provider + "|" + config.model + "|" + config.api_url;
     if (!learned.has(key)) {
@@ -277,6 +281,7 @@
   }
 
   function replay(body, memo) {
+    if (memo.require && !limitField(body)) body[memo.require] = OPENING_OUTPUT_LIMIT;
     if (memo.limit) renameLimit(body, memo.limit);
     const field = limitField(body);
     if (memo.ceiling && field && body[field] > memo.ceiling) body[field] = memo.ceiling;
@@ -309,6 +314,14 @@
       const dropped = dropUnknown(body, text);
       if (dropped) { memo.dropped.push(...before.filter((name) => !(name in body))); return dropped; }
     }
+    // Some gateways require the limit the chat-completions format makes
+    // optional. Supply one, in whichever field the complaint names.
+    if (!current && /max(?:_completion)?_tokens/i.test(text) && /required|missing|must be|cannot be (?:null|empty)|provide/i.test(text)) {
+      const field = /max_completion_tokens/i.test(text) ? "max_completion_tokens" : "max_tokens";
+      body[field] = OPENING_OUTPUT_LIMIT;
+      memo.require = field;
+      return "sent " + field + " of " + OPENING_OUTPUT_LIMIT + ", which this service requires although the format makes it optional";
+    }
     return "";
   }
 
@@ -317,17 +330,23 @@
     const body = { model: config.model, messages: messages.map((item) => ({ role: item.role, content: item.content })) };
     if (config.protocol === "anthropic_messages") {
       Object.assign(headers, { "x-api-key": config.api_key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" });
-      Object.assign(body, { system, max_tokens: 8192 });
+      // The Messages API requires an output limit, so one is sent. It is an
+      // opening ask, not a claim about this model: a model whose ceiling is
+      // lower says so in a 400 and adapt() lowers it to the number the model
+      // itself stated, which is then remembered for the rest of the
+      // conversation.
+      Object.assign(body, { system, max_tokens: OPENING_OUTPUT_LIMIT });
     } else {
       headers.Authorization = "Bearer " + config.api_key;
       body.messages.unshift({ role: "system", content: system });
-      // Match the Python OpenAIChatClient: the OpenAI chat-completions wire
-      // format took max_tokens, and MiniMax renamed it to
-      // max_completion_tokens (and asks for a separate reasoning channel).
-      // OpenAI's own reasoning models have since gone the same way, and
-      // gateways are split, so this is only the opening guess: a provider
-      // that wants the other field says so, and adapt() then sends it.
-      body[isMiniMax(config.provider) ? "max_completion_tokens" : "max_tokens"] = 8192;
+      // No output limit is sent here, and that is the point: in the
+      // chat-completions format the field is optional, so leaving it out lets
+      // every model answer up to its own maximum, whatever that is. A fixed
+      // number cannot do that -- 8192 is above what Claude 3 Haiku allows and
+      // far below what a current model would give -- and the field's very
+      // name is contested, max_tokens against max_completion_tokens, which is
+      // an argument this page need not join. A service that insists on a
+      // limit says so, and adapt() then supplies one.
       if (isMiniMax(config.provider)) body.reasoning_split = true;
     }
     const memo = memoFor(config);

@@ -47,12 +47,20 @@ A model given the CSV would have read `5400` and reported a Michaelis constant.
 | `anthropic` | Messages API (system prompt is its own field) | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` (`EAGENT_ANTHROPIC_BASE_URL`) |
 | `openai` | chat completions (system prompt is the first message) | `OPENAI_API_KEY` | `https://api.openai.com/v1` (`EAGENT_OPENAI_BASE_URL`) |
 | `minimax` | chat completions, at `chat/completions` | `MINIMAX_API_KEY` | `https://api.minimax.io/v1` (`EAGENT_MINIMAX_BASE_URL`) |
+| `minimax_cn` | chat completions, at `chat/completions` | `MINIMAX_API_KEY` | `https://api.minimax.cn/v1` (`EAGENT_MINIMAX_CN_BASE_URL`) |
 
-The MiniMax China platform's base URL is `https://api.minimax.cn/v1`; set
-`EAGENT_MINIMAX_BASE_URL` to use it for the server default. In the web settings'
-request-scoped configuration it is the `minimax_cn` provider, which sends exactly
-the same request as `minimax`. That host has not been called from the environment
-this was written in, so its behaviour is unverified here.
+MiniMax's two platforms are two providers here rather than one provider with an
+override to find, because a reader has to know which host their key belongs to
+*before* the first question, and a note in a document is not a choice in a menu.
+They are otherwise the same API: MiniMax publishes one OpenAPI document per
+host, and read on 2026-12-18 both carry the same path, the same bearer scheme,
+no `GroupId` parameter and the same model list —
+`MiniMax-M4`, `MiniMax-M4-Highspeed`, `MiniMax-M3.1-Flash`, `MiniMax-M3` — so
+the two specs differ only in `base_url` and `base_url_env`. A key is issued per
+platform: a Global key does not authenticate against `api.minimax.cn`, and the
+refusal says so rather than being retried elsewhere. Customers in Singapore,
+Vietnam and elsewhere in Asia use the Global platform; MiniMax documents no
+third regional host.
 
 `OpenAIChatClient` is one client with a configurable base URL, so any service
 speaking the chat-completions format — a different vendor, a self-hosted model
@@ -81,25 +89,45 @@ reproducible.
 `eagent model providers` prints this, and the distinction is the same one the
 connector layer makes between a verified route and a verified request shape:
 
-* **The route answers.** Each provider was sent one unauthenticated request on
-  2026-10-09 and replied with **its own** structured authentication error —
-  Anthropic's `authentication_error`, OpenAI's Bearer instruction, MiniMax's
-  `authorized_error` naming the Authorization header on the current endpoint.
-  A CDN page or a login wall produces none of
+* **The route answers.** Each provider was sent one unauthenticated request —
+  `anthropic`, `openai` and `minimax` on 2026-10-09, `minimax_cn` on
+  2026-12-18 — and replied with **its own** structured authentication error:
+  Anthropic's `authentication_error`, OpenAI's Bearer instruction, and on both
+  MiniMax hosts an `authorized_error` naming the Authorization header on the
+  current endpoint. A CDN page or a login wall produces none of
   those, so the host, the path and the request parsing are the real API.
   `eagent model providers --probe --allow-network` re-runs that check.
 * **No request shape is verified.** No provider credential existed in the
   environment this was written in, so **not one real completion has been
   requested from any provider.** Every request body is written from the
   published reference and exercised against a fake opener.
-  `shape_verified` is `False` for all three and is a field, not a footnote, so
+  `shape_verified` is `False` for all four and is a field, not a footnote, so
   a run can record it.
 
 Older MiniMax responses reported failures inside HTTP 200 using
-`base_resp.status_code`; the client still checks that field. The current
-MiniMax integration uses `max_completion_tokens` and `reasoning_split` so
-thinking text is separate from the harness JSON answer, following
+`base_resp.status_code`; the client still checks that field. Both MiniMax
+providers send `reasoning_split` so thinking text is separate from the harness
+JSON answer, and strip any `<think>` block a regional endpoint embeds anyway,
+following
 [MiniMax's API reference](https://platform.minimax.io/docs/api-reference/text-chat-openai).
+
+### The output limit
+
+`OpenAIChatClient` sends **no** output limit unless one is passed to it. In the
+chat-completions format the field is optional, so leaving it out lets the
+selected model answer up to its own maximum; a number written in this
+repository cannot know which model a run selected, and would truncate any model
+that can say more. A cap that *is* passed is sent in the field the host
+documents (`max_completion_tokens` for MiniMax, which deprecated `max_tokens`).
+
+`AnthropicMessagesClient` must send one, so it opens at
+`OPENING_OUTPUT_LIMIT` (8192) — an ask, not a claim. A model with a lower
+ceiling states its number in a 400, and `adapt_request` lowers the field to
+that number for this request and the ones after it. The same function supplies
+a limit when a service requires the field its own format calls optional. Every
+such change is recorded in `LLMClient.adaptations` and reaches the caller's
+transcript: the contract is still that implementations must not retry
+silently.
 
 ## Web chat
 
@@ -141,8 +169,17 @@ as evidence of whether your backend is available.
 模块不向仓库写任何东西，输出只是一份完整记录；沿用 planner 的数值守卫，`--strict-citations` 下未标注来源的
 数字会让答案被扣留；发送需要 `--allow-network`，拒绝信息会说明什么会离开本机。
 
-支持三个提供方：`anthropic`（Messages API）、`openai` 与 `minimax`（都是 chat-completions 格式）。
+支持四个提供方：`anthropic`（Messages API），以及 `openai`、`minimax`（国际站 `api.minimax.io`）与
+`minimax_cn`（中国站 `api.minimax.cn`）——后三者都是 chat-completions 格式。MiniMax 的两个站点是各自独立的
+提供方，而不是一个提供方加一个要自己去找的 base URL 覆盖项：密钥按站点发放，用户在提第一个问题之前就得选对。
+2026-12-18 读取 MiniMax 各站点自己的 OpenAPI 文档，两边的请求路径、鉴权方式与模型列表
+（`MiniMax-M4`、`MiniMax-M4-Highspeed`、`MiniMax-M3.1-Flash`、`MiniMax-M3`）完全相同，没有 `GroupId` 参数，
+因此两份配置只差 base URL。新加坡、越南等亚洲其他地区的用户使用国际站；MiniMax 没有第三个地区端点。
 `OpenAIChatClient` 用可配置的 base URL，所以任何兼容该格式的服务（含自建本地模型）只是改配置。
+**输出长度上限**：chat-completions 格式里该字段是可选的，所以默认**不发送**，让所选模型按它自己的上限作答——
+写死在本仓库里的数字并不知道这次选的是哪个模型，只会把能说更多的模型截断。Messages API 要求必须发送，
+于是以 8192 起步；模型若有更低的上限，会在 400 里说出自己的数字，`adapt_request` 就改用那个数字，
+并在本次会话后续请求中沿用。每一次这样的改动都会记录在 `adaptations` 里并出现在回答的说明中。
 密钥只在调用时从环境变量读取，不存在对象上、不进异常、不进记录文件，仓库里没有也不会写任何密钥配置文件；
 没有密钥的提供方**直接拒绝**，不会回退到别的提供方。
 
@@ -150,5 +187,6 @@ as evidence of whether your backend is available.
 所以主机、路径和请求解析是真的 API。但**没有任何一个请求体被验证过**：本环境里没有任何提供方密钥，
 所以没有向任何提供方发出过一次真实补全，`shape_verified` 三个都是 `false`。实测唯一改变了代码的一点：
 旧版 MiniMax 把认证失败放在 HTTP 200 里的 `base_resp.status_code`，客户端仍检查它。当前端点为
-`https://api.minimax.io/v1/chat/completions`，实测返回 `authorized_error`。
+`https://api.minimax.io/v1/chat/completions`，实测返回 `authorized_error`；2026-12-18 对
+`api.minimax.cn` 做同样的未鉴权探测，同样由 MiniMax 自己返回 401。
 网页聊天通过 Python 后端运行同一控制台；实时连接状态与实际补全验证分开显示，部署方法见 `WEB_CHAT.md`。

@@ -80,7 +80,12 @@ test("MiniMax, GPT, Claude and both custom API formats send the selected model, 
         assert.match(body.system, /Available tool interfaces/);
       } else {
         assert.equal(request.options.headers.Authorization, "Bearer " + key);
-        assert.equal(body[miniMax ? "max_completion_tokens" : "max_tokens"], 8192);
+        // No output limit: this format makes the field optional, so the
+        // selected model answers up to its own maximum rather than a number
+        // written into the page. A service that insists on one says so, and
+        // adapt() supplies it then (see the adaptation tests below).
+        assert.equal(body.max_tokens, undefined);
+        assert.equal(body.max_completion_tokens, undefined);
         assert.equal(body.messages[0].role, "system");
         assert.equal(body.reasoning_split, miniMax ? true : undefined);
       }
@@ -584,26 +589,48 @@ const refusal = (message, { anthropic = false } = {}) => new Response(JSON.strin
   { status: 400, headers: { "Content-Type": "application/json" } });
 const sent = (calls) => calls.filter((entry) => entry.url !== "./reference-data.json").map((entry) => JSON.parse(entry.options.body));
 
-test("a provider that asks for max_completion_tokens is given it, once, and the swap is reported", async () => {
+test("a service that requires the limit its own format calls optional is given one", async () => {
   let seen = 0;
   const { runtime, calls } = harness(() => {
     seen += 1;
     return seen === 1
-      ? refusal("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.")
+      ? refusal("Missing required parameter: 'max_tokens'.")
       : reply({ reasoning: "Ready to inspect the reference evidence." });
+  });
+  const result = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "openai" }) });
+  assert.equal(result.completion_verified, true, "the question is answered after the service is obeyed");
+  const bodies = sent(calls);
+  assert.equal(bodies.length, 2, "exactly one corrected request");
+  assert.equal(bodies[0].max_tokens, undefined, "nothing is sent until the service asks");
+  assert.equal(bodies[0].max_completion_tokens, undefined);
+  assert.equal(bodies[1].max_tokens, 8192, "and then only an opening ask");
+  assert.deepEqual(bodies[0].messages, bodies[1].messages, "the question and instructions are untouched");
+  assert.match(result.transcript.caveat, /refused the first request and named what to change/);
+  assert.match(result.transcript.caveat, /requires/);
+  assert.equal(result.transcript.provider_adaptations.length, 1);
+});
+
+test("a provider that asks for max_completion_tokens is given it, once, and the swap is reported", async () => {
+  // Both halves in the order they really happen: the request carries no limit,
+  // a gateway demands one, and the model then names the other field for it.
+  let seen = 0;
+  const { runtime, calls } = harness(() => {
+    seen += 1;
+    if (seen === 1) return refusal("Missing required parameter: 'max_tokens'.");
+    if (seen === 2) return refusal("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.");
+    return reply({ reasoning: "Ready to inspect the reference evidence." });
   });
   const result = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "openai" }) });
   assert.equal(result.completion_verified, true, "the question is answered after the provider is obeyed");
   const bodies = sent(calls);
-  assert.equal(bodies.length, 2, "exactly one corrected request");
-  assert.equal(bodies[0].max_tokens, 8192);
-  assert.equal(bodies[0].max_completion_tokens, undefined);
-  assert.equal(bodies[1].max_completion_tokens, 8192, "the limit moved to the field it named");
-  assert.equal(bodies[1].max_tokens, undefined, "and the refused field is gone");
-  assert.deepEqual(bodies[0].messages, bodies[1].messages, "the question and instructions are untouched");
-  assert.match(result.transcript.caveat, /refused the first request and named what to change/);
+  assert.equal(bodies.length, 3, "one request per named change, and no more");
+  assert.equal(bodies[1].max_tokens, 8192);
+  assert.equal(bodies[1].max_completion_tokens, undefined);
+  assert.equal(bodies[2].max_completion_tokens, 8192, "the limit moved to the field it named");
+  assert.equal(bodies[2].max_tokens, undefined, "and the refused field is gone");
+  assert.deepEqual(bodies[0].messages, bodies[2].messages, "the question and instructions are untouched");
   assert.match(result.transcript.caveat, /sent the output limit as max_completion_tokens/);
-  assert.deepEqual(result.transcript.provider_adaptations.length, 1);
+  assert.equal(result.transcript.provider_adaptations.length, 2);
 });
 
 test("a model that caps its output below the asked-for limit is retried at the ceiling it stated", async () => {
@@ -627,7 +654,7 @@ test("a model with no system role keeps its instructions, moved into the first u
   let seen = 0;
   const { runtime, calls } = harness(() => {
     seen += 1;
-    if (seen === 1) return refusal("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.");
+    if (seen === 1) return refusal("Missing required parameter: 'max_tokens'.");
     if (seen === 2) return refusal("Unsupported value: 'messages[0].role' does not support 'system' with this model.");
     return reply({ reasoning: "Ready to inspect the reference evidence." });
   });
@@ -658,17 +685,20 @@ test("an extra a gateway does not know is dropped by name, and only ours can be"
   assert.equal(bodies[1].reasoning_split, undefined);
   assert.equal(bodies[1].model, bodies[0].model, "the model is never dropped");
   assert.ok(Array.isArray(bodies[1].messages) && bodies[1].messages.length, "nor the messages");
-  // A gateway that wants the legacy field gets it, the other way round.
+  // A gateway that wants the legacy field gets it, the other way round: it
+  // demands a limit, names the modern field, then refuses that one.
   let other = 0;
   const back = harness(() => {
     other += 1;
-    return other === 1 ? refusal("Unsupported parameter: 'max_completion_tokens'. This endpoint accepts 'max_tokens'.") : reply({ reasoning: "Ready to inspect the reference evidence." });
+    if (other === 1) return refusal("Missing required parameter: 'max_completion_tokens'.");
+    if (other === 2) return refusal("Unsupported parameter: 'max_completion_tokens'. This endpoint accepts 'max_tokens'.");
+    return reply({ reasoning: "Ready to inspect the reference evidence." });
   });
   await back.runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "minimax" }) });
   const swapped = sent(back.calls);
-  assert.equal(swapped[0].max_completion_tokens, 8192);
-  assert.equal(swapped[1].max_tokens, 8192);
-  assert.equal(swapped[1].max_completion_tokens, undefined);
+  assert.equal(swapped[1].max_completion_tokens, 8192);
+  assert.equal(swapped[2].max_tokens, 8192);
+  assert.equal(swapped[2].max_completion_tokens, undefined);
 });
 
 test("a refusal that names nothing to change, and any status but 400, is raised as it stands", async () => {
@@ -686,21 +716,27 @@ test("a refusal that names nothing to change, and any status but 400, is raised 
     assert.equal(error.data.transcript.provider_adaptations.length, 0, "nothing is claimed to have been adapted");
     assert.doesNotMatch(error.data.transcript.caveat, /named what to change/);
   }
-  // A provider that keeps refusing is not retried forever.
-  let tries = 0;
-  const { runtime, calls } = harness(() => { tries += 1; return refusal("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."); });
-  await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "openai" }) }).catch((caught) => caught);
+  // A provider that keeps refusing is not retried forever. This one
+  // contradicts whatever it was just sent, so obeying it never ends.
+  const { runtime, calls } = harness((url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.max_tokens !== undefined) return refusal("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.");
+    if (body.max_completion_tokens !== undefined) return refusal("Unsupported parameter: 'max_completion_tokens'. This endpoint accepts 'max_tokens'.");
+    return refusal("Missing required parameter: 'max_tokens'.");
+  });
+  const stopped = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "openai" }) }).catch((caught) => caught);
   assert.ok(sent(calls).length <= 3, "bounded attempts, however often it asks");
+  assert.match(stopped.message, /after it asked for, and was given/, "and the record says what it was given");
 });
 
 test("what one model asked for is remembered, so a conversation pays the refusal once", async () => {
   let refusals = 0;
   const { runtime, calls } = harness((url, options) => {
     const body = JSON.parse(options.body);
-    // This model takes only max_completion_tokens, however often it is asked.
-    if (body.max_tokens !== undefined) {
+    // This gateway insists on a limit, however often it is asked.
+    if (body.max_completion_tokens === undefined) {
       refusals += 1;
-      return refusal("Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.");
+      return refusal("Missing required parameter: 'max_completion_tokens'.");
     }
     // Turn 1 calls a tool, turn 2 answers, so the model is called twice.
     const turns = sent(calls).filter((entry) => entry.max_completion_tokens !== undefined).length;
@@ -713,6 +749,6 @@ test("what one model asked for is remembered, so a conversation pays the refusal
   assert.equal(result.transcript.turns.length, 2, "the agent took two turns");
   assert.equal(refusals, 1, "the second turn did not have to be refused again");
   const bodies = sent(calls);
-  assert.equal(bodies.filter((entry) => entry.max_tokens !== undefined).length, 1, "only the very first request used the field this model rejects");
+  assert.equal(bodies.filter((entry) => entry.max_completion_tokens === undefined).length, 1, "only the very first request went without the field this gateway demands");
   assert.equal(result.transcript.provider_adaptations.length, 1, "and it is reported once, not once per turn");
 });

@@ -268,6 +268,15 @@ class ModelTurn:
 
 #: How many times one request may be sent, counting the first.
 MAX_ADAPTED_ATTEMPTS = 3
+#: The output limit to ask for where a limit is *required* -- the Anthropic
+#: Messages API, and any gateway that insists on one. It is an opening ask and
+#: nothing more: where the wire format makes the field optional it is left out
+#: entirely, so the selected model answers up to its own maximum, and where it
+#: is sent, a model whose ceiling is lower says so in its 400 and
+#: :func:`adapt_request` lowers it to the number the model itself stated. No
+#: table of per-model limits is kept here, because such a table is wrong by the
+#: next release and a number written in this file cannot know what was selected.
+OPENING_OUTPUT_LIMIT = 8192
 _LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
 _UNSUPPORTED = re.compile(
     r"unsupported|unrecognized|unrecognised|unknown|not supported"
@@ -280,6 +289,10 @@ _CEILING_WORDS = re.compile(
 #: Only fields this code adds may be dropped; never ``model`` or ``messages``.
 _DROPPABLE = ("reasoning_split", "temperature", "top_p", "seed")
 _SAMPLING = {"temperature", "top_p"}
+#: A refusal that asks for a field rather than objecting to one.
+_REQUIRES = re.compile(
+    r"required|missing|must be (?:set|specified|provided|present)"
+    r"|cannot be (?:null|empty|omitted)|please (?:provide|specify|set)", re.I)
 
 
 def _limit_field(body: dict[str, Any]) -> str:
@@ -291,7 +304,8 @@ def _limit_field(body: dict[str, Any]) -> str:
 
 def new_memo() -> dict[str, Any]:
     """What one model has already asked for, replayed on its later calls."""
-    return {"limit": "", "ceiling": 0, "fold": False, "dropped": []}
+    return {"limit": "", "ceiling": 0, "fold": False, "dropped": [],
+            "require": ""}
 
 
 def replay_adaptations(body: dict[str, Any], memo: Mapping[str, Any]) -> None:
@@ -300,6 +314,8 @@ def replay_adaptations(body: dict[str, Any], memo: Mapping[str, Any]) -> None:
     A run of six turns should pay a provider's refusal once, not once a turn.
     Only changes the provider itself asked for are replayed.
     """
+    if memo.get("require") and not _limit_field(body):
+        body[memo["require"]] = OPENING_OUTPUT_LIMIT
     if memo.get("limit"):
         field = _limit_field(body)
         if field and field != memo["limit"]:
@@ -365,6 +381,18 @@ def adapt_request(body: dict[str, Any], detail: str,
                             "default, so the reply was not requested at the "
                             "setting this harness asks for")
                 return f"dropped {name}, which this model does not accept"
+    # A service that requires the limit its own format calls optional. Supply
+    # one, in whichever field the refusal names, and remember that it insists.
+    if (not field and re.search(r"max(?:_completion)?_tokens", detail, re.I)
+            and _REQUIRES.search(detail)):
+        wanted = ("max_completion_tokens"
+                  if re.search(r"max_completion_tokens", detail, re.I)
+                  else "max_tokens")
+        body[wanted] = OPENING_OUTPUT_LIMIT
+        if memo is not None:
+            memo["require"] = wanted
+        return (f"sent {wanted} of {OPENING_OUTPUT_LIMIT}, which this service "
+                "requires although its format makes the field optional")
     return ""
 
 
@@ -501,7 +529,7 @@ class AnthropicMessagesClient(LLMClient):
     ENDPOINT = "https://api.anthropic.com/v1/messages"
     API_VERSION = "2023-06-01"
 
-    def __init__(self, model: str, *, max_tokens: int = 1024,
+    def __init__(self, model: str, *, max_tokens: int = OPENING_OUTPUT_LIMIT,
                  api_key_env: str = "ANTHROPIC_API_KEY",
                  endpoint: str | None = None, timeout_s: float = 60.0,
                  opener: Callable[..., Any] | None = None) -> None:
@@ -521,6 +549,9 @@ class AnthropicMessagesClient(LLMClient):
         key = os.environ.get(self.api_key_env)
         if not key:
             raise LLMError(f"{self.api_key_env} is not set; no request was made")
+        # This API requires an output limit, so one is sent. It is an opening
+        # ask: a model with a lower ceiling names its number in a 400 and
+        # adapt_request lowers the field to it, for this call and the next.
         body = {"model": self.model, "max_tokens": self.max_tokens,
                 "system": system, "messages": messages,
                 "temperature": temperature}

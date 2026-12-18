@@ -39,8 +39,9 @@ and an API endpoint you trust.
 
 The API must allow cross-origin browser requests (CORS) from
 `https://psknlr.github.io`. OPTIONS and deliberately-invalid-key POST checks of
-the MiniMax preset endpoint allowed that origin, POST, Authorization and
-Content-Type during implementation. The POST returned HTTP 401 with the CORS
+**both** MiniMax preset endpoints — `api.minimax.io` and `api.minimax.cn`,
+re-run on 2026-12-18 — allowed that origin, POST, Authorization and
+Content-Type. Each POST returned HTTP 401 with the CORS
 headers intact; these are transport checks, not authenticated model completions. The app also
 implements GPT and Claude request formats, including Claude's browser-access
 header. Endpoint, account and network policies can still reject direct access.
@@ -196,20 +197,21 @@ Services disagree, and keep changing their minds, about how a chat request is
 written: OpenAI's reasoning models reject `max_tokens` and name
 `max_completion_tokens` in its place, MiniMax has
 [deprecated `max_tokens`](https://platform.minimax.io/docs/api-reference/text/api/openapi-chat-openai.json)
-in favour of the same field, older Claude models cap the output far below the
-8192 this page asks for, some models have no system role, and a gateway may not
-know an extra such as `reasoning_split`. A table of model names for that is
-wrong by the next release, so this page keeps none.
+in favour of the same field, older Claude models cap the output below the 8192
+asked for where a limit is required, some models have no system role, and a
+gateway may not know an extra such as `reasoning_split`. A table of model names
+for that is wrong by the next release, so this page keeps none.
 
 Instead, a **400** is read for the one thing it asks to be changed, that change
 is made, and the request is sent again — at most three attempts, and only for a
 400, because a 401, 403, 404 or 5xx is about the key, the path or the service
 and no rewriting answers it. The changes it will make are: moving the output
 limit to the field the refusal names, lowering it to a ceiling the refusal
-states, moving the system instructions into the first user message (losing
-none of them), and dropping an extra the refusal names. The model and the
-messages are never dropped, and a refusal that names nothing recognisable is
-reported as it stands.
+states, supplying a limit a service requires although its own format makes the
+field optional, moving the system instructions into the first user message
+(losing none of them), and dropping an extra the refusal names. The model and
+the messages are never dropped, and a refusal that names nothing recognisable
+is reported as it stands.
 
 Nothing is adjusted silently. Every change is listed in the answer's notice —
 “the provider refused the first request and named what to change, so the agent
@@ -257,6 +259,31 @@ exactly like an unreachable API. The page completes such a URL to
 so under the field (*Requests will be sent to …*). A URL that does not end in a
 version segment is used exactly as typed, and saved or exported templates keep
 the completed URL.
+
+## How long an answer may be
+
+**No output limit is sent where the format allows none.** In the OpenAI
+chat-completions format `max_tokens` is optional, so this page leaves it out
+and whichever model you selected answers up to its own maximum. That is the
+only way a page that cannot know your model can avoid truncating it: any number
+written here would be above what one model allows and far below what another
+would give, and the field's very name is contested — `max_tokens` against
+`max_completion_tokens` — which is an argument the request need not join when
+it can simply send neither.
+
+Two cases do send one, and both are asks rather than claims:
+
+- **The Anthropic Messages API requires it.** The request opens at 8192. A
+  model whose ceiling is lower says so in its 400 (*max_tokens: 8192 > 4096,
+  which is the maximum …*), and the number the model itself stated is used for
+  that request and the rest of the conversation.
+- **A gateway may require it anyway.** If a 400 asks for `max_tokens` or
+  `max_completion_tokens`, one is sent, in the field the refusal names, and
+  remembered for the following turns.
+
+Either way the change is listed in the answer's notice, like every other
+adaptation. If a reply is cut off, the agent says so rather than presenting a
+truncated answer: *The provider reply reached its output token limit.*
 
 ## Run in browser: compute without a model
 
@@ -369,18 +396,39 @@ The built-in endpoint presets are:
 
 | Provider | API URL | API format |
 | --- | --- | --- |
-| MiniMax · Global | `https://api.minimax.io/v1/chat/completions` | OpenAI Chat Completions |
-| MiniMax · China | `https://api.minimax.cn/v1` (completed to `/chat/completions`), model `MiniMax-M3` | OpenAI Chat Completions |
+| MiniMax · Global | `https://api.minimax.io/v1/chat/completions`, model `MiniMax-M4` | OpenAI Chat Completions |
+| MiniMax · China | `https://api.minimax.cn/v1/chat/completions`, model `MiniMax-M4` | OpenAI Chat Completions |
 | OpenAI / GPT | `https://api.openai.com/v1/chat/completions` | OpenAI Chat Completions |
 | Anthropic / Claude | `https://api.anthropic.com/v1/messages` | Anthropic Messages |
 | Custom endpoint | Your full endpoint URL | Either supported format |
 
-The China preset's host, `api.minimax.cn`, has not been called from the
-environment this project was written in (its network policy denied the host), so
-its CORS behaviour and model availability are unverified here; **Test
-connection** reports what your own browser can reach. Both MiniMax presets send
-the same request (`max_completion_tokens`, `reasoning_split`, and `<think>`
-removal) because they are one API on two hosts.
+**Both MiniMax hosts are first-class choices, and both were checked.** MiniMax
+publishes one OpenAPI document per host; read on 2026-12-18 they carry the same
+path (`/v1/chat/completions`), the same bearer scheme, no `GroupId` parameter
+and the same model list, so the two presets send the same request
+(`reasoning_split` and `<think>` removal) and differ only in the host. From
+this project's environment on 2026-12-18, an unauthenticated POST to
+`api.minimax.io` and to `api.minimax.cn` each returned HTTP 401 from MiniMax
+itself, and a CORS preflight from the `https://psknlr.github.io` origin was
+answered by both with `access-control-allow-origin: *` and permission for
+`Authorization` and `Content-Type`. Neither host has been called with a real
+key here, so model availability on *your* account is still yours to confirm;
+**Test connection** reports what your own browser can reach.
+
+**Which host your key belongs to.** A key is issued per platform. A Global key
+does not authenticate against `api.minimax.cn`, nor a China key against
+`api.minimax.io`, and either mismatch comes back as the platform's own 401,
+which the page shows verbatim. If you signed up at `platform.minimax.io`,
+select **MiniMax · Global**; at `platform.minimax.cn`, select
+**MiniMax · China**. Customers elsewhere in Asia — Singapore, Vietnam and the
+rest — are Global-platform customers: MiniMax documents these two hosts and no
+other, so there is no third regional endpoint to choose. If your own account
+page names a host not listed here, type it into **API URL**; a bare base URL is
+completed to the chat path for you.
+
+The preset model names come from MiniMax's documents rather than from memory,
+because a preset naming a retired model fails on your first question. Every
+model name stays editable.
 
 Use a model name available to your account and endpoint. See the official
 [MiniMax](https://platform.minimax.io/docs/api-reference/text-chat-openai),
@@ -425,7 +473,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
 export EAGENT_PROVIDER=minimax
-export EAGENT_MODEL=MiniMax-M2.7
+export EAGENT_MODEL=MiniMax-M4
 python -m eagent.web --host 127.0.0.1 --port 8787
 ```
 
@@ -439,9 +487,12 @@ origin defaults to `https://psknlr.github.io`; override
 frontend. Add only origins you operate.
 
 To use the MiniMax China platform as the server default, set
-`EAGENT_MINIMAX_BASE_URL=https://api.minimax.cn/v1` and use the API key your
-account has for that host. A request-supplied configuration can name the
-provider `minimax_cn` instead.
+`EAGENT_PROVIDER=minimax_cn` and `MINIMAX_API_KEY` to the key your account has
+for that host. `minimax_cn` is a provider of its own on every path — the
+browser, a request-supplied configuration, the server default and
+`eagent model ask --provider minimax_cn` — so no base-URL override is needed;
+`EAGENT_MINIMAX_CN_BASE_URL` can still move it if your account is served from
+somewhere else.
 
 Alternatively, select **Server default** to use credentials configured on the
 backend. Set `EAGENT_PROVIDER`, `EAGENT_MODEL`, and the matching environment

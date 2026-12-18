@@ -201,9 +201,12 @@ Browser + API mode) tells them apart by what the page can observe:
    content type, so the browser runs the same CORS preflight) with a
    **placeholder key, `eagent-connection-test`, never yours**, and an empty body.
 2. If the API answers at all, whatever the status, the network and CORS are fine:
-   a 401 or 403 is the expected rejection of the placeholder, a 404 or 405 means
-   the path is not a chat endpoint, a 429 or 5xx means the provider has a
-   problem.
+   a 401 or 403 is the expected rejection of the placeholder — the notice opens
+   with *Connection test passed* and attributes the provider's complaint to the
+   placeholder key, since a provider that asks you to “carry the API secret key
+   in the Authorization field” is describing the fake key it was sent, not a
+   header the page left out — a 404 or 405 means the path is not a chat
+   endpoint, a 429 or 5xx means the provider has a problem.
 3. If the browser withholds the reply, it sends one bare `no-cors` GET to the
    API host, with no key and no headers, and reads nothing. If that succeeds the
    host is reachable and the reply was blocked, which means CORS, a path that

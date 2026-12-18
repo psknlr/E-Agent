@@ -550,3 +550,27 @@ test("invalid model settings, secret-bearing URLs and oversized history are refu
   await assert.rejects(runtime.chat({ message: "Inspect evidence.", model_config: config({ api_key: percentKey, api_url: "https://provider.example/" + encoded }) }), /never in the API URL/);
   assert.equal(calls.length, 0);
 });
+
+// A 401 is what a deliberately invalid key is meant to earn. The notice has to
+// say so, because the provider's own words for it read like a missing header.
+test("connection test: a rejected placeholder key is reported as the test passing, not as a failure", async () => {
+  for (const status of [401, 403]) {
+    const { runtime } = harness(() => json({ base_resp: { status_code: 1004,
+      status_msg: "login fail: Please carry the API secret key in the 'Authorization' field of the request header" } }, status));
+    const result = await runtime.testConnection({ api_url: "https://api.minimax.io/v1/chat/completions", protocol: "openai_chat" });
+    assert.equal(result.verdict, "reachable", "still the green verdict");
+    assert.match(result.summary, /^Connection test passed\./, "the first words say it passed");
+    assert.match(result.summary, new RegExp("HTTP " + status), "and still name the status");
+    assert.match(result.summary, /expected answer to the deliberately invalid key/);
+    assert.match(result.advice, /Nothing is missing from the request/);
+    assert.match(result.advice, /said of that placeholder key/, "the provider's words are attributed to the placeholder");
+    assert.match(result.advice, /login fail/, "and are still quoted in full");
+    // The old wording read as a failure; it must not be what a 401 shows.
+    assert.doesNotMatch(result.advice, /was not expected to work/);
+  }
+  // Any other answered status keeps the general wording.
+  const { runtime } = harness(() => json({}, 200));
+  const ok = await runtime.testConnection({ api_url: "https://provider.example/v1/chat/completions", protocol: "openai_chat" });
+  assert.match(ok.advice, /The placeholder key was not expected to work/);
+  assert.doesNotMatch(ok.summary, /Connection test passed/);
+});

@@ -333,6 +333,16 @@
       const heard = reply ? " It said: “" + reply + "”" : "";
       if (status === 404 || status === 405) return { ...base, verdict: "wrong_path", status, summary: "The host answered HTTP " + status + ", so this browser can reach it, but this path is not a chat endpoint.", advice: "Check the API URL. OpenAI-format endpoints usually end in /chat/completions and Anthropic’s in /messages." + heard };
       if (status === 429 || status >= 500) return { ...base, verdict: "provider_error", status, summary: "The API is reachable but answered HTTP " + status + ".", advice: "The provider reported a rate limit or a fault. Retry shortly." + heard };
+      // 401 and 403 are what a deliberately invalid key is supposed to earn, so
+      // this is the test passing. Said plainly, because the provider's own
+      // words for it — "carry the API secret key in the Authorization field" —
+      // read like the page forgot a header it in fact sent on purpose.
+      if (status === 401 || status === 403) {
+        const said = reply ? " The provider said of that placeholder key: \u201C" + reply + "\u201D" : "";
+        return { ...base, verdict: "reachable", status,
+          summary: "Connection test passed. The API answered this browser with HTTP " + status + ", the expected answer to the deliberately invalid key this test sends. Network, CORS and the endpoint path are fine.",
+          advice: "Nothing is missing from the request: it carried a placeholder key on purpose, and the provider refused it at the login step. Enter your real key and model name, then send a question \u2014 those are checked then." + said };
+      }
       return { ...base, verdict: "reachable", status, summary: "The API answered this browser with HTTP " + status + ". Network and CORS are fine.", advice: "The placeholder key was not expected to work. Your real key and model name are checked when you send your first question." + heard };
     }
     if (first.timedOut) return { ...base, verdict: "timeout", summary: "No answer from " + host + " within " + TEST_TIMEOUT_MS / 1000 + " seconds.", advice: "The network may be blocking or throttling it. Try again, or open https://" + host + " in a new tab." };

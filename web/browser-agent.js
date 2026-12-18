@@ -194,7 +194,125 @@
     return metadata;
   }
 
-  async function complete(config, system, messages, signal) {
+  // ---- doing what the provider's refusal asks for -------------------------
+  // Providers disagree, and keep changing their minds, about which field
+  // carries the output limit, how large it may be, whether a system role
+  // exists, and which extras they tolerate: OpenAI's reasoning models reject
+  // max_tokens and name max_completion_tokens in its place, MiniMax has
+  // deprecated max_tokens the other way, older Claude models cap the limit far
+  // below 8192, and some models take no system message at all. A table of
+  // model names for that is wrong by the next release, so this keeps none.
+  // Instead, when a request is refused with HTTP 400, the provider's own
+  // message is read for the one thing it asks to be changed, and exactly that
+  // is changed. Each correction is made at most once, the whole request is
+  // retried at most MAX_ADAPTED_ATTEMPTS times, and every correction is
+  // reported in the transcript: nothing is adjusted silently, and a refusal
+  // that names nothing recognisable is raised as it stands.
+  const MAX_ADAPTED_ATTEMPTS = 3;
+  const LIMIT_FIELDS = ["max_tokens", "max_completion_tokens"];
+
+  function limitField(body) {
+    return LIMIT_FIELDS.find((field) => typeof body[field] === "number");
+  }
+
+  function renameLimit(body, to) {
+    const from = limitField(body);
+    if (!from || from === to) return "";
+    body[to] = body[from];
+    delete body[from];
+    return "sent the output limit as " + to + ", the field this model asked for in place of " + from;
+  }
+
+  // The provider states the ceiling it will accept, either as "8192 > 4096" or
+  // in words. Only a number below what was sent is believed.
+  function lowerLimit(body, text) {
+    const field = limitField(body);
+    if (!field) return "";
+    const pair = /max(?:_completion)?_tokens[^0-9]{0,24}(\d{1,7})[^0-9]{0,8}>[^0-9]{0,8}(\d{1,7})/i.exec(text);
+    const stated = /maximum[^.]{0,40}?(?:output |completion )tokens[^.]{0,40}?\b(\d{2,7})\b/i.exec(text);
+    const ceiling = Number(pair ? pair[2] : stated ? stated[1] : NaN);
+    if (!Number.isInteger(ceiling) || ceiling < 1 || ceiling >= body[field]) return "";
+    const asked = body[field];
+    body[field] = ceiling;
+    return "lowered " + field + " from " + asked + " to " + ceiling + ", the ceiling this model stated";
+  }
+
+  // No system role: fold that text into the first user message, which every
+  // chat model accepts. The instructions are not dropped, only moved.
+  function foldSystem(body) {
+    if (!Array.isArray(body.messages)) return "";
+    const index = body.messages.findIndex((item) => object(item) && item.role === "system");
+    if (index < 0) return "";
+    const instructions = body.messages[index].content;
+    const user = body.messages.findIndex((item, at) => at !== index && object(item) && item.role === "user");
+    if (typeof instructions !== "string" || user < 0 || typeof body.messages[user].content !== "string") return "";
+    body.messages[user] = { ...body.messages[user], content: instructions + "\n\n" + body.messages[user].content };
+    body.messages.splice(index, 1);
+    return "moved the system instructions into the first user message, which this model takes in place of a system role";
+  }
+
+  // An extra this model does not know, named in its own refusal. Only fields
+  // this code adds are ever dropped; model and messages are never touched.
+  const DROPPABLE = ["reasoning_split"];
+  function dropUnknown(body, text) {
+    const field = DROPPABLE.find((name) => Object.prototype.hasOwnProperty.call(body, name) && new RegExp("\\b" + name + "\\b", "i").test(text));
+    if (!field) return "";
+    delete body[field];
+    return "dropped " + field + ", which this model does not accept";
+  }
+
+  // What this model has already asked for, so a six-turn conversation pays the
+  // refusal once rather than on every turn. Keyed by the exact provider, model
+  // and URL, because the answer differs between them, and bounded.
+  const MAX_REMEMBERED_MODELS = 8;
+  const learned = new Map();
+  const freshMemo = () => ({ limit: "", ceiling: 0, fold: false, dropped: [] });
+  function memoFor(config) {
+    const key = config.provider + "|" + config.model + "|" + config.api_url;
+    if (!learned.has(key)) {
+      if (learned.size >= MAX_REMEMBERED_MODELS) learned.delete(learned.keys().next().value);
+      learned.set(key, freshMemo());
+    }
+    return learned.get(key);
+  }
+
+  function replay(body, memo) {
+    if (memo.limit) renameLimit(body, memo.limit);
+    const field = limitField(body);
+    if (memo.ceiling && field && body[field] > memo.ceiling) body[field] = memo.ceiling;
+    if (memo.fold) foldSystem(body);
+    for (const name of memo.dropped) delete body[name];
+  }
+
+  function adapt(body, text, memo) {
+    const says = (pattern) => pattern.test(text);
+    const unsupported = says(/unsupported|unrecognized|unrecognised|unknown|not supported|invalid[_ ]?(?:request|parameter|argument)|extra inputs|additional properties/i);
+    // Ordered: the ceiling first, because that refusal names max_tokens too.
+    const lowered = lowerLimit(body, text);
+    if (lowered) { memo.ceiling = body[limitField(body)]; return lowered; }
+    // Whichever limit field was sent, a refusal that names the other one is
+    // asking for the other one. Neither name is guessed from the model.
+    const current = limitField(body);
+    if (unsupported && current) {
+      const other = current === "max_tokens" ? "max_completion_tokens" : "max_tokens";
+      if (new RegExp("\\b" + other + "\\b", "i").test(text)) {
+        const renamed = renameLimit(body, other);
+        if (renamed) { memo.limit = other; return renamed; }
+      }
+    }
+    if (says(/\brole\b/i) && says(/\bsystem\b/i) && unsupported) {
+      const folded = foldSystem(body);
+      if (folded) { memo.fold = true; return folded; }
+    }
+    if (unsupported) {
+      const before = Object.keys(body);
+      const dropped = dropUnknown(body, text);
+      if (dropped) { memo.dropped.push(...before.filter((name) => !(name in body))); return dropped; }
+    }
+    return "";
+  }
+
+  async function complete(config, system, messages, signal, onAdapt) {
     const headers = { "Content-Type": "application/json", Accept: "application/json" };
     const body = { model: config.model, messages: messages.map((item) => ({ role: item.role, content: item.content })) };
     if (config.protocol === "anthropic_messages") {
@@ -204,20 +322,36 @@
       headers.Authorization = "Bearer " + config.api_key;
       body.messages.unshift({ role: "system", content: system });
       // Match the Python OpenAIChatClient: the OpenAI chat-completions wire
-      // format takes max_tokens, and only MiniMax renames it to
+      // format took max_tokens, and MiniMax renamed it to
       // max_completion_tokens (and asks for a separate reasoning channel).
-      // Many OpenAI-compatible gateways reject max_completion_tokens, so the
-      // GPT and custom presets must send the widely accepted max_tokens.
+      // OpenAI's own reasoning models have since gone the same way, and
+      // gateways are split, so this is only the opening guess: a provider
+      // that wants the other field says so, and adapt() then sends it.
       body[isMiniMax(config.provider) ? "max_completion_tokens" : "max_tokens"] = 8192;
       if (isMiniMax(config.provider)) body.reasoning_split = true;
     }
-    const serialized = JSON.stringify(body);
-    if (bytes(serialized) > MAX_REQUEST_BYTES) throw new Error("The accumulated agent context exceeded the provider request size limit. Ask a narrower question.");
-    const { response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized }, { signal });
-    if (!response.ok) {
-      const error = new Error("HTTP " + response.status + " from " + config.provider + ": " + redactString(text, config.api_key).slice(0, 500));
-      error.status = response.status;
-      throw error;
+    const memo = memoFor(config);
+    replay(body, memo);
+    let response, text;
+    const applied = [];
+    for (let attempt = 1; ; attempt += 1) {
+      const serialized = JSON.stringify(body);
+      if (bytes(serialized) > MAX_REQUEST_BYTES) throw new Error("The accumulated agent context exceeded the provider request size limit. Ask a narrower question.");
+      ({ response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized }, { signal }));
+      if (response.ok) break;
+      // Only a 400 is a request this provider could accept if it were written
+      // the way it asks. A 401, 403, 404 or 5xx is about the key, the path or
+      // the provider, and no rewriting of the body can answer it.
+      const change = response.status === 400 && attempt < MAX_ADAPTED_ATTEMPTS ? adapt(body, text, memo) : "";
+      if (!change) {
+        const error = new Error("HTTP " + response.status + " from " + config.provider + ": " + redactString(text, config.api_key).slice(0, 500)
+          + (applied.length ? " (after it asked for, and was given: " + applied.join("; ") + ")" : ""));
+        error.status = response.status;
+        error.adaptations = applied.slice();
+        throw error;
+      }
+      applied.push(change);
+      if (typeof onAdapt === "function") onAdapt(change);
     }
     let payload;
     try { payload = JSON.parse(text); } catch (_) { throw new Error("The provider returned unreadable JSON."); }
@@ -406,8 +540,13 @@
 
   async function chat({ message, history = [], model_config, signal, onProgress, onResult, compute, structures } = {}) {
     let config;
-    let transcript = { question: "", provider: "", runs_remotely: true, execution: "browser", limits: { ...LIMITS }, tools_offered: [], turns: [], tool_calls_made: 0, stopped_because: "The agent did not complete.", answer: "", caveat: CHAT_CAVEAT };
-    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : ""); };
+    let transcript = { question: "", provider: "", runs_remotely: true, execution: "browser", limits: { ...LIMITS }, tools_offered: [], turns: [], tool_calls_made: 0, stopped_because: "The agent did not complete.", answer: "", caveat: CHAT_CAVEAT, provider_adaptations: [] };
+    // A request this provider refused and then accepted is said out loud, with
+    // the change it asked for, so a reply never rests on an unexplained retry.
+    const adaptationCaveat = () => (transcript.provider_adaptations.length
+      ? " The provider refused the first request and named what to change, so the agent " + transcript.provider_adaptations.join(", then ") + "; the question and the tools were not changed."
+      : "");
+    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat(); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
@@ -441,7 +580,10 @@
         let turn;
         try {
           progress("Calling " + config.provider + " · agent turn " + (index + 1) + "…");
-          turn = parseTurn(await complete(config, system, messages, controller.signal));
+          turn = parseTurn(await complete(config, system, messages, controller.signal, (change) => {
+            if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
+            progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
+          }));
         } catch (error) {
           transcript.turns.push({ turn: index, provider_error: error.message || String(error) });
           transcript.stopped_because = "The provider call failed: " + (error.message || String(error));

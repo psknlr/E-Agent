@@ -23,7 +23,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..errors import EAgentError, FabricationGuardError
 from . import citation as citation_mod
@@ -266,10 +266,143 @@ class ModelTurn:
         return not (self.tool_calls or self.hypotheses or self.questions)
 
 
+#: How many times one request may be sent, counting the first.
+MAX_ADAPTED_ATTEMPTS = 3
+_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
+_UNSUPPORTED = re.compile(
+    r"unsupported|unrecognized|unrecognised|unknown|not supported"
+    r"|invalid[_ ]?(?:request|parameter|argument)|extra inputs"
+    r"|additional properties", re.I)
+_CEILING_PAIR = re.compile(
+    r"max(?:_completion)?_tokens[^0-9]{0,24}(\d{1,7})[^0-9]{0,8}>[^0-9]{0,8}(\d{1,7})", re.I)
+_CEILING_WORDS = re.compile(
+    r"maximum[^.]{0,40}?(?:output |completion )tokens[^.]{0,40}?\b(\d{2,7})\b", re.I)
+#: Only fields this code adds may be dropped; never ``model`` or ``messages``.
+_DROPPABLE = ("reasoning_split", "temperature", "top_p", "seed")
+_SAMPLING = {"temperature", "top_p"}
+
+
+def _limit_field(body: dict[str, Any]) -> str:
+    for field in _LIMIT_FIELDS:
+        if isinstance(body.get(field), int):
+            return field
+    return ""
+
+
+def new_memo() -> dict[str, Any]:
+    """What one model has already asked for, replayed on its later calls."""
+    return {"limit": "", "ceiling": 0, "fold": False, "dropped": []}
+
+
+def replay_adaptations(body: dict[str, Any], memo: Mapping[str, Any]) -> None:
+    """Start from what this model asked for last time, in place.
+
+    A run of six turns should pay a provider's refusal once, not once a turn.
+    Only changes the provider itself asked for are replayed.
+    """
+    if memo.get("limit"):
+        field = _limit_field(body)
+        if field and field != memo["limit"]:
+            body[memo["limit"]] = body.pop(field)
+    field = _limit_field(body)
+    if memo.get("ceiling") and field and body[field] > memo["ceiling"]:
+        body[field] = memo["ceiling"]
+    if memo.get("fold"):
+        _fold_system(body)
+    for name in memo.get("dropped", ()):
+        body.pop(name, None)
+
+
+def adapt_request(body: dict[str, Any], detail: str,
+                  memo: dict[str, Any] | None = None) -> str:
+    """Make the one change a provider's refusal asks for; say what it was.
+
+    Services disagree, and keep changing their minds, about which field
+    carries the output limit, how large it may be, whether a system role
+    exists and which extras they tolerate. A table of model names for that is
+    wrong by the next release, so this keeps none: the refusal itself names
+    the change, and exactly that is made. Returns a description of the change,
+    or ``""`` when the text asks for nothing this can do -- in which case the
+    caller must raise, because nothing here guesses.
+
+    The body is edited in place. ``model`` and ``messages`` are never dropped.
+    """
+    unsupported = bool(_UNSUPPORTED.search(detail))
+    field = _limit_field(body)
+    # The ceiling first: that refusal names the limit field as well.
+    if field:
+        pair = _CEILING_PAIR.search(detail)
+        words = None if pair else _CEILING_WORDS.search(detail)
+        ceiling = int(pair.group(2)) if pair else int(words.group(1)) if words else 0
+        if 0 < ceiling < body[field]:
+            asked, body[field] = body[field], ceiling
+            if memo is not None:
+                memo["ceiling"] = ceiling
+            return (f"lowered {field} from {asked} to {ceiling}, "
+                    "the ceiling this model stated")
+    if unsupported and field:
+        other = _LIMIT_FIELDS[1] if field == _LIMIT_FIELDS[0] else _LIMIT_FIELDS[0]
+        if re.search(rf"\b{other}\b", detail, re.I):
+            body[other] = body.pop(field)
+            if memo is not None:
+                memo["limit"] = other
+            return (f"sent the output limit as {other}, the field this model "
+                    f"asked for in place of {field}")
+    if unsupported and re.search(r"\brole\b", detail, re.I) and re.search(r"\bsystem\b", detail, re.I):
+        moved = _fold_system(body)
+        if moved:
+            if memo is not None:
+                memo["fold"] = True
+            return moved
+    if unsupported:
+        for name in _DROPPABLE:
+            if name in body and re.search(rf"\b{name}\b", detail, re.I):
+                body.pop(name)
+                if memo is not None and name not in memo["dropped"]:
+                    memo["dropped"].append(name)
+                if name in _SAMPLING:
+                    return (f"dropped {name}, which this model fixes at its own "
+                            "default, so the reply was not requested at the "
+                            "setting this harness asks for")
+                return f"dropped {name}, which this model does not accept"
+    return ""
+
+
+def _fold_system(body: dict[str, Any]) -> str:
+    """Move a system message into the first user message, losing nothing."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return ""
+    at = next((i for i, m in enumerate(messages)
+               if isinstance(m, Mapping) and m.get("role") == "system"), -1)
+    if at < 0:
+        return ""
+    instructions = messages[at].get("content")
+    user = next((i for i, m in enumerate(messages)
+                 if i != at and isinstance(m, Mapping) and m.get("role") == "user"), -1)
+    if not isinstance(instructions, str) or user < 0 or not isinstance(messages[user].get("content"), str):
+        return ""
+    messages[user] = {**messages[user],
+                      "content": instructions + "\n\n" + messages[user]["content"]}
+    messages.pop(at)
+    return ("moved the system instructions into the first user message, which "
+            "this model takes in place of a system role")
+
+
 class LLMClient(abc.ABC):
-    """Provider-agnostic client. Implementations must not retry silently."""
+    """Provider-agnostic client. Implementations must not retry silently.
+
+    A client may send one request more than once only when the provider
+    refused it and named the change it wants (see :func:`adapt_request`), and
+    only if every change is recorded in :attr:`adaptations` for the caller to
+    show. A retry that nothing asked for, or that is not recorded, is a silent
+    retry and is not allowed.
+    """
 
     name: str = "abstract"
+    #: What this client changed because the provider's own refusal asked for
+    #: it, in the order the changes were made, for the most recent call.
+    adaptations: Sequence[str] = ()
     #: Whether a prompt leaves this machine. Assumed true: a client that is
     #: local must say so, because a remote one sees everything in the prompt
     #: and disclosure cannot be taken back.
@@ -391,23 +524,37 @@ class AnthropicMessagesClient(LLMClient):
         body = {"model": self.model, "max_tokens": self.max_tokens,
                 "system": system, "messages": messages,
                 "temperature": temperature}
-        request = urllib.request.Request(
-            self.endpoint, data=json.dumps(body).encode("utf-8"), method="POST",
-            headers={"x-api-key": key, "anthropic-version": self.API_VERSION,
-                     "content-type": "application/json"})
-        try:
-            with self._opener(request, timeout=self.timeout_s) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        # As in the OpenAI-compatible client: a 400 names the change it wants
+        # -- an older model's output ceiling, most often -- and that one change
+        # is made and recorded. Anything else is raised as it stands.
+        self.adaptations: list[str] = []
+        self._learned = getattr(self, "_learned", None) or new_memo()
+        replay_adaptations(body, self._learned)
+        for attempt in range(1, MAX_ADAPTED_ATTEMPTS + 1):
+            request = urllib.request.Request(
+                self.endpoint, data=json.dumps(body).encode("utf-8"), method="POST",
+                headers={"x-api-key": key, "anthropic-version": self.API_VERSION,
+                         "content-type": "application/json"})
             try:
-                detail = exc.read().decode("utf-8", "replace")[:500]
-            except Exception:                        # noqa: BLE001
-                pass
-            raise LLMError(f"HTTP {exc.code} from the Messages API: "
-                           f"{detail or exc.reason}") from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise LLMError(f"the Messages API call failed: {exc}") from exc
+                with self._opener(request, timeout=self.timeout_s) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", "replace")[:500]
+                except Exception:                    # noqa: BLE001
+                    pass
+                change = (adapt_request(body, detail, self._learned)
+                          if exc.code == 400 and attempt < MAX_ADAPTED_ATTEMPTS else "")
+                if not change:
+                    asked = (f" (after it asked for, and was given: "
+                             f"{'; '.join(self.adaptations)})" if self.adaptations else "")
+                    raise LLMError(f"HTTP {exc.code} from the Messages API: "
+                                   f"{detail or exc.reason}{asked}") from exc
+                self.adaptations.append(change)
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                raise LLMError(f"the Messages API call failed: {exc}") from exc
         blocks = payload.get("content")
         if not isinstance(blocks, list):
             raise LLMError("the reply has no content blocks")

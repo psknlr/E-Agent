@@ -20,7 +20,7 @@ import socket
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 from urllib.parse import unquote, urlsplit
 
 from .harness.llm import LLMClient, LLMError, NumericGuard
@@ -112,6 +112,11 @@ class _JSONProtocolClient(LLMClient):
         self.client = client
         self.name = getattr(client, "name", "unknown")
         self.runs_remotely = getattr(client, "runs_remotely", True)
+
+    @property
+    def adaptations(self) -> Sequence[str]:
+        """What the wrapped client changed because the provider asked it to."""
+        return getattr(self.client, "adaptations", ()) or ()
 
     def complete(self, system: str, messages: list[dict[str, str]],
                  tools: list[dict[str, Any]] | None = None,

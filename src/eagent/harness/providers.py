@@ -69,7 +69,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
-from .llm import AnthropicMessagesClient, LLMClient, LLMError
+from .llm import (MAX_ADAPTED_ATTEMPTS, AnthropicMessagesClient, LLMClient,
+                  LLMError, adapt_request, new_memo, replay_adaptations)
 
 __all__ = [
     "ProviderSpec",
@@ -293,24 +294,39 @@ class OpenAIChatClient(LLMClient):
             body["reasoning_split"] = True
         if seed is not None:
             body["seed"] = seed
-        request = urllib.request.Request(
-            self.endpoint, data=json.dumps(body).encode("utf-8"), method="POST",
-            headers={"Authorization": f"Bearer {key}",
-                     "content-type": "application/json"})
-        try:
-            with self._opener(request, timeout=self.timeout_s) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        # A 400 is the one status a differently written request could satisfy:
+        # the service says what it wants, adapt_request makes that one change,
+        # and the change is recorded. Any other status is the key, the path or
+        # the service itself, and is raised as it stands.
+        self.adaptations: list[str] = []
+        self._learned = getattr(self, "_learned", None) or new_memo()
+        replay_adaptations(body, self._learned)
+        for attempt in range(1, MAX_ADAPTED_ATTEMPTS + 1):
+            request = urllib.request.Request(
+                self.endpoint, data=json.dumps(body).encode("utf-8"), method="POST",
+                headers={"Authorization": f"Bearer {key}",
+                         "content-type": "application/json"})
             try:
-                detail = exc.read().decode("utf-8", "replace")[:500]
-            except Exception:                                    # noqa: BLE001
-                pass
-            raise LLMError(
-                f"HTTP {exc.code} from {self.provider}: "
-                f"{redact(detail or str(exc.reason))}") from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise LLMError(f"the {self.provider} call failed: {redact(str(exc))}") from exc
+                with self._opener(request, timeout=self.timeout_s) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", "replace")[:500]
+                except Exception:                                # noqa: BLE001
+                    pass
+                change = (adapt_request(body, detail, self._learned)
+                          if exc.code == 400 and attempt < MAX_ADAPTED_ATTEMPTS else "")
+                if not change:
+                    asked = (f" (after it asked for, and was given: "
+                             f"{'; '.join(self.adaptations)})" if self.adaptations else "")
+                    raise LLMError(
+                        f"HTTP {exc.code} from {self.provider}: "
+                        f"{redact(detail or str(exc.reason))}{asked}") from exc
+                self.adaptations.append(change)
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                raise LLMError(f"the {self.provider} call failed: {redact(str(exc))}") from exc
 
         # MiniMax reports failures inside a 200. Checked before the reply is
         # read, so a refusal is not parsed as an empty completion.

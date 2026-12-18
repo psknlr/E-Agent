@@ -276,6 +276,11 @@ class ToolLoop:
         messages: list[dict[str, str]] = [{"role": "user", "content": question}]
         transcript: list[dict[str, Any]] = []
         calls_made = 0
+        # What the provider refused and asked to have changed, over the whole
+        # run. A client records this per call, so it is collected here before
+        # the next call overwrites it: a retry nobody is told about would
+        # break the boundary's contract.
+        adapted: list[str] = []
         stopped = "the model answered without asking for another tool"
         started = time.monotonic()
         answer = ""
@@ -292,6 +297,10 @@ class ToolLoop:
                 stopped = f"the provider call failed: {exc}"
                 transcript.append({"turn": turn_index, "provider_error": str(exc)})
                 break
+            finally:
+                for change in getattr(self.client, "adaptations", ()) or ():
+                    if change not in adapted:
+                        adapted.append(change)
             report = self.guard.inspect(raw)
             turn = _parse(raw)
             entry: dict[str, Any] = {
@@ -361,10 +370,14 @@ class ToolLoop:
             "tool_calls_made": calls_made,
             "stopped_because": stopped,
             "answer": answer,
+            "provider_adaptations": list(adapted),
             "caveat": ("the model read the project's loaders and said this; "
                        "nothing here was measured by the model, nothing was "
                        "written, and a quantity without a citation naming its "
-                       "row is not sourced"),
+                       "row is not sourced"
+                       + ("; the provider refused a request and named what to "
+                          "change, so the agent " + ", then ".join(adapted)
+                          + ", and sent it again" if adapted else "")),
         }
 
 

@@ -427,6 +427,12 @@ select option { background: var(--surface); color: var(--ink-strong); }
 .message.error .message-avatar { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, transparent); }
 .message-heading > span:nth-child(2) { font-size: 10px; font-weight: 700; letter-spacing: .14em; color: var(--muted); }
 .message-heading time { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; color: var(--faint); }
+/* An answer the model wrote without the evidence tools is marked where the eye
+   lands first -- the rail, the avatar and the label -- not only in the caveat
+   underneath it, so it is never mistaken for a reading from the bundle. */
+.message.open-answer { border-left-color: var(--warn); }
+.message.open-answer .message-avatar { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.message.open-answer .message-heading > span:nth-child(2) { color: var(--warn); }
 
 .message-body { font-size: 14px; line-height: 1.68; color: var(--ink); white-space: pre-wrap; word-wrap: break-word; overflow-wrap: anywhere; }
 .message.error .message-body { color: color-mix(in srgb, var(--ink) 55%, var(--danger)); }
@@ -487,7 +493,10 @@ pre {
 }
 .notice-action:hover:not(:disabled) { border-color: var(--signal); }
 .notice-action:disabled { opacity: .5; }
-.composer-actions .run-local { padding: 10px 14px; font-size: 13px; border-radius: 10px; }
+.composer-actions .run-local,
+.composer-actions .ask-open { padding: 10px 14px; font-size: 13px; border-radius: 10px; }
+.composer-actions .ask-open { border-color: color-mix(in srgb, var(--warn) 34%, var(--line)); }
+.composer-actions .ask-open:hover:not(:disabled) { border-color: var(--warn); color: var(--ink-strong); }
 .welcome-note {
   margin-top: 14px; max-width: 50ch; font-size: 12.5px; line-height: 1.55; color: var(--muted);
   padding-left: 12px; border-left: 2px solid var(--signal-dim);

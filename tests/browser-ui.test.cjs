@@ -14,6 +14,12 @@ class Element {
     this.tagName = tag; this.children = []; this.listeners = {}; this.value = "";
     this.hidden = false; this.style = {}; this.dataset = {}; this.textContent = "";
     this.scrollHeight = 50; this.files = [];
+    this.className = "";
+    this.classList = {
+      add: (...names) => { this.className = [...new Set([...String(this.className).split(/\s+/).filter(Boolean), ...names])].join(" "); },
+      remove: (...names) => { this.className = String(this.className).split(/\s+/).filter((name) => name && !names.includes(name)).join(" "); },
+      contains: (name) => String(this.className).split(/\s+/).includes(name),
+    };
   }
   addEventListener(event, fn) { this.listeners[event] = fn; }
   setAttribute(name, value) { this[name] = value; }
@@ -68,6 +74,7 @@ async function harness(options = {}) {
   const requests = [];
   const testCalls = [];
   const localCalls = [];
+  const openCalls = [];
   const backend = "https://test-backend.example";
   const runtime = {
     local: async (args) => {
@@ -81,6 +88,17 @@ async function harness(options = {}) {
       return { verdict: "reachable", endpoint: args.api_url, summary: "The API answered this browser with HTTP 401. Network and CORS are fine.", advice: "Your real key is checked on the first question." };
     },
     prepare: options.prepare || (async () => ({ runtime_ready: true, tools: ["calculate", "inspect_structure"], execution: "browser" })),
+    OPEN_HISTORY_MARK: "[open answer — the model’s own knowledge, not E-Agent evidence]\n",
+    openChat: async (args) => {
+      openCalls.push(args);
+      if (options.openChat) return options.openChat(args);
+      args.onProgress("Asking minimax without the evidence tools…");
+      return { answer: "I would start from a short-chain dehydrogenase scaffold.", completion_verified: true, evidence_backed: false,
+        model_config: { provider: "minimax", model: "MiniMax-M4" },
+        transcript: { execution: "browser-open", evidence_backed: false, tools_offered: [], turns: [], tool_calls_made: 0,
+          citation_guard: "not applied — an open answer quotes no E-Agent evidence, so there is nothing to check it against.",
+          caveat: "This answer is not evidence-backed.", stopped_because: "the model answered in open mode, with no tool offered and no evidence consulted" } };
+    },
     chat: async (args) => {
       browserCalls.push(args);
       if (options.chat) return options.chat(args);
@@ -138,7 +156,8 @@ async function harness(options = {}) {
   const input = (id, value) => { ui(id).value = value; return ui(id).listeners.input?.(event); };
   const chooseMode = async (value) => { ui("execution-mode").value = value; await ui("execution-mode").listeners.change(event); await flush(); };
   const send = async (message) => { input("message", message); await ui("chat-form").listeners.submit(event); };
-  return { ui, storage, exports, browserCalls, testCalls, localCalls, requests, backend, input, chooseMode, send, workers };
+  const askOpen = async (message) => { input("message", message); await ui("ask-open").click(); await flush(); };
+  return { ui, storage, exports, browserCalls, testCalls, localCalls, openCalls, requests, backend, input, chooseMode, send, askOpen, workers };
 }
 
 test("default Browser + API prepares local tools and chats without a backend connection", async () => {
@@ -776,4 +795,109 @@ test("a number cited only to a calculation of itself is shown as not independent
   quiet.input("provider-key", "test-provider-key");
   await quiet.send("Identity?");
   assert.doesNotMatch(withClass(quiet.ui("messages"), "run-notice").map((node) => node.textContent).join("\n"), /independently verified/);
+});
+
+test("Ask without evidence needs the key, uses no tools, and is labelled where the eye lands", async () => {
+  const h = await harness();
+  h.input("message", "Design a carbonyltransferase from the gut microbiota.");
+  assert.equal(h.ui("ask-open").hidden, false);
+  assert.equal(h.ui("ask-open").disabled, true, "an open answer still goes to the selected API, so it still needs the key");
+  h.input("provider-key", "test-provider-key");
+  assert.equal(h.ui("ask-open").disabled, false);
+  await h.askOpen("Design a carbonyltransferase from the gut microbiota.");
+  assert.equal(h.openCalls.length, 1);
+  assert.equal(h.browserCalls.length, 0, "the evidence-mode loop was not used");
+  assert.equal(h.localCalls.length, 0);
+  assert.equal(h.openCalls[0].message, "Design a carbonyltransferase from the gut microbiota.");
+  assert.equal(h.openCalls[0].model_config.api_key, "test-provider-key");
+  assert.equal(h.openCalls[0].compute, undefined, "no compute agents, no structures, no tools of any kind");
+  assert.equal(h.openCalls[0].structures, undefined);
+  assert.equal(h.openCalls[0].onResult, undefined);
+  const shown = visibleText(h.ui("messages"));
+  assert.match(shown, /OPEN ANSWER · NOT EVIDENCE-BACKED/);
+  assert.match(shown, /short-chain dehydrogenase scaffold/);
+  assert.match(shown, /not evidence-backed/);
+  assert.match(shown, /Citation guard: not applied/);
+  assert.equal(withClass(h.ui("messages"), "open-answer").length, 1, "the message itself is marked, not only the text under it");
+  const caveats = descendants(h.ui("messages")).filter((node) => String(node.textContent).startsWith("This answer is not evidence-backed"));
+  assert.equal(caveats.length, 1);
+  assert.equal(caveats[0].className, "run-notice", "the caveat is not dressed as background the way an evidence-backed one is");
+});
+
+test("an open answer enters the conversation marked, so a later sourced request cannot cite it", async () => {
+  const h = await harness();
+  h.input("provider-key", "test-provider-key");
+  await h.askOpen("Design a carbonyltransferase.");
+  await h.send("Now check that against the bundle.");
+  assert.equal(h.browserCalls.length, 1);
+  const history = h.browserCalls[0].history;
+  assert.equal(history.length, 2);
+  assert.equal(history[0].content, "Design a carbonyltransferase.");
+  assert.match(history[1].content, /^\[open answer /, "the assistant turn carries its mark into the next request");
+  assert.match(history[1].content, /not E-Agent evidence/);
+  assert.match(history[1].content, /short-chain dehydrogenase scaffold/);
+});
+
+test("an evidence-backed answer is never marked as open, and keeps its background caveat", async () => {
+  const h = await harness({ chat: async () => ({ answer: "The stored endpoint is 30 s-1.", completion_verified: true, transcript: { turns: [], tool_calls_made: 1, caveat: "The model used a browser port of E-Agent's read-only reference tools." } }) });
+  h.input("provider-key", "test-provider-key");
+  await h.send("What is the stored endpoint?");
+  assert.equal(withClass(h.ui("messages"), "open-answer").length, 0);
+  const shown = visibleText(h.ui("messages"));
+  assert.ok(!/NOT EVIDENCE-BACKED/.test(shown));
+  assert.ok(!/Citation guard: not applied/.test(shown));
+  const caveats = descendants(h.ui("messages")).filter((node) => String(node.textContent).startsWith("The model used a browser port"));
+  assert.equal(caveats[0].className, "run-notice neutral");
+});
+
+test("Ask without evidence is offered only in Browser + API mode and reports its own failures", async () => {
+  const h = await harness();
+  h.input("provider-key", "test-provider-key");
+  h.input("message", "Design it.");
+  assert.equal(h.ui("ask-open").hidden, false);
+  await h.chooseMode("backend");
+  assert.equal(h.ui("ask-open").hidden, true, "the backend has no open mode");
+  await h.chooseMode("browser");
+  assert.equal(h.ui("ask-open").hidden, false);
+
+  const failing = await harness({ openChat: async () => { const error = new Error("HTTP 401 from minimax: login fail"); error.status = 401; throw error; } });
+  failing.input("provider-key", "test-provider-key");
+  await failing.askOpen("Design it.");
+  assert.match(visibleText(failing.ui("messages")), /login fail/);
+  assert.equal(withClass(failing.ui("messages"), "error").length, 1);
+  assert.equal(failing.ui("message").value, "Design it.", "the question comes back for editing");
+  assert.notEqual(failing.ui("status-label").textContent, "Chat ready");
+  assert.equal(failing.ui("ask-open").disabled, false, "and the control recovers");
+});
+
+test("a pending open answer shows Cancel, aborts on cancel, and is dropped on a mode switch", async () => {
+  const h = await harness({ openChat: ({ signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener("abort", () => {
+      const error = new Error("Request cancelled. The API may still finish work already started.");
+      error.data = { transcript: { execution: "browser-open", evidence_backed: false, turns: [], tool_calls_made: 0, citation_guard: "not applied \u2014 nothing to check it against." }, completion_verified: false, evidence_backed: false };
+      reject(error);
+    });
+  }) });
+  h.input("provider-key", "test-provider-key");
+  const pending = h.askOpen("Design it.");
+  assert.equal(h.ui("cancel-request").hidden, false, "an open answer is cancellable like any API request");
+  assert.equal(h.ui("reset-chat").disabled, true, "and the conversation is not reset out from under it");
+  h.ui("cancel-request").click();
+  await pending;
+  assert.equal(h.openCalls[0].signal.aborted, true);
+  const shown = visibleText(h.ui("messages"));
+  assert.match(shown, /Request cancelled/);
+  assert.match(shown, /Citation guard: not applied/, "the cancelled run still says it was never checked");
+  assert.equal(h.ui("status-label").textContent, "Request cancelled");
+  assert.equal(h.ui("cancel-request").hidden, true);
+
+  let resolveOpen;
+  const switched = await harness({ openChat: () => new Promise((resolve) => { resolveOpen = resolve; }) });
+  switched.input("provider-key", "test-provider-key");
+  const running = switched.askOpen("Design it.");
+  await switched.chooseMode("backend");
+  assert.equal(switched.ui("messages").childElementCount, 0);
+  resolveOpen({ answer: "Stale open answer", completion_verified: true, evidence_backed: false, transcript: { turns: [], tool_calls_made: 0 } });
+  await running;
+  assert.equal(switched.ui("messages").childElementCount, 0, "nothing was added to the cleared conversation");
 });

@@ -474,20 +474,185 @@ test("cancellation stops waiting for local asynchronous work before another mode
   assert.equal(requests, 1);
 });
 
-test("request and total wall-clock timeouts abort without retries", async (parent) => {
+test("a silent provider and the total wall clock both abort, without retries", async (parent) => {
   for (const total of [false, true]) {
-    await parent.test(total ? "total wall clock" : "provider request", async () => {
+    await parent.test(total ? "total wall clock" : "provider silence", async () => {
       let requests = 0;
       const { runtime, scheduled } = harness((url, options) => {
         requests++;
         return new Promise((resolve, reject) => options.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
-      }, { timers: (delay) => delay === 180000 ? total ? 10 : 200 : total ? 100 : 10 });
-      await assert.rejects(runtime.chat({ message: "Inspect evidence.", model_config: config() }), total ? /180 s wall-clock/ : /API request timed out/);
+      }, { timers: (delay) => delay === 900000 ? total ? 10 : 200 : total ? 100 : 10 });
+      await assert.rejects(runtime.chat({ message: "Inspect evidence.", model_config: config() }),
+        total ? /900 s wall-clock/ : /stopped sending data for 120 s/);
       assert.equal(requests, 1);
-      assert.ok(scheduled.includes(60000));
-      assert.ok(scheduled.includes(180000));
+      assert.ok(scheduled.includes(120000), "the silence ceiling is armed");
+      assert.ok(scheduled.includes(900000), "and so is the whole-run ceiling");
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Streaming. The reply arrives as it is written, which is what lets the page
+// ask for an answer of any length: a long answer is a long stream of bytes
+// rather than a long silence. These pin that the stream is asked for, that the
+// answer is reassembled exactly, that thinking never reaches the answer, and
+// that every check the non-streaming reply had still applies.
+const sse = (events, { type = "text/event-stream" } = {}) => new Response(
+  events.map((event) => "data: " + (typeof event === "string" ? event : JSON.stringify(event)) + "\n\n").join("") + "data: [DONE]\n\n",
+  { headers: { "Content-Type": type } });
+// The same events, delivered one chunk at a time as a real stream is.
+const sseStream = (events) => new Response(new ReadableStream({
+  async start(controller) {
+    const encoder = new TextEncoder();
+    for (const event of events) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      controller.enqueue(encoder.encode("data: " + (typeof event === "string" ? event : JSON.stringify(event)) + "\n\n"));
+    }
+    controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+    controller.close();
+  },
+}), { headers: { "Content-Type": "text/event-stream" } });
+const chatChunks = (text, { finish = "stop", thinking = "" } = {}) => [
+  ...(thinking ? [{ choices: [{ delta: { reasoning_content: thinking } }] }] : []),
+  ...[...text].map((character) => ({ choices: [{ delta: { content: character } }] })),
+  { choices: [{ delta: {}, finish_reason: finish }] },
+];
+const messageChunks = (text, { stop = "end_turn", thinking = "" } = {}) => [
+  { type: "message_start", message: { id: "msg_test" } },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  ...(thinking ? [{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking } }] : []),
+  ...[...text].map((character) => ({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: character } })),
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: stop } },
+  { type: "message_stop" },
+];
+
+test("every request asks to be streamed, in both wire formats", async (parent) => {
+  for (const [provider, protocol] of [["minimax", "openai_chat"], ["minimax_cn", "openai_chat"], ["openai", "openai_chat"], ["anthropic", "anthropic_messages"]]) {
+    await parent.test(provider, async () => {
+      const answer = JSON.stringify({ reasoning: "Ready to inspect the reference evidence." });
+      const { runtime, calls } = harness(() => sse(protocol === "anthropic_messages" ? messageChunks(answer) : chatChunks(answer)));
+      const result = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider, protocol, ...(protocol === "anthropic_messages" ? { api_url: "https://api.anthropic.com/v1/messages" } : {}) }) });
+      assert.equal(result.completion_verified, true);
+      assert.equal(result.answer, "Ready to inspect the reference evidence.", "the stream was reassembled exactly");
+      assert.equal(sent(calls)[0].stream, true);
+    });
+  }
+});
+
+test("thinking that streams beside the answer never becomes the answer", async (parent) => {
+  const answer = JSON.stringify({ reasoning: "Ready to inspect the reference evidence." });
+  const leak = "PRIVATE CHAIN OF THOUGHT";
+  for (const [provider, protocol, events] of [
+    ["minimax", "openai_chat", chatChunks(answer, { thinking: leak })],
+    ["anthropic", "anthropic_messages", messageChunks(answer, { thinking: leak })],
+  ]) {
+    await parent.test(provider, async () => {
+      const { runtime } = harness(() => sse(events));
+      const result = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider, protocol, ...(protocol === "anthropic_messages" ? { api_url: "https://api.anthropic.com/v1/messages" } : {}) }) });
+      assert.equal(result.answer, "Ready to inspect the reference evidence.");
+      assert.ok(!JSON.stringify(result).includes(leak), "the thinking channel stayed out of the answer and the transcript");
+    });
+  }
+});
+
+test("a truncated stream is reported as truncated, never shown as a whole answer", async (parent) => {
+  for (const [provider, protocol, events] of [
+    ["minimax", "openai_chat", chatChunks('{"reasoning": "Half an ans', { finish: "length" })],
+    ["anthropic", "anthropic_messages", messageChunks('{"reasoning": "Half an ans', { stop: "max_tokens" })],
+  ]) {
+    await parent.test(provider, async () => {
+      const { runtime } = harness(() => sse(events));
+      await assert.rejects(runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider, protocol, ...(protocol === "anthropic_messages" ? { api_url: "https://api.anthropic.com/v1/messages" } : {}) }) }),
+        /output token limit/);
+    });
+  }
+});
+
+test("an error the provider sends inside a 200 stream is surfaced, not parsed as an answer", async (parent) => {
+  for (const [name, events] of [
+    ["an error event", [{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }]],
+    ["a legacy base_resp", [{ base_resp: { status_code: 1008, status_msg: "insufficient balance" } }]],
+  ]) {
+    await parent.test(name, async () => {
+      const { runtime } = harness(() => sse(events));
+      await assert.rejects(runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "minimax" }) }),
+        /provider returned an error/);
+    });
+  }
+});
+
+test("a gateway that will not stream is obeyed: the field is dropped and the reply read whole", async () => {
+  let seen = 0;
+  const { runtime, calls } = harness((url, options) => {
+    seen += 1;
+    const body = JSON.parse(options.body);
+    if (body.stream) return refusal("Unrecognized request argument supplied: stream");
+    return reply({ reasoning: "Ready to inspect the reference evidence." });
+  });
+  const result = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "minimax" }) });
+  assert.equal(result.completion_verified, true, "the question is answered without streaming");
+  const bodies = sent(calls);
+  assert.equal(bodies[0].stream, true);
+  assert.equal(bodies[1].stream, undefined, "the field it refused is gone");
+  assert.match(result.transcript.caveat, /dropped stream/);
+});
+
+test("a reply that ignores the streaming request and answers whole is still read", async () => {
+  // Asking to stream is not the same as being streamed. A service may accept
+  // the field and send one JSON object anyway; that is a valid reply.
+  const { runtime } = harness(() => reply({ reasoning: "Ready to inspect the reference evidence." }));
+  const result = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "minimax" }) });
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+});
+
+test("a stream that ends with nothing in it is a failure, not an empty answer", async () => {
+  const { runtime } = harness(() => sse([]));
+  await assert.rejects(runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "minimax" }) }),
+    /unreadable JSON|no final message content|has no choices/);
+});
+
+test("the page says what is arriving while it arrives", async () => {
+  const answer = JSON.stringify({ reasoning: "Ready to inspect the reference evidence." });
+  const notes = [];
+  // Delivered chunk by chunk, so the page is seen reporting the think before
+  // any answer text exists -- which is the moment that used to look like a hang.
+  const { runtime } = harness(() => sseStream(chatChunks(answer, { thinking: "deliberating" })));
+  await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config({ provider: "minimax" }), onProgress: (text) => notes.push(text) });
+  assert.ok(notes.some((note) => /The model is thinking…/.test(note)), "a long think reads as work, not as a hang: " + JSON.stringify(notes));
+  assert.ok(notes.some((note) => /Receiving the answer from minimax…/.test(note)), "and the answer is reported as it lands");
+});
+
+test("a provider that keeps sending is never ended for being slow", async () => {
+  // The bug this replaces: a fixed ceiling on the whole request ended a
+  // reasoning model that was still answering. The ceiling is on silence now,
+  // so a stream that keeps arriving outlives it however long the answer takes.
+  let armed = [];
+  const { runtime } = harness((url, options) => {
+    if (url === "./reference-data.json") return undefined;
+    const body = new ReadableStream({
+      async start(controller) {
+        const encoder = new TextEncoder();
+        // Twelve chunks, each landing after the silence ceiling would have
+        // fired had it not been restarted by the one before it.
+        for (let i = 0; i < 12; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"word "}}]}\n\n'));
+        }
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"' + JSON.stringify({ reasoning: "Ready to inspect the reference evidence." }).replace(/"/g, '\\"') + '"}}]}\n\n'));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  }, { timers: (delay) => { armed.push(delay); return delay === 120000 ? 3 : delay; } });
+  // Each chunk restarts the ceiling, so the run reaches the provider's own end
+  // rather than being cut off part way.
+  const result = await runtime.chat({ message: "Can you inspect enzyme evidence?", model_config: config() }).catch((error) => error);
+  assert.ok(armed.filter((delay) => delay === 120000).length > 1, "the ceiling was restarted, not set once");
+  assert.ok(!(result instanceof Error) || !/stopped sending data/.test(result.message),
+    "a provider that kept sending was not ended for silence: " + (result.message || ""));
 });
 
 test("CORS, redirects and oversized API responses produce actionable failures, never proxies or retries", async (parent) => {
@@ -751,4 +916,171 @@ test("what one model asked for is remembered, so a conversation pays the refusal
   const bodies = sent(calls);
   assert.equal(bodies.filter((entry) => entry.max_completion_tokens === undefined).length, 1, "only the very first request went without the field this gateway demands");
   assert.equal(result.transcript.provider_adaptations.length, 1, "and it is reported once, not once per turn");
+});
+
+// ---------------------------------------------------------------------------
+// Open mode: the model's own knowledge, labelled as that and nothing else.
+// ---------------------------------------------------------------------------
+
+test("an open answer never opens the bundle, offers no tool and makes one request", async () => {
+  const { runtime, calls } = harness(() => sse(chatChunks("Start from a short-chain dehydrogenase scaffold and vary the catalytic tetrad.")));
+  const result = await runtime.openChat({ message: "Design a carbonyltransferase from the gut microbiota.", model_config: config() });
+  assert.equal(result.completion_verified, true, "the selected API really answered");
+  assert.equal(result.evidence_backed, false, "and the answer says what it does not rest on");
+  assert.match(result.answer, /short-chain dehydrogenase/);
+  assert.equal(calls.filter((entry) => entry.url === "./reference-data.json").length, 0, "the evidence bundle was never fetched");
+  assert.equal(calls.length, 1, "exactly one provider request, with no tool loop");
+  assert.equal(result.transcript.tools_offered.length, 0, "no tool was offered");
+  assert.equal(result.transcript.tool_calls_made, 0);
+  assert.equal(result.transcript.execution, "browser-open");
+  assert.equal(result.transcript.evidence_backed, false);
+  assert.equal(result.transcript.stopped_because, "the model answered in open mode, with no tool offered and no evidence consulted");
+  const body = JSON.parse(calls[0].options.body);
+  assert.equal(body.tools, undefined, "no tool schema was sent");
+  assert.match(body.messages[0].content, /no access to E-Agent/, "the system prompt says it cannot look anything up");
+  assert.match(body.messages[0].content, /Never present anything as E-Agent evidence/);
+  assert.ok(!/Available tool interfaces/.test(body.messages[0].content), "and it carries none of the evidence-mode tool protocol");
+});
+
+test("an open answer is labelled as not evidence-backed in the words a reader sees", async () => {
+  const { runtime } = harness(() => sse(chatChunks("A thiamine-dependent fold is the usual starting point.")));
+  const result = await runtime.openChat({ message: "Where would you start?", model_config: config() });
+  assert.match(result.transcript.caveat, /not evidence-backed/);
+  assert.match(result.transcript.caveat, /reference bundle was never opened/);
+  assert.match(result.transcript.caveat, /no citation or numeric check was run/);
+  assert.match(result.transcript.caveat, /ask again with Send question/, "and it says where a sourced answer comes from");
+  assert.match(result.transcript.citation_guard, /^not applied/);
+  assert.match(result.transcript.citation_guard, /nothing to check it against/);
+});
+
+test("the citation guard refuses an uncited number in evidence mode and does not run in open mode", async () => {
+  const unsourced = "Its kcat is 30 s-1 and its KM is 120 uM.";
+  const evidence = harness(() => reply({ reasoning: unsourced }));
+  await assert.rejects(evidence.runtime.chat({ message: "What is its kcat?", model_config: config() }), /numeric guard refused/);
+  // The same sentence, asked for openly: it is answered, and the answer says in
+  // its own record that nothing checked it. That is the whole trade.
+  const open = harness(() => sse(chatChunks(unsourced)));
+  const result = await open.runtime.openChat({ message: "Roughly what kcat would you expect?", model_config: config() });
+  assert.equal(result.answer, unsourced, "no guard stood between the model and the reader");
+  assert.equal(result.evidence_backed, false);
+  assert.match(result.transcript.citation_guard, /not applied/);
+  assert.equal(result.transcript.turns.length, 0, "and there is no turn record claiming a check happened");
+});
+
+test("open mode cannot run a tool even when the model asks for one in the agent protocol", async () => {
+  const asked = JSON.stringify({ reasoning: "Reading the endpoint.", tool_calls: [{ interface: "activity_endpoint", arguments: { enzyme_id: "Ssal-KRED", substrate_id: "2a" } }] });
+  const { runtime, calls } = harness(() => sse(chatChunks(asked)));
+  const result = await runtime.openChat({ message: "Look up Ssal-KRED on 2a.", model_config: config() });
+  assert.equal(calls.length, 1, "the request was not followed by a tool call or a second turn");
+  assert.equal(result.transcript.tool_calls_made, 0);
+  assert.equal(result.answer, asked, "its text came back as text, not as an executed instruction");
+});
+
+test("an open answer streams in both wire formats and says what is arriving", async (parent) => {
+  for (const protocol of ["openai_chat", "anthropic_messages"]) {
+    await parent.test(protocol, async () => {
+      const chunks = protocol === "anthropic_messages"
+        ? messageChunks("Vary the oxyanion hole first.", { thinking: "weighing scaffolds" })
+        : chatChunks("Vary the oxyanion hole first.", { thinking: "weighing scaffolds" });
+      const progress = [];
+      const { runtime, calls } = harness(() => sseStream(chunks));
+      const result = await runtime.openChat({
+        message: "What would you change first?",
+        model_config: config({ provider: protocol === "anthropic_messages" ? "anthropic" : "minimax", protocol, ...(protocol === "anthropic_messages" ? { api_url: "https://api.anthropic.com/v1/messages" } : {}) }),
+        onProgress: (text) => progress.push(text),
+      });
+      assert.equal(result.answer, "Vary the oxyanion hole first.", "thinking never became the answer");
+      assert.equal(JSON.parse(calls[0].options.body).stream, true, "the request asked to be streamed");
+      assert.ok(progress.some((text) => /without the evidence tools/.test(text)), "the page says this request carries no tools");
+      assert.ok(progress.some((text) => /The model is thinking/.test(text)), "a long think reads as work");
+      assert.ok(progress.some((text) => /Receiving the open answer/.test(text)), "and the answer is counted as it arrives");
+    });
+  }
+});
+
+test("open mode answers when the evidence bundle cannot be fetched at all", async () => {
+  const { runtime } = harness((url) => url === "./reference-data.json"
+    ? new Response("gone", { status: 404 })
+    : sse(chatChunks("Here is how I would approach it.")));
+  const result = await runtime.openChat({ message: "How would you approach it?", model_config: config() });
+  assert.match(result.answer, /how I would approach it/);
+  assert.equal(result.evidence_backed, false);
+});
+
+test("an open answer that fails claims neither a completion nor any evidence", async () => {
+  const { runtime } = harness(() => new Response(JSON.stringify({ error: "login fail" }), { status: 401 }));
+  await assert.rejects(runtime.openChat({ message: "Design it.", model_config: config() }), (error) => {
+    assert.equal(error.status, 401);
+    assert.equal(error.data.completion_verified, false);
+    assert.equal(error.data.evidence_backed, false);
+    assert.equal(error.data.transcript.answer, "");
+    assert.match(error.data.transcript.caveat, /not evidence-backed/);
+    return true;
+  });
+  const empty = harness(() => sse(chatChunks("   ")));
+  await assert.rejects(empty.runtime.openChat({ message: "Design it.", model_config: config() }), /no final message content|no open answer/);
+});
+
+test("an open answer carries the supplied key nowhere, and a short key mangles no prose", async () => {
+  const specialKey = 'fake-quote"slash\\browser-key';
+  const progress = [];
+  const { runtime } = harness(() => sse(chatChunks("Credential echo: " + specialKey)));
+  const result = await runtime.openChat({ message: "Echo " + specialKey, model_config: config({ api_key: specialKey }), onProgress: (text) => progress.push(text) });
+  assert.ok(!JSON.stringify(result).includes(specialKey));
+  assert.match(result.answer, /credential redacted/);
+  assert.ok(progress.every((text) => !text.includes(specialKey)));
+  // A one-character key is not a credential, and searching for it used to turn
+  // every answer into redaction markers mid-word.
+  const short = harness(() => sse(chatChunks("Ketoreductases are the bundled family.")));
+  const plain = await short.runtime.openChat({ message: "Which family?", model_config: config({ api_key: "k" }) });
+  assert.equal(plain.answer, "Ketoreductases are the bundled family.", "ordinary words came back intact");
+});
+
+test("open mode validates its input and cancels, and its wall clock is the runtime's", async (parent) => {
+  await parent.test("input", async () => {
+    const { runtime, calls } = harness(() => sse(chatChunks("unused")));
+    await assert.rejects(runtime.openChat({ message: "   ", model_config: config() }), /nonempty question/);
+    await assert.rejects(runtime.openChat({ message: "x", model_config: config({ api_url: "https://provider.example/v1/chat/completions?key=1" }) }), /query parameters/);
+    await assert.rejects(runtime.openChat({ message: "x", history: [{ role: "user", content: "a" }, { role: "nobody", content: "b" }], model_config: config() }), /bounded user or assistant/);
+    assert.equal(calls.length, 0, "nothing was sent while the request was invalid");
+  });
+  await parent.test("cancellation", async () => {
+    const controller = new AbortController();
+    const { runtime } = harness(() => { controller.abort(); return new Promise(() => {}); });
+    await assert.rejects(runtime.openChat({ message: "Design it.", model_config: config(), signal: controller.signal }), (error) => {
+      assert.match(error.message, /Request cancelled/);
+      assert.equal(error.data.completion_verified, false);
+      assert.equal(error.data.evidence_backed, false);
+      return true;
+    });
+  });
+  await parent.test("wall clock", async () => {
+    const scheduledDelays = [];
+    const { runtime } = harness(() => new Promise(() => {}), { timers: (delay) => (delay >= 900000 ? 10 : delay) });
+    const before = runtime.openChat({ message: "Design it.", model_config: config() });
+    await assert.rejects(before, (error) => {
+      assert.match(error.message, /900 s wall-clock/);
+      assert.equal(error.data.completion_verified, false);
+      return true;
+    });
+    void scheduledDelays;
+  });
+});
+
+test("an open answer is marked inside the conversation a later evidence request sends", async () => {
+  const { runtime, calls } = harness((url) => url === "./reference-data.json"
+    ? new Response(JSON.stringify(bundle), { headers: { "Content-Type": "application/json" } })
+    : reply({ reasoning: "The bundle holds ketoreductases." }));
+  const mark = runtime.OPEN_HISTORY_MARK;
+  assert.match(mark, /open answer/);
+  assert.match(mark, /not E-Agent evidence/);
+  await runtime.chat({
+    message: "Now check that against the bundle.",
+    history: [{ role: "user", content: "Design it." }, { role: "assistant", content: mark + "Its kcat is about 30 s-1." }],
+    model_config: config(),
+  });
+  const body = JSON.parse(calls.find((entry) => entry.url !== "./reference-data.json").options.body);
+  const sentQuestion = body.messages[body.messages.length - 1].content;
+  assert.ok(sentQuestion.includes(mark.trim()), "the marked message went to the model still marked");
+  assert.match(sentQuestion, /nothing in it may be cited or treated as established/, "and the model is told what the mark means");
 });

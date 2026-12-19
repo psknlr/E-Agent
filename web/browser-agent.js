@@ -3,7 +3,17 @@
 // Runs the reference agent locally; credentials go only to the selected API.
 (() => {
   const root = typeof window === "object" ? window : globalThis;
-  const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 180 });
+  // max_wall_seconds bounds a whole run of up to max_turns turns. A reasoning
+  // model can think for minutes on one hard question, so 180 s here used to
+  // end runs that were working; the request is streamed now, so a long wait is
+  // visible and cancellable rather than a frozen spinner, and this is a bound
+  // on a runaway loop rather than on a model that takes its time.
+  const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900 });
+  // How long one provider request may stay SILENT, not how long it may take.
+  // A stalled connection and a thinking model both take a long time; only the
+  // stalled one stops sending bytes, so silence is what is bounded, and the
+  // timer restarts on every byte that arrives.
+  const SILENCE_MS = 120000;
   const MAX_RESPONSE_BYTES = 2097152;
   const MAX_REFERENCE_BYTES = 3145728;
   const MAX_REQUEST_BYTES = 262144;
@@ -29,9 +39,16 @@
     });
   }
 
+  // A credential is only redacted once it is long enough to be one. Without the
+  // length floor a short string typed into the key field -- "a", "test" -- is
+  // searched for in every answer and transcript, and ordinary words come back
+  // mangled ("ketoreductases" -> "[credential redacted]etoreductases"), which
+  // reads as corrupted evidence. The Python side applies the same floor
+  // (harness/providers.py redact()).
+  const REDACTABLE_KEY_LENGTH = 8;
   function redactString(value, key) {
     const variants = new Set();
-    if (typeof key === "string" && key) {
+    if (typeof key === "string" && key.length >= REDACTABLE_KEY_LENGTH) {
       variants.add(key);
       variants.add(encodeURIComponent(key));
       variants.add(encodeURIComponent(key).replace(/%20/g, "+"));
@@ -98,7 +115,10 @@
     return { provider: config.provider, protocol: config.protocol, model: config.model, api_url: config.api_url };
   }
 
-  async function boundedText(response, limit, signal) {
+  // onChunk, when given, is called with every chunk as it arrives: the caller
+  // uses it both to restart the silence timer and to parse a stream as it is
+  // still being written.
+  async function boundedText(response, limit, signal, onChunk) {
     const declared = Number(response.headers?.get("content-length"));
     if (Number.isFinite(declared) && declared > limit) throw new Error("The response exceeded the agent’s size limit.");
     if (!response.body?.getReader) {
@@ -118,6 +138,7 @@
         size += value.byteLength;
         if (size > limit) throw new Error("The response exceeded the agent’s size limit.");
         chunks.push(value);
+        if (typeof onChunk === "function") onChunk(value);
       }
       const joined = new Uint8Array(size);
       let offset = 0;
@@ -129,30 +150,123 @@
     } finally { reader.releaseLock(); }
   }
 
-  async function readRequest(url, options, { signal, timeout = 60000, limit = MAX_RESPONSE_BYTES, reference = false } = {}) {
+  // `timeout` is a ceiling on SILENCE: it is restarted by every chunk that
+  // arrives, so a provider that is still sending keeps its request alive
+  // however long the whole answer takes. `onStream`, when given, receives each
+  // decoded piece of a streamed body.
+  async function readRequest(url, options, { signal, timeout = SILENCE_MS, limit = MAX_RESPONSE_BYTES, reference = false, onStream } = {}) {
     checkSignal(signal);
     const controller = new AbortController();
     let timedOut = false;
     let rejectAbort;
+    let timer;
+    const silent = () => new Error("The model API stopped sending data for " + Math.round(timeout / 1000)
+      + " s and the request was ended; no completion was verified. The answer so far was discarded, so nothing partial is shown as if it were complete.");
     const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
-    const abort = () => { controller.abort(); rejectAbort(timedOut ? new Error("The model API request timed out; no completion was verified.") : signal?.reason instanceof Error && signal.reason.name !== "AbortError" ? signal.reason : cancelled()); };
-    const timer = setTimeout(() => { timedOut = true; abort(); }, timeout);
+    const abort = () => { controller.abort(); rejectAbort(timedOut ? silent() : signal?.reason instanceof Error && signal.reason.name !== "AbortError" ? signal.reason : cancelled()); };
+    const restart = () => { clearTimeout(timer); timer = setTimeout(() => { timedOut = true; abort(); }, timeout); };
+    restart();
     signal?.addEventListener("abort", abort, { once: true });
     try {
       return await Promise.race([abortPromise, (async () => {
         let response;
         try { response = await fetch(url, { ...options, signal: controller.signal, credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer", mode: reference ? "same-origin" : "cors" }); }
         catch (error) {
-          if (controller.signal.aborted) { checkSignal(signal); throw timedOut ? new Error("The model API request timed out; no completion was verified.") : cancelled(); }
+          if (controller.signal.aborted) { checkSignal(signal); throw timedOut ? silent() : cancelled(); }
           throw new Error(reference ? "Could not load the local reference bundle. Reload the page and check its published files." : "The browser could not reach this model API. Its CORS policy, a blocked redirect, network access, or browser restrictions may prevent direct requests. Use a CORS-enabled API URL or choose Backend mode.");
         }
         if (response.redirected || response.status >= 300 && response.status < 400) throw new Error("The API redirected. Enter the final API endpoint URL; credentials were not forwarded.");
-        return { response, text: await boundedText(response, limit, controller.signal) };
+        restart();
+        const decoder = typeof onStream === "function" ? new TextDecoder("utf-8") : null;
+        const text = await boundedText(response, limit, controller.signal, (chunk) => {
+          restart();
+          if (decoder) onStream(decoder.decode(chunk, { stream: true }));
+        });
+        return { response, text };
       })()]);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
     }
+  }
+
+  // ---- Server-sent events -------------------------------------------------
+  // Both wire formats stream the same way -- `data:` lines carrying one JSON
+  // object each -- and differ only in what those objects say. Reading them has
+  // three jobs: keep the answer, keep the thinking apart from the answer, and
+  // notice an error the provider reports in the middle of a 200.
+  function eventStream(protocol, onText) {
+    let pending = "";
+    let answer = "";
+    let thinking = "";
+    let finish = "";
+    let stop = "";
+    let failure = "";
+    let sawEvent = false;
+    const note = () => { if (typeof onText === "function") onText({ answer, thinking }); };
+
+    function read(event) {
+      sawEvent = true;
+      if (object(event.error) || typeof event.error === "string") {
+        failure = typeof event.error === "string" ? event.error : JSON.stringify(event.error);
+        return;
+      }
+      if (object(event.base_resp) && event.base_resp.status_code) { failure = JSON.stringify(event.base_resp); return; }
+      if (protocol === "anthropic_messages") {
+        if (event.type === "content_block_delta" && object(event.delta)) {
+          if (event.delta.type === "text_delta" && typeof event.delta.text === "string") answer += event.delta.text;
+          else if (event.delta.type === "thinking_delta" && typeof event.delta.thinking === "string") thinking += event.delta.thinking;
+        } else if (event.type === "message_delta" && object(event.delta) && typeof event.delta.stop_reason === "string") {
+          stop = event.delta.stop_reason;
+        }
+        return;
+      }
+      const choice = Array.isArray(event.choices) ? event.choices[0] : null;
+      if (!object(choice)) return;
+      if (object(choice.delta)) {
+        if (typeof choice.delta.content === "string") answer += choice.delta.content;
+        // MiniMax documents the thinking channel as reasoning_content; other
+        // gateways spell it reasoning. Neither belongs in the answer.
+        if (typeof choice.delta.reasoning_content === "string") thinking += choice.delta.reasoning_content;
+        else if (typeof choice.delta.reasoning === "string") thinking += choice.delta.reasoning;
+      } else if (object(choice.message) && typeof choice.message.content === "string") {
+        // A gateway that streams whole messages rather than deltas.
+        answer += choice.message.content;
+      }
+      if (typeof choice.finish_reason === "string" && choice.finish_reason) finish = choice.finish_reason;
+    }
+
+    return {
+      push(piece) {
+        pending += piece;
+        let cut;
+        while ((cut = pending.indexOf("\n")) >= 0) {
+          const line = pending.slice(0, cut).replace(/\r$/, "");
+          pending = pending.slice(cut + 1);
+          // Only data lines carry payload. `event:`, `id:`, `retry:`, comments
+          // and the blank line between events are the envelope.
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === "[DONE]") continue;
+          let event;
+          try { event = JSON.parse(data); } catch (_) { continue; }
+          if (object(event)) read(event);
+        }
+        note();
+      },
+      // The accumulated stream, rewritten as the single response body the
+      // non-streaming parser already knows how to check. Streaming changes
+      // when the bytes arrive, not what counts as a valid reply, so the
+      // truncation, error and thinking checks below stay exactly as they were.
+      payload() {
+        if (failure) return { error: failure };
+        if (!sawEvent) return null;
+        return protocol === "anthropic_messages"
+          ? { content: [{ type: "text", text: answer }], stop_reason: stop }
+          : { choices: [{ finish_reason: finish, message: { content: answer } }] };
+      },
+      received() { return { answer: answer.length, thinking: thinking.length }; },
+    };
   }
 
   // `compute` ({ engine, catalog }) adds the compute agents to the registry the
@@ -257,7 +371,10 @@
 
   // An extra this model does not know, named in its own refusal. Only fields
   // this code adds are ever dropped; model and messages are never touched.
-  const DROPPABLE = ["reasoning_split"];
+  // Only fields this page adds may be dropped, never model or messages.
+  // `stream` is among them: a gateway that cannot stream says so in a 400, and
+  // the request is then sent unstreamed rather than failing.
+  const DROPPABLE = ["reasoning_split", "stream"];
   function dropUnknown(body, text) {
     const field = DROPPABLE.find((name) => Object.prototype.hasOwnProperty.call(body, name) && new RegExp("\\b" + name + "\\b", "i").test(text));
     if (!field) return "";
@@ -325,7 +442,7 @@
     return "";
   }
 
-  async function complete(config, system, messages, signal, onAdapt) {
+  async function complete(config, system, messages, signal, onAdapt, onStream) {
     const headers = { "Content-Type": "application/json", Accept: "application/json" };
     const body = { model: config.model, messages: messages.map((item) => ({ role: item.role, content: item.content })) };
     if (config.protocol === "anthropic_messages") {
@@ -335,7 +452,7 @@
       // lower says so in a 400 and adapt() lowers it to the number the model
       // itself stated, which is then remembered for the rest of the
       // conversation.
-      Object.assign(body, { system, max_tokens: OPENING_OUTPUT_LIMIT });
+      Object.assign(body, { system, max_tokens: OPENING_OUTPUT_LIMIT, stream: true });
     } else {
       headers.Authorization = "Bearer " + config.api_key;
       body.messages.unshift({ role: "system", content: system });
@@ -348,16 +465,30 @@
       // an argument this page need not join. A service that insists on a
       // limit says so, and adapt() then supplies one.
       if (isMiniMax(config.provider)) body.reasoning_split = true;
+      body.stream = true;
     }
+    // Streaming is what makes an uncapped answer safe to ask for: the reply
+    // arrives as it is written, so a long answer is a long stream of bytes
+    // rather than a long silence, and the request is no longer ended for being
+    // slow. A service that will not stream says so, and adapt() drops the
+    // field and sends the request again unstreamed.
     const memo = memoFor(config);
     replay(body, memo);
-    let response, text;
+    let response, text, stream;
     const applied = [];
     for (let attempt = 1; ; attempt += 1) {
       const serialized = JSON.stringify(body);
       if (bytes(serialized) > MAX_REQUEST_BYTES) throw new Error("The accumulated agent context exceeded the provider request size limit. Ask a narrower question.");
-      ({ response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized }, { signal }));
+      // The error body of a refusal is ordinary JSON, not an event stream, and
+      // the adaptation path below needs it whole; only a reply that is being
+      // streamed is read as one.
+      stream = body.stream ? eventStream(config.protocol, (seen) => {
+        if (typeof onStream === "function") onStream(seen);
+      }) : null;
+      ({ response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized },
+        { signal, onStream: stream ? (piece) => stream.push(piece) : undefined }));
       if (response.ok) break;
+      stream = null;
       // Only a 400 is a request this provider could accept if it were written
       // the way it asks. A 401, 403, 404 or 5xx is about the key, the path or
       // the provider, and no rewriting of the body can answer it.
@@ -372,8 +503,13 @@
       applied.push(change);
       if (typeof onAdapt === "function") onAdapt(change);
     }
-    let payload;
-    try { payload = JSON.parse(text); } catch (_) { throw new Error("The provider returned unreadable JSON."); }
+    // A service may accept `stream` and answer with one JSON object anyway; in
+    // that case there are no events to have read, and the whole body is the
+    // reply exactly as before.
+    let payload = stream ? stream.payload() : null;
+    if (!payload) {
+      try { payload = JSON.parse(text); } catch (_) { throw new Error("The provider returned unreadable JSON."); }
+    }
     if (!object(payload)) throw new Error("The provider returned an invalid response object.");
     if (payload.error || object(payload.base_resp) && payload.base_resp.status_code) throw new Error("The provider returned an error: " + redactString(JSON.stringify(payload.error || payload.base_resp.status_msg || payload.base_resp), config.api_key).slice(0, 500));
     let content;
@@ -517,6 +653,36 @@
   const COMPUTE_LOCAL_CAVEAT = " Compute agents ran the project’s own Python code on this device (WebAssembly), for exactly the arguments shown, and approved nothing.";
   const COMPUTE_CHAT_CAVEAT = " Compute agents ran the project’s own Python code on the user’s device (WebAssembly); they approved nothing and ran no external program.";
   const CHAT_CAVEAT = "The model used a browser port of E-Agent’s read-only reference tools and the published evidence bundle. No experiment was run and no reference data was changed. Review the evidence and tool trace.";
+  // Open mode: the model answers from its own training, with no tool, no
+  // bundle and no citation check. It exists because a question about an enzyme
+  // the bundle does not hold has only two honest answers -- a refusal, or an
+  // answer that says plainly it is not evidence -- and a refusal is not useful
+  // for designing anything. What keeps it safe is not a promise but the shape
+  // of the run: the bundle is never opened and no tool is offered, so there is
+  // no bundle reading in the answer that could be mistaken for one. The label,
+  // the caveat and the transcript all say so, in those words.
+  const OPEN_CAVEAT = "This answer is not evidence-backed. The model wrote it from its own training: E-Agent’s reference bundle was never opened, no tool was called and no citation or numeric check was run, so every number, sequence, accession, organism and reference in it is unverified here and may be wrong. Nothing in it is a result from E-Agent’s evidence. For anything that has to be sourced, ask again with Send question, which answers only from the bundle and says so when the bundle does not hold the answer.";
+  const GUARD_NOT_APPLIED = "not applied — an open answer quotes no E-Agent evidence, so there is nothing to check it against. The citation and numeric checks run on answers built from the bundle, which this is not.";
+  const openStop = "the model answered in open mode, with no tool offered and no evidence consulted";
+  // Marks an open answer inside the conversation a later request sends, so a
+  // model reading the history cannot take its own unsourced number for an
+  // established one. The page shows the same thing as a label on the message.
+  const OPEN_HISTORY_MARK = "[open answer — the model’s own knowledge, not E-Agent evidence]\n";
+  const OPEN_SYSTEM = [
+    "You are answering in E-Agent’s open mode, outside its evidence tools.",
+    "",
+    "You have no access to E-Agent’s reference bundle, no tool to call and no way to look anything up. Everything you write comes from your own training. Therefore:",
+    "",
+    "- Answer the question directly and in full, as an experienced enzyme engineer would: mechanism, scaffold choice, the residues and the reasoning behind them, what to measure, and what would falsify the design.",
+    "- Never present anything as E-Agent evidence, a bundle record, a workbook result, an assay reading or a citation to this project’s data. You have read none of it.",
+    "- Where you give a number, a sequence, an accession, an organism, a PDB ID or a paper, say in the same sentence how sure you are of it and that it is unverified here. A plausible-looking accession or residue number you are not sure of is worse than naming none at all.",
+    "- Say plainly where you do not know, and say which of your claims would have to be checked against real data before anyone acts on them.",
+    "- Reply in prose. Do not emit JSON, a tool call or the agent protocol.",
+  ].join("\n");
+  // Said the same way in both modes, so a reply never rests on an unexplained retry.
+  const adaptationNote = (changes, tail) => (changes.length
+    ? " The provider refused the first request and named what to change, so the agent " + changes.join(", then ") + "; " + tail
+    : "");
   // A caveat that says compute agents ran must only be shown when one did.
   const computeRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && turn.results.some((result) => result.executor === "browser-wasm"));
   // Likewise a caveat that says a structure was downloaded and drawn.
@@ -562,9 +728,7 @@
     let transcript = { question: "", provider: "", runs_remotely: true, execution: "browser", limits: { ...LIMITS }, tools_offered: [], turns: [], tool_calls_made: 0, stopped_because: "The agent did not complete.", answer: "", caveat: CHAT_CAVEAT, provider_adaptations: [] };
     // A request this provider refused and then accepted is said out loud, with
     // the change it asked for, so a reply never rests on an unexplained retry.
-    const adaptationCaveat = () => (transcript.provider_adaptations.length
-      ? " The provider refused the first request and named what to change, so the agent " + transcript.provider_adaptations.join(", then ") + "; the question and the tools were not changed."
-      : "");
+    const adaptationCaveat = () => adaptationNote(transcript.provider_adaptations, "the question and the tools were not changed.");
     const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat(); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
@@ -583,11 +747,11 @@
     try {
       config = modelConfiguration(model_config);
       message = chatInput(message, history, config);
-      const question = history.length ? "Previous conversation (context only; tool results must still support factual answers):\n" + JSON.stringify(history) + "\nCurrent user message:\n" + message : message;
+      const question = history.length ? "Previous conversation (context only; tool results must still support factual answers, and a message marked " + OPEN_HISTORY_MARK.trim() + " was written with no tool and no evidence, so nothing in it may be cited or treated as established):\n" + JSON.stringify(history) + "\nCurrent user message:\n" + message : message;
       transcript.question = question;
       transcript.provider = config.provider + ":" + config.model;
       checkSignal(signal);
-      timer = setTimeout(() => controller.abort(new Error("The agent’s 180 s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
+      timer = setTimeout(() => controller.abort(new Error("The agent’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
       progress("Reading the published reference bundle…");
       await prepare({ signal: controller.signal });
       const tools = referenceMetadata(referenceBundle, compute, structures).tools;
@@ -602,6 +766,15 @@
           turn = parseTurn(await complete(config, system, messages, controller.signal, (change) => {
             if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
             progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
+          }, ({ answer, thinking }) => {
+            // Said in characters, because that is what has actually arrived;
+            // a token count here would be this page's guess at the provider's
+            // arithmetic. Thinking is reported separately from the answer so a
+            // long pause before any answer text reads as work, not as a hang.
+            if (!answer.length && !thinking.length) return;
+            progress(answer.length
+              ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters"
+              : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
           }));
         } catch (error) {
           transcript.turns.push({ turn: index, provider_error: error.message || String(error) });
@@ -655,5 +828,64 @@
     }
   }
 
-  root.EAgentBrowserRuntime = Object.freeze({ prepare, chat, testConnection, local });
+  // One request, no tools, no bundle, no loop. prepare() is deliberately not
+  // called: open mode needs nothing downloaded, so it still answers when the
+  // evidence bundle cannot be fetched -- and, more to the point, it cannot read
+  // the bundle even when it is there. completion_verified says the selected API
+  // really answered, which is true and is the whole point of the mode for
+  // debugging; evidence_backed says what the answer rests on, and is false.
+  async function openChat({ message, history = [], model_config, signal, onProgress } = {}) {
+    let config;
+    const transcript = { question: "", provider: "", runs_remotely: true, execution: "browser-open", evidence_backed: false,
+      limits: { max_turns: 1, max_wall_seconds: LIMITS.max_wall_seconds }, tools_offered: [], citation_guard: GUARD_NOT_APPLIED,
+      turns: [], tool_calls_made: 0, stopped_because: "The open answer did not complete.", answer: "", caveat: OPEN_CAVEAT, provider_adaptations: [] };
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal?.reason);
+    signal?.addEventListener("abort", abort, { once: true });
+    let timer;
+    const progress = (text) => { if (typeof onProgress === "function") onProgress(redactString(text, config?.api_key)); };
+    const settle = () => { transcript.caveat = OPEN_CAVEAT + adaptationNote(transcript.provider_adaptations, "the question was not changed."); };
+    const failure = (error) => {
+      transcript.answer = "";
+      settle();
+      const clean = redact({ error: error.message || String(error), transcript, completion_verified: false, evidence_backed: false, ...(config ? { model_config: publicMetadata(config) } : {}) }, config?.api_key);
+      const reported = new Error(clean.error);
+      reported.data = clean;
+      if (error.status) reported.status = error.status;
+      return reported;
+    };
+    try {
+      config = modelConfiguration(model_config);
+      message = chatInput(message, history, config);
+      transcript.question = message;
+      transcript.provider = config.provider + ":" + config.model;
+      checkSignal(signal);
+      timer = setTimeout(() => controller.abort(new Error("The open answer’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
+      const messages = [...history.map((entry) => ({ role: entry.role, content: entry.content })), { role: "user", content: message }];
+      progress("Asking " + config.provider + " without the evidence tools…");
+      const answer = (await complete(config, OPEN_SYSTEM, messages, controller.signal, (change) => {
+        if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
+        progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
+      }, ({ answer: seen, thinking }) => {
+        if (!seen.length && !thinking.length) return;
+        progress(seen.length
+          ? "Receiving the open answer from " + config.provider + "… " + seen.length.toLocaleString() + " characters"
+          : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
+      })).trim();
+      checkSignal(controller.signal);
+      if (!answer) { transcript.stopped_because = "The provider returned no open answer."; throw new Error(transcript.stopped_because); }
+      transcript.stopped_because = openStop;
+      transcript.answer = answer;
+      settle();
+      return redact({ answer, transcript, completion_verified: true, evidence_backed: false, model_config: publicMetadata(config) }, config.api_key);
+    } catch (error) {
+      if (transcript.stopped_because === "The open answer did not complete.") transcript.stopped_because = error.message || String(error);
+      throw failure(error);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  root.EAgentBrowserRuntime = Object.freeze({ prepare, chat, openChat, testConnection, local, OPEN_HISTORY_MARK });
 })();

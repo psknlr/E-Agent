@@ -9,19 +9,19 @@
   <meta name="description" content="Chat with E-Agent using your own model API as the controller. The agents run on your device: evidence lookups in JavaScript, scientific computation as the project's own Python on your CPU, enzyme structures drawn and measured in 3D. Every tool call traceable, every missing measurement kept missing.">
   <title>E-Agent · Enzyme research instrument</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b1110'/%3E%3Cpath d='M20 44V20l12 7 12-7v24' fill='none' stroke='%2358d6a0' stroke-width='4.5' stroke-linejoin='round' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='27' r='3.4' fill='%23e7b45a'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./styles.css?v=20261218-api2">
-  <script src="./endpoint.js?v=20261218-api2" defer></script>
-  <script src="./reference-tools.js?v=20261218-api2" defer></script>
-  <script src="./engine-install.js?v=20261218-api2" defer></script>
-  <script src="./engine-client.js?v=20261218-api2" defer></script>
-  <script src="./agents.js?v=20261218-api2" defer></script>
-  <script src="./structure.js?v=20261218-api2" defer></script>
-  <script src="./structure-viewer.js?v=20261218-api2" defer></script>
-  <script src="./structure-agent.js?v=20261218-api2" defer></script>
-  <script src="./browser-agent.js?v=20261218-api2" defer></script>
-  <script src="./compute-ui.js?v=20261218-api2" defer></script>
-  <script src="./visuals.js?v=20261218-api2" defer></script>
-  <script src="./app.js?v=20261218-api2" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=20261219-open1">
+  <script src="./endpoint.js?v=20261219-open1" defer></script>
+  <script src="./reference-tools.js?v=20261219-open1" defer></script>
+  <script src="./engine-install.js?v=20261219-open1" defer></script>
+  <script src="./engine-client.js?v=20261219-open1" defer></script>
+  <script src="./agents.js?v=20261219-open1" defer></script>
+  <script src="./structure.js?v=20261219-open1" defer></script>
+  <script src="./structure-viewer.js?v=20261219-open1" defer></script>
+  <script src="./structure-agent.js?v=20261219-open1" defer></script>
+  <script src="./browser-agent.js?v=20261219-open1" defer></script>
+  <script src="./compute-ui.js?v=20261219-open1" defer></script>
+  <script src="./visuals.js?v=20261219-open1" defer></script>
+  <script src="./app.js?v=20261219-open1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#message">Skip to chat</a>
@@ -241,6 +241,7 @@
               <h1 id="welcome-title">From a reaction<br>to <em>evidence</em>.</h1>
               <p>Your model API is the controller: it reads the question and routes it to agents. The agents run on your device — evidence lookups in JavaScript, scientific computation as the project’s own Python on your CPU — and every call stays on the record.</p>
               <p class="welcome-note">No API key yet, or the API unreachable? <strong>Run in browser</strong> routes a question to the same agents by keyword. No model, and no network unless you ask to see a structure in 3D: that downloads it from the RCSB PDB.</p>
+              <p class="welcome-note">Asking about an enzyme the bundle does not hold? <strong>Ask without evidence</strong> puts the question to your model alone — no tools, no bundle, no citation check. Useful for designing and for testing your API; its answers are marked <em>not evidence-backed</em> and are never mixed into a sourced one.</p>
               <div class="principles">
                 <span><i aria-hidden="true"></i> Uncertainty stays visible</span>
                 <span><i aria-hidden="true"></i> Tool calls stay traceable</span>
@@ -376,6 +377,7 @@
             <span id="composer-compute" class="composer-chip" title="Compute agents run on this device’s CPU as WebAssembly" hidden></span>
             <div class="composer-actions">
               <button id="run-local" class="ghost-button run-local" type="button" disabled title="Look the question up in the bundled evidence and run the calculator here. No model or API key needed.">Run in browser</button>
+              <button id="ask-open" class="ghost-button ask-open" type="button" hidden disabled title="Ask your selected model with no evidence tools and no reference bundle. The answer is the model’s own knowledge, is labelled as not evidence-backed, and is left out of the citation checks.">Ask without evidence</button>
               <button id="cancel-request" class="cancel-button" type="button" hidden>Cancel</button>
               <button id="send-button" class="send-button" type="submit" disabled><span>Send question</span><svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M10 16V4m-5 5 5-5 5 5"/></svg></button>
             </div>

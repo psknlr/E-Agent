@@ -351,6 +351,11 @@ A service that will not accept `stream` says so in a 400; the field is then
 dropped and the request sent again unstreamed, and the change is reported like
 any other adaptation.
 
+A streamed reply may be far larger than a whole one: a model that reasons for
+several minutes writes megabytes of thinking before it writes the answer. The
+page therefore reads a stream up to **16 MiB** and an unstreamed body up to
+2 MiB; a reply past either ceiling is refused by name rather than truncated.
+
 Backend mode is bounded the same way. The Python clients stream too, and
 because `urllib` applies its timeout to each socket read, streaming turns
 their timeout into the same silence bound (`PROVIDER_SILENCE_SECONDS`, 120 s);
@@ -361,6 +366,93 @@ the backend tool loop allows a whole run of 900 s
 > *The model API request timed out; no completion was verified* with an empty
 > answer and no tool calls. A reasoning model answering an open-ended design
 > question exceeds 60 s routinely, so that ceiling ended runs that were working.
+
+## When a reply holds no answer
+
+Some replies finish without a single character of answer: a reasoning model
+spends its whole turn thinking, a gateway closes the connection part-way
+through, or the model answers through the provider's own tool-call channel
+instead of writing the agent's JSON. Earlier versions reported all of these as
+the same sentence — *The provider reply holds no final message content* — which
+says that something is missing and nothing about what arrived. The page now
+reads what the reply carried and says so.
+
+**What is recorded.** Every provider turn in the transcript carries a
+`provider_reply` object, and a failed turn keeps it beside `provider_error`
+(open answers record the same object at the top level of the transcript):
+
+| Field | Meaning |
+| --- | --- |
+| `http_status`, `content_type` | what the service answered with |
+| `streamed`, `elapsed_ms` | whether it was read as a stream, and for how long |
+| `events`, `body_chars` | stream events read, and the characters of body |
+| `answer_chars`, `thinking_chars` | characters of answer and of reasoning, counted separately |
+| `finish_reason`, `end_marker` | how the model said it finished, and whether the `[DONE]` / `message_stop` marker arrived |
+| `tool_calls`, `read_as_tool_calls` | native tool calls the reply carried, and how many were read as the agent's own |
+| `unreadable_events` | stream events that were not JSON, when there were any |
+| `excerpt` | the first (and, for a long reply, last) 400 characters of what arrived, with the key redacted |
+
+For a failed turn the Trace view prints the counts under the provider error —
+*What the reply carried: 3,120 stream events · 41,203 characters of reasoning ·
+0 of answer · no finish reason · no end-of-stream marker · 96.2 s.* — so the
+next report says what the provider sent instead of leaving it to be guessed.
+A request ended for silence, or for exceeding the size ceiling, says the same
+about what had arrived before it was ended.
+
+**What each case now says.**
+
+- **The stream ended before the model finished** — no finish reason and no
+  end-of-stream marker. Nobody ended that reply; the connection was closed on
+  it, usually by a gateway or proxy on a long reasoning turn. The message says
+  how much had arrived and how long it took, and, when the last event was cut
+  in the middle, how many events could not be read as JSON. A body that stops
+  inside a multi-byte character — Chinese reasoning is three bytes a character —
+  is read this way too, rather than failing in the browser's text decoder.
+- **The connection was lost while the reply was arriving** — the browser's
+  network layer failed under the reader. Browsers report that as one bare word
+  (*network error*, *Load failed*) whatever had been read; the page quotes it,
+  says the reply is incomplete and was discarded, and says how many events and
+  characters of reasoning and answer had arrived first. Cancel and the silence
+  timer are still reported as themselves, never as a lost connection.
+- **The model finished with reasoning and no answer** — a finish reason of
+  `stop` and thinking characters but no answer characters. The message reports
+  the reasoning it spent. **Reasoning is never promoted to an answer**: it is
+  the model's working, not a reply the evidence checks ever saw.
+- **An unclosed `<think>` block** — everything after it is reasoning.
+- **The provider's content filter stopped the reply** (`content_filter`).
+- **The stream carried a terminator and nothing else.**
+
+The page does **not** retry an empty reply on its own: the contract for every
+provider client is that nothing is sent again silently, and a second
+multi-minute request is the user's decision. Send the question again, or choose
+a model or a setting that thinks for less time. MiniMax documents M4 as a
+model that always thinks, with a default reasoning effort of `max`, so it is the
+case this matters most for.
+
+**A model that calls a tool the provider's way.** The agent describes its tools
+in the system prompt as `name`, `description` and `parameters` — which is
+exactly how a function definition looks — so a model trained to call functions
+may answer with a native tool call (`finish_reason: "tool_calls"`, an empty
+`content`) instead of the agent's JSON. When a reply carries **no answer text**
+and does carry such a call, the page reads the call as the agent's own tool-call
+turn and runs it through the same registry with the same argument checks:
+
+- text beside a call always wins; a call is read only when there is no answer;
+- an unknown tool is refused by the registry like any other;
+- arguments that are not a JSON object, or a call without a name, stop the run
+  and name the tool — nothing is filled in, and an empty argument string means
+  *no arguments*;
+- the open answer (**Ask without evidence**) offers no tools, so it refuses to
+  run one and says why;
+- the run's notice says the call arrived through the provider's own channel.
+
+Both wire formats are read: OpenAI-style `tool_calls` (streamed in pieces by
+index, or whole in a JSON body) and Anthropic `tool_use` blocks.
+
+**What else the reader does.** It reads the last line of a stream even when the
+service sends no trailing newline; it does not count a closing whole-message
+summary on top of the deltas it repeats; and it reads `content` given as an
+array of typed parts (`thinking` parts are reasoning, not answer).
 
 ## Ask without evidence: a labelled open answer
 

@@ -301,7 +301,12 @@ class ToolLoop:
                                            tools=self.schemas(), temperature=0.0)
             except EAgentError as exc:
                 stopped = f"the provider call failed: {exc}"
-                transcript.append({"turn": turn_index, "provider_error": str(exc)})
+                failed_turn: dict[str, Any] = {"turn": turn_index, "provider_error": str(exc)}
+                # What the failed reply carried, when it got as far as one.
+                seen = getattr(exc, "reply", None) or getattr(self.client, "last_reply", None)
+                if seen:
+                    failed_turn["provider_reply"] = dict(seen)
+                transcript.append(failed_turn)
                 break
             finally:
                 for change in getattr(self.client, "adaptations", ()) or ():
@@ -317,6 +322,9 @@ class ToolLoop:
                           "uncited_quantities": list(report.uncited_quantities),
                           "broken_citations": list(report.broken_citations)},
             }
+            reply = getattr(self.client, "last_reply", None)
+            if reply:
+                entry["provider_reply"] = dict(reply)
             if turn.reasoning:
                 answer = turn.reasoning
             messages.append({"role": "assistant", "content": raw})

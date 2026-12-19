@@ -445,6 +445,40 @@ test("a reach or CORS failure points to Test connection once, and does not repea
   assert.equal(/Run ended/.test(shown), false);
 });
 
+test("a provider error shows what the failed reply carried, so 'no answer' is not left unexplained", async () => {
+  const sentence = "The provider reply holds no final message content: the stream ended before the model finished.";
+  const reply = { http_status: 200, streamed: true, events: 3120, thinking_chars: 41203, answer_chars: 0, finish_reason: "", end_marker: false, tool_calls: 0, elapsed_ms: 96200 };
+  const h = await harness({ chat: async () => {
+    const error = new Error(sentence);
+    error.data = { transcript: { turns: [{ turn: 0, provider_error: sentence, provider_reply: reply }], tool_calls_made: 0, stopped_because: "The provider call failed: " + sentence } };
+    throw error;
+  } });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Anything");
+  const shown = withClass(h.ui("messages"), "run-notice").map((node) => node.textContent).join("\n");
+  assert.match(shown, /Provider error on turn 0: The provider reply holds no final message content/);
+  assert.match(shown, /What the reply carried: 3,120 stream events · 41,203 characters of reasoning · 0 of answer · no finish reason · no end-of-stream marker · 96\.2 s\./);
+  // A finished, whole reply reads differently, and a native tool call is named.
+  const whole = await harness({ chat: async () => {
+    const error = new Error("The provider reply holds no final message content (finish reason stop).");
+    error.data = { transcript: { turns: [{ turn: 0, provider_error: error.message, provider_reply: { streamed: false, thinking_chars: 0, answer_chars: 0, finish_reason: "stop", tool_calls: 2 } }], tool_calls_made: 0, stopped_because: "The provider call failed: " + error.message } };
+    throw error;
+  } });
+  whole.input("provider-key", "test-provider-key");
+  await whole.send("Anything");
+  const second = withClass(whole.ui("messages"), "run-notice").map((node) => node.textContent).join("\n");
+  assert.match(second, /What the reply carried: one JSON body · 0 characters of reasoning · 0 of answer · finish reason stop · 2 tool calls through the provider’s own channel\./);
+  // An error recorded before this existed has no reply to describe, and shows as it did.
+  const old = await harness({ chat: async () => {
+    const error = new Error("Old failure.");
+    error.data = { transcript: { turns: [{ turn: 0, provider_error: "Old failure." }], tool_calls_made: 0, stopped_because: "The provider call failed: Old failure." } };
+    throw error;
+  } });
+  old.input("provider-key", "test-provider-key");
+  await old.send("Anything");
+  assert.equal(/What the reply carried/.test(withClass(old.ui("messages"), "run-notice").map((node) => node.textContent).join("\n")), false);
+});
+
 test("a failure that is not about reaching the API gets no connection hint, and a different stop reason still shows", async () => {
   const h = await harness({ chat: async () => {
     const error = new Error("The provider returned malformed JSON in the agent protocol.");

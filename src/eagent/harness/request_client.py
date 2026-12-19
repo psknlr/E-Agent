@@ -20,7 +20,9 @@ import urllib.request
 
 from .llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT,
                   PROVIDER_SILENCE_SECONDS, LLMClient, LLMError, adapt_request,
-                  new_memo, read_reply, replay_adaptations)
+                  empty_reply_message, excerpt_of, interrupted, native_calls,
+                  openai_message_text, read_reply, reply_facts,
+                  replay_adaptations, new_memo, tool_turn)
 
 PROVIDER_PROTOCOLS = {
     "minimax": "openai_chat", "minimax_cn": "openai_chat", "openai": "openai_chat",
@@ -235,6 +237,9 @@ class RequestModelClient(LLMClient):
     def complete(self, system: str, messages: list[dict[str, str]],
                  tools: list[dict[str, Any]] | None = None,
                  temperature: float = 0.0, seed: int | None = None) -> str:
+        # What the previous call's reply carried is not this call's: a call that
+        # fails before any reply arrives must not be recorded with it.
+        self.last_reply = None
         config = self.config
         try:
             addresses = validate_api_url(config.api_url, allow_local=self.allow_local)
@@ -274,6 +279,8 @@ class RequestModelClient(LLMClient):
         self._learned = getattr(self, "_learned", None) or new_memo()
         replay_adaptations(body, self._learned)
         payload = None
+        raw = b""
+        started = time.monotonic()
         for attempt in range(1, MAX_ADAPTED_ATTEMPTS + 1):
             request = urllib.request.Request(config.api_url, data=json.dumps(body).encode("utf-8"),
                                              method="POST", headers=headers)
@@ -305,7 +312,10 @@ class RequestModelClient(LLMClient):
                                    f"{self._redact(detail)[:500]}{asked}") from exc
                 self.adaptations.append(change)
             except LLMError as exc:
-                raise LLMError(self._redact(exc)) from exc
+                raise LLMError(self._redact(exc), reply=exc.reply) from exc
+            except http.client.HTTPException as exc:
+                raise interrupted(f"The {config.provider} call failed", exc, config.protocol,
+                                  self._redact, started=started) from exc
             except Exception as exc:
                 raise LLMError(f"The {config.provider} call failed: {self._redact(exc)}") from exc
         if not isinstance(payload, dict):
@@ -315,29 +325,40 @@ class RequestModelClient(LLMClient):
             raise LLMError(f"The provider returned an error: {self._redact(base_resp.get('status_msg', ''))}")
         if payload.get("error"):
             raise LLMError(f"The provider returned an error: {self._redact(payload['error'])}")
-        if config.protocol == "anthropic_messages":
-            if payload.get("stop_reason") == "max_tokens":
-                raise LLMError("The provider reply reached its output token limit.")
-            content = payload.get("content")
-            if not isinstance(content, list):
-                raise LLMError("The provider returned no text content blocks.")
-            text = "".join(part["text"] for part in content if isinstance(part, dict)
-                           and part.get("type") == "text" and isinstance(part.get("text"), str))
-        else:
+        # What the reply carried, in counts, kept for the run's transcript; and,
+        # for a reply that cannot be used, beside a bounded excerpt of it.
+        facts = {**reply_facts(payload, config.protocol),
+                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
+        self.last_reply = facts
+        head = "The provider reply holds no final message content"
+        try:
+            if config.protocol == "anthropic_messages":
+                if payload.get("stop_reason") == "max_tokens":
+                    raise LLMError("The provider reply reached its output token limit.")
+                content = payload.get("content")
+                if not isinstance(content, list):
+                    raise LLMError("The provider returned no text content blocks.")
+                text = "".join(part["text"] for part in content if isinstance(part, dict)
+                               and part.get("type") == "text" and isinstance(part.get("text"), str))
+                if not text.strip():
+                    calls = native_calls([part for part in content
+                                          if isinstance(part, dict) and part.get("type") == "tool_use"])
+                    if not calls:
+                        raise LLMError(empty_reply_message(head, facts))
+                    turn = tool_turn(calls)
+                    facts["read_as_tool_calls"] = len(calls)
+                    return turn
+                return text
             choices = payload.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise LLMError("The provider reply has no choices.")
             if choices[0].get("finish_reason") == "length":
                 raise LLMError("The provider reply reached its output token limit.")
             message = choices[0].get("message")
-            text = message.get("content") if isinstance(message, dict) else None
-            if isinstance(text, list):
-                text = "".join(part["text"] for part in text if isinstance(part, dict)
-                               and isinstance(part.get("text"), str))
-            if config.provider in MINIMAX_PROVIDERS and isinstance(text, str):
-                text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-                if "<think>" in text:
-                    raise LLMError("The MiniMax reply holds no final message content.")
-        if not isinstance(text, str) or not text.strip():
-            raise LLMError("The provider reply holds no final message content.")
-        return text
+            return openai_message_text(
+                message if isinstance(message, dict) else {}, facts, head=head,
+                final_head=head, minimax=config.provider in MINIMAX_PROVIDERS)
+        except LLMError as exc:
+            text_seen = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            exc.reply = {**facts, **({"excerpt": excerpt_of(text_seen, self._redact)} if raw else {})}
+            raise

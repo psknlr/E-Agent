@@ -640,6 +640,23 @@
     try { return JSON.stringify(value, null, 2); } catch (_) { return "Transcript could not be serialized."; }
   }
 
+  // What a provider's reply carried, in the counts the runtime recorded. It sits
+  // beside a provider error because "no answer" means one thing after forty
+  // thousand characters of reasoning and a closed connection, and another
+  // after a finished reply that said nothing.
+  function replyFacts(reply) {
+    if (!reply || typeof reply !== "object") return "";
+    const count = (value) => Number.isFinite(value) ? Number(value).toLocaleString("en-US") : "?";
+    const facts = [reply.streamed ? count(reply.events) + " stream events" : "one JSON body"];
+    if (Number.isFinite(reply.thinking_chars)) facts.push(count(reply.thinking_chars) + " characters of reasoning");
+    if (Number.isFinite(reply.answer_chars)) facts.push(count(reply.answer_chars) + " of answer");
+    facts.push(reply.finish_reason ? "finish reason " + reply.finish_reason : "no finish reason");
+    if (reply.streamed) facts.push(reply.end_marker ? "end-of-stream marker received" : "no end-of-stream marker");
+    if (reply.tool_calls) facts.push(count(reply.tool_calls) + " tool call" + (reply.tool_calls === 1 ? "" : "s") + " through the provider’s own channel");
+    if (Number.isFinite(reply.elapsed_ms)) facts.push((reply.elapsed_ms / 1000).toFixed(1) + " s");
+    return "What the reply carried: " + facts.join(" · ") + ".";
+  }
+
   function addDetail(container, title, value, open = false) {
     if (value === undefined || value === null || value === "") return;
     const details = make("details");
@@ -660,7 +677,7 @@
     const failed = results.filter((result) => result.ok === false).length;
     const notices = [];
     for (const turn of turns) {
-      if (turn.provider_error) notices.push("Provider error on turn " + turn.turn + ": " + (typeof turn.provider_error === "string" ? turn.provider_error : safeJson(turn.provider_error)));
+      if (turn.provider_error) notices.push("Provider error on turn " + turn.turn + ": " + (typeof turn.provider_error === "string" ? turn.provider_error : safeJson(turn.provider_error)) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) : ""));
       const guard = turn.guard;
       if (guard && (guard.clean === false || guard.refused)) {
         notices.push("Citation guard on turn " + turn.turn + ": " + (guard.summary || "The answer contained quantities or citations that could not be verified."));

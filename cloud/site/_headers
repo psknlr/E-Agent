@@ -1,0 +1,8 @@
+# The headers of the files Cloudflare serves without the site's Worker (wrangler.toml: run_worker_first); the Worker sets the
+# same on the page (src/index.js).  deploy.sh appends this file to the _headers that scripts/export_site.py wrote into the
+# exported site (the content types of the compute engine's loader files); wrangler reads it from there and does not publish it.
+/*
+  Strict-Transport-Security: max-age=86400
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: SAMEORIGIN
+  Referrer-Policy: strict-origin-when-cross-origin

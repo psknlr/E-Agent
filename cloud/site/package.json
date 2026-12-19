@@ -1,0 +1,12 @@
+{
+  "name": "eagent-site",
+  "private": true,
+  "type": "module",
+  "description": "E-Agent: the Worker serving https://enzyme.impf.ai, the exported site (see ../../docs/DEPLOY_ENZYME_IMPF.md)",
+  "scripts": {
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.153.0"
+  }
+}

@@ -872,9 +872,13 @@ compute engine (about 20 MB; build it first with `python scripts/build_engine.py
 or pass `--without-engine`). To lead a domain to the existing site instead of
 hosting a copy, `python scripts/export_site.py --redirect-to
 https://psknlr.github.io/E-Agent/ --out dist/redirect` writes only the redirect.
-The exact per-host and DNS steps are in
-[`DEPLOY_ENZYME_IMPF.md`](DEPLOY_ENZYME_IMPF.md). Browser + API mode needs no
-backend; provider CORS still applies from the new origin.
+For `enzyme.impf.ai` the repository can also deploy itself: a Cloudflare Worker
+(`cloud/site`) carries the exported site and `.github/workflows/enzyme.yml`
+deploys it on every push to `main`, then checks the live address against the
+export (`scripts/check_live_site.py`). The exact steps for each way, including
+the two repository secrets that one needs and the per-host DNS steps for the
+others, are in [`DEPLOY_ENZYME_IMPF.md`](DEPLOY_ENZYME_IMPF.md). Browser + API mode
+needs no backend; provider CORS still applies from the new origin.
 
 ## Status comes from the active runtime
 

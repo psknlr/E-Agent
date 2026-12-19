@@ -2785,6 +2785,11 @@ def model_providers(probe: bool, allow_network: bool) -> None:
                    "the provider.")
 @click.option("--max-turns", default=6, show_default=True, type=int)
 @click.option("--max-calls", default=20, show_default=True, type=int)
+@click.option("--reasoning-effort", "reasoning_effort", default=None,
+              help="MiniMax only: how long the model thinks before it answers -- "
+                   "low, medium, high, xhigh or max. Thinking cannot be turned "
+                   "off, so low is the shortest. Left out, nothing is sent and "
+                   "the model thinks at its own default (max for MiniMax-M4).")
 @click.option("--strict-citations/--lenient-citations", default=False,
               help="Refuse the model's answer when a quantity in it carries no "
                    "citation naming the row. Off by default because this "
@@ -2792,8 +2797,8 @@ def model_providers(probe: bool, allow_network: bool) -> None:
 @click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
               help="Write the full transcript as JSON.")
 def model_ask(question: str, provider: str, model_id: str, allow_network: bool,
-              max_turns: int, max_calls: int, strict_citations: bool,
-              out_path: Path | None) -> None:
+              max_turns: int, max_calls: int, reasoning_effort: str | None,
+              strict_citations: bool, out_path: Path | None) -> None:
     """Ask a model a question about the reference set, through read-only tools.
 
     Everything the model is shown and everything it asked for is recorded. The
@@ -2816,7 +2821,9 @@ def model_ask(question: str, provider: str, model_id: str, allow_network: bool,
                         "machine",
             exit_code=EXIT_BLOCKED)
     try:
-        client = build_client(provider, model_id)
+        client = build_client(provider, model_id,
+                              **({"reasoning_effort": reasoning_effort}
+                                 if reasoning_effort else {}))
     except ProviderNotConfiguredError as exc:
         raise Refusal(str(exc), next_action=f"export {exc.api_key_env}=...",
                       exit_code=EXIT_UNRESOLVED) from exc
@@ -2840,6 +2847,8 @@ def model_ask(question: str, provider: str, model_id: str, allow_network: bool,
     out.line(transcript["answer"] or "(the model gave no answer)")
     out.heading("provenance")
     out.kv("  provider", transcript["provider"], width=22)
+    if transcript.get("reasoning_effort"):
+        out.kv("  reasoning effort", transcript["reasoning_effort"], width=22)
     out.kv("  tool calls", transcript["tool_calls_made"], width=22)
     out.kv("  stopped because", transcript["stopped_because"], width=22)
     out.line(f"    {transcript['caveat']}")

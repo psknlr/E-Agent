@@ -370,9 +370,14 @@ class ToolLoop:
         else:
             stopped = f"the turn limit of {self.limits.max_turns} was reached"
 
+        # The depth the model was asked to think at is part of what answered, as
+        # the model is. Named only when one was chosen, so a run at the
+        # provider's own default reads as it always did.
+        effort = getattr(self.client, "reasoning_effort", "") or ""
         return {
             "question": question,
             "provider": getattr(self.client, "name", "unknown"),
+            **({"reasoning_effort": effort} if effort else {}),
             "runs_remotely": getattr(self.client, "runs_remotely", True),
             "limits": {"max_turns": self.limits.max_turns,
                        "max_calls_per_turn": self.limits.max_calls_per_turn,

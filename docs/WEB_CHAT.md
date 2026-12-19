@@ -338,7 +338,9 @@ So the page bounds **silence, not duration**:
   chunk that arrives, so a model that keeps writing is never ended for being
   slow. The notice says exactly that: *The model API stopped sending data for
   120 s and the request was ended; no completion was verified.* Whatever had
-  arrived is discarded rather than shown as if it were a complete answer.
+  arrived is discarded rather than shown as if it were a complete answer. For a
+  MiniMax model whose thinking can be shortened, the notice ends with a sentence
+  naming [Reasoning effort](#reasoning-effort-for-minimax-models).
 - **900 s for a whole run** of up to six turns. This is a bound on a runaway
   loop, not on a model that takes its time.
 
@@ -366,6 +368,67 @@ the backend tool loop allows a whole run of 900 s
 > *The model API request timed out; no completion was verified* with an empty
 > answer and no tool calls. A reasoning model answering an open-ended design
 > question exceeds 60 s routinely, so that ceiling ended runs that were working.
+
+## Reasoning effort for MiniMax models
+
+MiniMax's models decide for themselves how long to think before they answer, and
+on their default they think the longest. **Reasoning effort** under Model
+settings lets you ask for less. It appears for **MiniMax · Global** and
+**MiniMax · China** and for no other provider, and has six choices:
+
+| Choice | What is sent |
+| --- | --- |
+| Provider default | nothing — the model thinks at its own default, `max` for MiniMax-M4 |
+| Low · Medium · High · Extra high · Max | `reasoning_effort` with `low`, `medium`, `high`, `xhigh` or `max` |
+
+Thinking cannot be turned off on these models, so there is no *off* choice and
+**Low** is the shortest. A lower level answers sooner, which is the way
+through when a request goes quiet for 120 s and is ended
+([above](#how-long-a-request-may-take)): the notice then ends with one sentence
+that names this setting, the level now in force and where to change it, for the
+models MiniMax documents it for (`MiniMax-M4`, `MiniMax-M4-Highspeed`,
+`MiniMax-M3.1-Flash`) and not once the level is already **Low**. The same
+sentence closes a reply that stopped on a long think (*the stream ended before
+the model finished*, *finished without writing an answer*, *never closed its
+`<think>` block*). Send the question again at a lower level; the setting is
+yours, so nothing changes it for you.
+
+- **A level is not a different model.** Changing it keeps the conversation, and
+  asks the next reply to verify the setting again. Changing the model, the URL
+  or the format still starts a new conversation.
+- **The two MiniMax hosts are one API**, so a level chosen for one carries to
+  the other. Switching to any other provider, or changing the run mode, starts
+  again from Provider default, and a level never travels with a provider that
+  has none.
+- **A model MiniMax does not document it for** (say, `MiniMax-M3` or a name you
+  typed) still gets what you chose — the page does not take a choice away — and
+  says under the field that the setting may be ignored or refused. A refusal is
+  reported in the trace like any other adaptation: a gateway that does not know
+  the field has it dropped and the run says so, and a refusal about the value
+  itself is shown as it stands. A dropped level is not remembered, so the next
+  run asks again and says again.
+- **It is recorded.** The reply's model line reads *minimax · MiniMax-M4 ·
+  effort low*, and the downloaded transcript carries `reasoning_effort` beside
+  `provider`; with Provider default neither appears. It is not a secret and is
+  part of what answered.
+- **Templates** save and export it as `reasoning_effort` only when you chose
+  one, and stay version 2, so a template that sets none reads exactly as before
+  and an older copy of the page can still import it. Import refuses a level the
+  page does not offer, and a level for a provider that has none.
+- **Python backend.** The level goes in the request's `model_config`, but only
+  once the backend says it takes one: `/api/health` lists
+  `reasoning_effort_levels`, and a backend that predates the setting would
+  refuse a field it does not know. Until then the field is disabled, with the
+  reason beside it, and nothing is sent. The backend's own default model takes
+  its level from `EAGENT_REASONING_EFFORT`, and the command line from
+  `model ask --reasoning-effort`.
+
+Documented from MiniMax's model-comparison and text-generation guides, read on
+2026-12-19. No request carrying the setting has been made to the real service
+from this project's environment, so what is verified here is that the field is
+sent as documented, only when chosen, and that each refusal is handled as
+described; that a lower level resolves a particular silence is MiniMax's
+documented behaviour, not something observed here.
 
 ## When a reply holds no answer
 
@@ -425,9 +488,10 @@ about what had arrived before it was ended.
 The page does **not** retry an empty reply on its own: the contract for every
 provider client is that nothing is sent again silently, and a second
 multi-minute request is the user's decision. Send the question again, or choose
-a model or a setting that thinks for less time. MiniMax documents M4 as a
-model that always thinks, with a default reasoning effort of `max`, so it is the
-case this matters most for.
+a model or a setting that thinks for less time. For MiniMax that setting is
+[Reasoning effort](#reasoning-effort-for-minimax-models): MiniMax documents M4
+as a model that always thinks, with a default reasoning effort of `max`, so it
+is the case this matters most for.
 
 **A model that calls a tool the provider's way.** The agent describes its tools
 in the system prompt as `name`, `description` and `parameters` — which is
@@ -650,7 +714,9 @@ backend running on your own computer can also call a loopback local API.
 
 **Reusable templates** can be saved in your browser, exported as JSON, and
 imported later. They contain the execution mode, provider, API format, model name
-and API URL. Version-one templates remain importable in Python backend mode.
+and API URL, and, for MiniMax, the reasoning effort if you chose one
+([above](#reasoning-effort-for-minimax-models)). Version-one templates remain
+importable in Python backend mode.
 API keys and backend tokens are excluded; enter the API key again after loading
 a template or reloading the page. Imported files containing secret fields are
 rejected.
@@ -709,6 +775,14 @@ backend. Set `EAGENT_PROVIDER`, `EAGENT_MODEL`, and the matching environment
 variable (`MINIMAX_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`); provider
 base URL overrides are described in [MODELS.md](MODELS.md). Request settings
 never replace these server defaults or borrow their keys.
+
+For a MiniMax server default, `EAGENT_REASONING_EFFORT` (`low`, `medium`,
+`high`, `xhigh` or `max`) sets how long the model thinks; left out, nothing is
+sent and the model thinks at its own default
+([above](#reasoning-effort-for-minimax-models)). A value outside the five, or a
+level for a provider that is not MiniMax, is reported by `/api/health` as the
+reason the server's own model is not ready, and does not affect a chat that
+brings its own model settings.
 
 ## Host it on your own domain
 

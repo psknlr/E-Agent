@@ -156,6 +156,68 @@ a bound on a runaway loop rather than on a model that takes its time. The
 browser port uses the same two numbers for the same reasons
 ([`WEB_CHAT.md`](WEB_CHAT.md#how-long-a-request-may-take)).
 
+### How long a model thinks
+
+MiniMax's chat completions take one setting for how long a model reasons before
+it answers: `reasoning_effort`, one of `low`, `medium`, `high`, `xhigh` and
+`max`. MiniMax documents it for `MiniMax-M4`, `MiniMax-M4-Highspeed` and
+`MiniMax-M3.1-Flash`; `MiniMax-M3` has no depth tuning. Left out, the model
+thinks at `max`, the slowest level, and a model that thinks for longer than
+`PROVIDER_SILENCE_SECONDS` without sending a byte is ended with no answer, so
+the default is the level most likely to meet that limit. The levels, the default
+and the three model names were read from MiniMax's model-comparison and
+text-generation guides on 2026-12-19 and are kept in one place per language
+(`REASONING_EFFORTS`, `EFFORT_DEFAULT`, `EFFORT_MODELS` in `harness/llm.py`;
+the same three constants in `web/browser-agent.js`).
+
+- **Where it is set.** The *Reasoning effort* field under Model settings
+  ([`WEB_CHAT.md`](WEB_CHAT.md#reasoning-effort-for-minimax-models)); for the
+  server's own default model, `EAGENT_REASONING_EFFORT`; for `model ask`,
+  `--reasoning-effort`; in a chat request, the `reasoning_effort` key of
+  `model_config`, the one field a payload may carry beyond the five it requires.
+  Empty or absent is the provider's own default, and nothing is sent.
+- **What is never sent.** `none` is not a level, and `thinking: {"type":
+  "disabled"}` is never sent: MiniMax answers both with a 400 (*model
+  "MiniMax-M4" requires adaptive thinking*), because thinking cannot be turned
+  off on these models. The shortest think is `low`.
+- **Who may have one.** Only a MiniMax provider. Any other provider is refused
+  *before* a request (`LLMError` from `build_client`, `ValueError` from
+  `RequestModelConfig.from_payload` and the client constructors), as is a level
+  outside the five, and the usage error is said before a missing key is. The
+  provider decides, not the model name: a MiniMax model behind another provider
+  does not get a field that provider was never documented to take, and a model
+  MiniMax does not list still gets the setting if one was asked for.
+- **A gateway that does not know the field.** A 400 that names
+  `reasoning_effort` has it dropped, and the change is reported in
+  `adaptations` and the caveat like any other (*dropped reasoning_effort, which
+  this model does not accept (it thinks at its own default depth)*). Unlike
+  every other drop, **it is not remembered**: the setting still says what it
+  said, so each run made without it has to say so itself. A 400 that is about
+  the *value* — *must be one of …*, *invalid value*, *supported values are …* —
+  is the model saying which levels it takes, not that it takes none, so it is
+  raised as it stands; taking away a choice the user made, to get an answer
+  they did not ask for, is the silent adjustment this project does not make.
+- **What is said when it was too long.** A request ended for silence, and an
+  empty reply with the shape of a long think (a stream closed on it, a finish
+  on reasoning alone, a `<think>` block never closed), end with one sentence
+  naming the setting, the level now in force and where to change it — for the
+  three documented models, and not once the level is already `low`. For any
+  other model or provider the generic advice stands. The sentence names the
+  setting; it does not promise that a lower level will answer.
+- **What is recorded.** `reasoning_effort` in the run's transcript, right after
+  `provider`, and in a reply's `model_config` — only when one was chosen, so a
+  run at the provider's default reads as it always did. A backend says it takes
+  the setting before a page sends it (`reasoning_effort_levels` in
+  `/api/health`), because a backend that predates it refuses a `model_config`
+  with a field it does not know.
+
+*Not observed.* This project's environment holds no MiniMax key, so no request
+carrying the setting has been made to the real service. That a lower level
+shortens a particular think is MiniMax's documented behaviour; what was
+verified here is that the field is sent exactly as documented, only when
+chosen, and that every refusal path above behaves as described against a
+faithful mock.
+
 ### When a reply holds no answer
 
 A reply can finish without a character of answer: the model spent its turn on
@@ -287,6 +349,24 @@ U+2028、U+2029、NEL、FF、FS 处断行，把一个合法事件切成两半。
 连接在回复途中被掐断时，`http.client` 抛出的 `IncompleteRead` 不是 `OSError`，过去会从三个客户端里原样漏出去；
 现在统一变成 `LLMError`：“连接在回复仍在到达时关闭”，并给出此前已收到的事件数与字符数（异常本身保留了已读字节）和原文摘录。
 流在多字节字符中间被截断时按“被截断的流”处理，不再因 UTF-8 解码失败而报错；不是流的响应体仍按严格 UTF-8 读取。
+
+**思考时长（推理强度）**：MiniMax 的 chat completions 用一个参数 `reasoning_effort` 控制模型回答前思考多久，
+取值 `low`、`medium`、`high`、`xhigh`、`max`；文档列出的适用模型是 `MiniMax-M4`、`MiniMax-M4-Highspeed`、
+`MiniMax-M3.1-Flash`（`MiniMax-M3` 不支持深度调节）。不传时默认 `max`，也就是最慢的一档；而静默超过
+`PROVIDER_SILENCE_SECONDS`（120 秒）的请求会被结束，所以默认档位正是最容易撞上这个上限的档位。
+设置位置：网页 Model settings 里的 Reasoning effort（仅 MiniMax 国际站 / 中国站显示）、服务端环境变量
+`EAGENT_REASONING_EFFORT`、命令行 `model ask --reasoning-effort`、聊天请求 `model_config` 里的
+`reasoning_effort`；留空就是“提供方默认”，什么都不发送。**不提供 `none`，也从不发送 `thinking: disabled`**：
+MiniMax 对两者都返回 400（这些模型的思考无法关闭），所以最短的一档是 `low`。只有 MiniMax 有这个设置：其他提供方
+带了等级，会在发请求之前被拒绝，与模型名无关。网关若不认识该字段，会在 400 点名时把它去掉，并记录为
+“dropped reasoning_effort……”；它**不会被记住**——页面上的设置没变，所以每次运行都得自己说明这次没带上。
+如果 400 说的是**取值**（“must be one of…”、“invalid value”），那是模型在告诉你它接受哪些等级，于是原样报错，
+不会替用户把选择悄悄拿掉。请求因静默被结束、或回复呈现“想得太久”的形态（流被切断、只有推理、`<think>` 未闭合）时，
+错误信息末尾会点名这个设置、当前档位和修改位置——只对文档列出的三个模型、且当前不是 `low` 时才说，其他情况沿用通用建议，
+并且只是点名，不承诺降档就一定有答案。选择的等级写入记录的 `reasoning_effort`（紧跟 `provider`）和回复的
+`model_config`；没选就一概不出现。后端先在 `/api/health` 的 `reasoning_effort_levels` 里声明自己接受该设置，页面才会发送。
+**未验证**：本环境没有 MiniMax 密钥，没有向真实服务发过带这个设置的请求；“降低等级能缩短某次思考”是 MiniMax 文档所述的行为，
+不是这里观察到的。这里验证的是：字段按文档发送、只在选择后发送，以及上面每条拒绝路径对忠实的模拟服务表现一致。
 
 **已确认与未确认**：三个提供方的路由都真实存在——各自返回了自己的结构化认证错误（2026-10-09 实测），
 所以主机、路径和请求解析是真的 API。但**没有任何一个请求体被验证过**：本环境里没有任何提供方密钥，

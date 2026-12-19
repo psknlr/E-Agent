@@ -19,6 +19,7 @@
     progressLabel: byId("progress-label"), apiResolved: byId("api-url-resolved"),
     testBox: byId("connection-test-box"), testButton: byId("test-connection"), testResult: byId("connection-test"),
     runLocal: byId("run-local"), askOpen: byId("ask-open"),
+    effort: byId("reasoning-effort"), effortField: byId("reasoning-effort-field"), effortNote: byId("reasoning-effort-note"),
     structureForm: byId("structure-open"), structureId: byId("structure-id"), structureFile: byId("structure-file"),
     structureFileButton: byId("structure-file-button"), structureDownloads: byId("structure-downloads"), structureError: byId("structure-error"),
     structurePicks: byId("structure-picks"), structurePanel: byId("structures-panel"),
@@ -135,6 +136,23 @@
     return resolveEndpoint(url.href, protocol);
   }
 
+  // Reasoning effort is a MiniMax setting: the other providers have none here,
+  // so the field is not shown for them and its value is never sent for them.
+  const isMiniMaxProvider = (provider) => provider === "minimax" || provider === "minimax_cn";
+  // The levels this page offers are the options of its own select, so what can
+  // be chosen, saved and imported is exactly what the select can show.
+  const effortLevels = () => Array.from(ui.effort.options || [], (option) => option.value).filter(Boolean);
+  // What the runtime says about the setting; absent only if its script did not load.
+  const effortRuntime = () => window.EAgentBrowserRuntime?.reasoningEffort;
+  // Browser mode always has the setting: the runtime is this page's own. A
+  // backend has it only if it reports the levels it takes, because a backend
+  // that predates the setting refuses a model_config carrying a field it does
+  // not know.
+  const effortSupported = () => state.execution === "browser" || Array.isArray(state.health?.reasoning_effort_levels);
+  // What will be sent: nothing unless a level was chosen for a MiniMax model
+  // in a place that can take it.
+  const effortChoice = () => (isMiniMaxProvider(ui.provider.value) && effortSupported() ? ui.effort.value : "");
+
   function publicProfile() {
     const provider = ui.provider.value;
     if (!Object.hasOwn(presets, provider)) throw new Error("Choose a supported provider preset.");
@@ -146,7 +164,9 @@
     }
     const model = ui.model.value.trim();
     if (!model || model.length > 200 || /[\x00-\x1f\x7f]/.test(model)) throw new Error("Enter your exact model name in Model settings (up to 200 characters).");
-    return { provider, protocol, model, api_url: validateApiUrl(ui.apiUrl.value, protocol) };
+    const effort = effortChoice();
+    if (effort && !effortLevels().includes(effort)) throw new Error("Choose a reasoning effort from the list in Model settings.");
+    return { provider, protocol, model, api_url: validateApiUrl(ui.apiUrl.value, protocol), ...(effort ? { reasoning_effort: effort } : {}) };
   }
 
   function modelConfig() {
@@ -170,18 +190,39 @@
     return "";
   }
 
+  // The level in force, beside the model it applies to, so a setting that was
+  // chosen is visible without opening the panel.
+  const effortTag = (level) => (typeof level === "string" && level ? "effort " + level : "");
+
   function refreshConfigurationStatus() {
     if (!state.health || state.busy || state.connecting) { syncComposer(); return; }
     const issue = configurationIssue();
     const manual = ui.provider.value !== "server_default";
     ui.meta.hidden = false;
-    ui.meta.textContent = manual ? [ui.provider.options[ui.provider.selectedIndex].text, ui.model.value.trim()].filter(Boolean).join(" · ") : [state.health.provider, state.health.model].filter(Boolean).join(" · ");
+    ui.meta.textContent = manual ? [ui.provider.options[ui.provider.selectedIndex].text, ui.model.value.trim(), effortTag(effortChoice())].filter(Boolean).join(" · ") : [state.health.provider, state.health.model].filter(Boolean).join(" · ");
     if (issue) status(state.execution === "browser" ? "Browser tools loaded" : "Needs configuration", issue, state.execution === "browser" ? "configured" : "error");
     else if (state.verified) status("Chat ready", "A successful response verified the selected model in this conversation.", "ready");
     else status("Ready to verify", state.execution === "browser" ? "Browser tools loaded. Send a question to verify your selected model API." : "Backend connected. Send a question to verify the selected model and its API settings.", "configured");
   }
 
+  // The select is disabled where it cannot be honoured (a backend that does not
+  // report the setting), and says why; for a model MiniMax does not document it
+  // for, it says that instead. Neither blocks a choice that was made.
+  function updateEffortNote() {
+    const model = ui.model.value.trim();
+    const settings = effortRuntime();
+    const listed = typeof settings?.documented === "function" ? settings.documented(model) : true;
+    let note = "";
+    if (!effortSupported()) note = state.health
+      ? "This backend does not report support for this setting, so nothing is sent for it. Update the backend to use it."
+      : "A backend says whether it takes this setting when it is connected. Nothing is sent for it until then.";
+    else if (ui.effort.value && !listed) note = "MiniMax documents this setting for " + (Array.isArray(settings?.models) ? settings.models.join(", ") : "its current models") + ". “" + model + "” is not one of them, so it may ignore the setting or refuse it; a refusal is reported in the trace.";
+    ui.effortNote.textContent = note;
+    ui.effortNote.hidden = !note;
+  }
+
   function syncComposer() {
+    updateEffortNote();
     const issue = configurationIssue();
     const configured = !issue;
     const hasToken = !requiresToken() || ui.token.value.trim().length > 0;
@@ -203,6 +244,7 @@
     ui.reset.disabled = state.busy;
     ui.testButton.disabled = state.busy || state.connecting || testController !== null;
     for (const input of [ui.provider, ui.apiKey, ui.model, ui.apiUrl, ui.protocol, ui.savedTemplate, ui.templateName, ui.saveTemplate, ui.exportTemplate, ui.importTemplate]) input.disabled = state.busy || state.connecting;
+    ui.effort.disabled = state.busy || state.connecting || !effortSupported();
     if (state.busy) ui.notice.textContent = "A model request is running. Its tool trace will appear with the response. You can cancel at any time.";
     else if (!configured) ui.notice.textContent = issue + (localReady ? " Run in browser needs no API key." : "");
     else if (!hasToken) ui.notice.textContent = "Enter your backend access token in Agent connection to send a question.";
@@ -306,6 +348,9 @@
     ui.toolsPanel.hidden = true;
     ui.tools.replaceChildren();
     state.execution = mode;
+    // Whether a level can be sent depends on where the request runs, so a change
+    // of run mode starts again from the provider's default like the rest.
+    ui.effort.value = "";
     if (mode === "browser" && ui.provider.value === "server_default") {
       ui.provider.value = "minimax";
       ui.protocol.value = presets.minimax.protocol;
@@ -325,6 +370,7 @@
     ui.manual.hidden = !manual;
     ui.serverHelp.hidden = manual;
     ui.protocolField.hidden = ui.provider.value !== "custom";
+    ui.effortField.hidden = !isMiniMaxProvider(ui.provider.value);
     ui.model.placeholder = ui.provider.value === "anthropic" ? "Your Claude model name" : ui.provider.value === "openai" ? "Your GPT model name" : "Your exact model name";
   }
 
@@ -365,6 +411,8 @@
     ui.model.value = profile.model;
     ui.apiUrl.value = profile.api_url;
     ui.apiKey.value = "";
+    // A level belongs to a MiniMax model: any other profile starts at the default.
+    ui.effort.value = isMiniMaxProvider(profile.provider) && profile.reasoning_effort ? profile.reasoning_effort : "";
     ui.templateName.value = profile.name || "";
     updateModelFields();
     modelChanged(true);
@@ -385,9 +433,13 @@
 
   function validateTemplate(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Choose an exported E-Agent model template JSON file.");
-    const allowed = ["schema", "version", "name", "provider", "protocol", "model", "api_url", ...(value.version === 2 ? ["execution_mode"] : [])];
+    const required = ["schema", "version", "name", "provider", "protocol", "model", "api_url", ...(value.version === 2 ? ["execution_mode"] : [])];
+    // The one field a template may leave out. It is saved only when a level was
+    // chosen, so a template that sets none reads exactly as it always did and
+    // an older copy of this page can still import it.
+    const allowed = [...required, ...(value.version === 2 ? ["reasoning_effort"] : [])];
     if (Object.keys(value).some((key) => /key|token|secret|password/i.test(key))) throw new Error("This file contains a key or token field. Remove secrets before importing; enter your API key in the password field instead.");
-    if (Object.keys(value).some((key) => !allowed.includes(key)) || allowed.some((key) => !Object.hasOwn(value, key))) throw new Error("The template has unrecognized or missing fields. Import an exported E-Agent model template.");
+    if (Object.keys(value).some((key) => !allowed.includes(key)) || required.some((key) => !Object.hasOwn(value, key))) throw new Error("The template has unrecognized or missing fields. Import an exported E-Agent model template.");
     if (value.schema !== "eagent-model-template" || ![1, 2].includes(value.version) || typeof value.provider !== "string" || !Object.hasOwn(presets, value.provider)) throw new Error("This E-Agent template format or provider is not supported.");
     const executionMode = value.version === 1 ? "backend" : value.execution_mode;
     if (!["browser", "backend"].includes(executionMode)) throw new Error("The template has an unsupported run mode.");
@@ -402,8 +454,14 @@
       if (!value.model.trim() || value.model.length > 200 || /[\x00-\x1f\x7f]/.test(value.model)) throw new Error("The template needs a valid model name of up to 200 characters.");
       validateApiUrl(value.api_url, value.protocol);
     }
+    let effort = "";
+    if (Object.hasOwn(value, "reasoning_effort")) {
+      effort = value.reasoning_effort;
+      if (typeof effort !== "string" || (effort !== "" && !effortLevels().includes(effort))) throw new Error("The template’s reasoning effort is not one of the levels this page offers.");
+      if (effort && !isMiniMaxProvider(value.provider)) throw new Error("The template sets a reasoning effort for a provider that has none. Reasoning effort is a MiniMax setting.");
+    }
     // Copy only allowed public fields, even for files loaded from local storage.
-    return { schema: value.schema, version: 2, name: value.name.trim(), execution_mode: executionMode, provider: value.provider, protocol: value.protocol, model: value.model.trim(), api_url: value.provider === "server_default" ? "" : validateApiUrl(value.api_url, value.protocol) };
+    return { schema: value.schema, version: 2, name: value.name.trim(), execution_mode: executionMode, provider: value.provider, protocol: value.protocol, model: value.model.trim(), api_url: value.provider === "server_default" ? "" : validateApiUrl(value.api_url, value.protocol), ...(effort ? { reasoning_effort: effort } : {}) };
   }
 
   function refreshTemplates(selected = "") {
@@ -843,7 +901,7 @@
       addTrace(article, data.transcript, data);
       state.history.push({ role: "user", content: message }, { role: "assistant", content: data.answer });
       state.verified = data.completion_verified === true;
-      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = [data.model_config.provider, data.model_config.model].filter((value) => typeof value === "string").join(" · ");
+      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = [data.model_config.provider, data.model_config.model, effortTag(data.model_config.reasoning_effort)].filter((value) => typeof value === "string" && value).join(" · ");
       if (state.verified) status("Chat ready", state.execution === "browser" ? "A real response completed through your selected API and E-Agent’s browser tool loop." : "A real model response completed through the connected E-Agent backend.", "ready");
       else status("Ready to verify", "A response was returned, but model completion was not verified. Review the trace.", "configured");
     } catch (error) {
@@ -967,7 +1025,7 @@
       const mark = window.EAgentBrowserRuntime.OPEN_HISTORY_MARK || "";
       state.history.push({ role: "user", content: message }, { role: "assistant", content: mark + data.answer });
       state.verified = data.completion_verified === true;
-      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = [data.model_config.provider, data.model_config.model].filter((value) => typeof value === "string").join(" · ");
+      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = [data.model_config.provider, data.model_config.model, effortTag(data.model_config.reasoning_effort)].filter((value) => typeof value === "string" && value).join(" · ");
       if (state.verified) status("Chat ready", "Your selected model API answered. This answer used no E-Agent tool and cites no evidence; send the same question with Send question for an answer built from the bundle.", "ready");
       else status("Ready to verify", "A response was returned, but model completion was not verified. Review the trace.", "configured");
     } catch (error) {
@@ -1058,10 +1116,14 @@
   ui.token.addEventListener("input", () => { state.token = ui.token.value.trim(); state.verified = false; refreshConfigurationStatus(); });
   ui.provider.addEventListener("change", () => {
     const provider = ui.provider.value;
-    applyProfile({ provider, ...presets[provider] });
+    // MiniMax's two hosts are one API, so a level chosen for one carries to the other.
+    applyProfile({ provider, ...presets[provider], ...(isMiniMaxProvider(provider) && ui.effort.value ? { reasoning_effort: ui.effort.value } : {}) });
     ui.savedTemplate.value = "";
   });
   for (const input of [ui.model, ui.apiUrl]) input.addEventListener("input", () => { ui.savedTemplate.value = ""; modelChanged(true); });
+  // A level is not a different model, so changing it keeps the conversation and
+  // only asks for the next reply to verify the setting again.
+  ui.effort.addEventListener("change", () => { ui.savedTemplate.value = ""; modelChanged(false); });
   ui.protocol.addEventListener("change", () => { ui.savedTemplate.value = ""; modelChanged(true); });
   ui.apiKey.addEventListener("input", () => modelChanged(false));
   ui.savedTemplate.addEventListener("change", async () => {

@@ -466,5 +466,99 @@ class WebTransportTests(unittest.TestCase):
                     self.assertEqual(request(server, "GET", path)[0], 404)
 
 
+class ReasoningEffortOverHttpTests(unittest.TestCase):
+    """The setting as a chat carries it: through the real server, handler and loop.
+
+    Only the provider's reply is faked. MiniMax's models tune how long they
+    think through ``reasoning_effort``; a chat that brings its own model
+    settings brings its own level, and the server says it takes one before a
+    page offers it.
+    """
+
+    @staticmethod
+    def chat(server, **config):
+        return request(server, "POST", "/api/chat", {
+            "message": "Inspect its Km.", "model_config": diy_config(provider="minimax_cn", model="MiniMax-M4", **config)},
+            authorized())
+
+    def test_the_health_report_says_which_levels_a_chat_may_carry(self):
+        with running_server() as (server, _):
+            body = request(server, "GET", "/api/health")[2]
+        self.assertEqual(body["reasoning_effort_levels"], ["low", "medium", "high", "xhigh", "max"])
+
+    def test_a_chosen_level_reaches_the_provider_and_is_named_in_the_record_and_the_reply(self):
+        for level in ("low", "max"):
+            with self.subTest(level=level):
+                sent = []
+
+                def opener(provider_request, **kwargs):
+                    sent.append(json.loads(provider_request.data))
+                    return ProviderResponse({"reasoning": "Ready to inspect the reference evidence."})
+
+                with running_server() as (server, _):
+                    with mock.patch("eagent.harness.request_client._request_opener", return_value=opener):
+                        status, _, body = self.chat(server, reasoning_effort=level)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(sent[0]["reasoning_effort"], level)
+                for name in ("thinking", "effort", "output_config"):
+                    self.assertNotIn(name, sent[0])
+                self.assertEqual(body["model_config"]["reasoning_effort"], level)
+                self.assertEqual(body["transcript"]["reasoning_effort"], level)
+                self.assertNotIn(DIY_KEY, json.dumps(body))
+
+    def test_with_none_chosen_nothing_is_sent_and_nothing_is_reported(self):
+        for config in ({}, {"reasoning_effort": ""}):
+            with self.subTest(config=config):
+                sent = []
+
+                def opener(provider_request, **kwargs):
+                    sent.append(json.loads(provider_request.data))
+                    return ProviderResponse({"reasoning": "Ready to inspect the reference evidence."})
+
+                with running_server() as (server, _):
+                    with mock.patch("eagent.harness.request_client._request_opener", return_value=opener):
+                        status, _, body = self.chat(server, **config)
+                self.assertEqual(status, 200, body)
+                self.assertNotIn("reasoning_effort", sent[0])
+                self.assertNotIn("reasoning_effort", body["model_config"])
+                self.assertNotIn("reasoning_effort", body["transcript"])
+
+    def test_a_level_that_cannot_be_sent_is_refused_before_any_provider_call(self):
+        refused = (dict(reasoning_effort="none"), dict(reasoning_effort="ultra"), dict(reasoning_effort="HIGH"),
+                   dict(reasoning_effort=3), dict(reasoning_effort=None), dict(reasoning_effort=["low"]),
+                   dict(provider="openai", model="gpt-example", reasoning_effort="low"),
+                   dict(provider="anthropic", protocol="anthropic_messages", model="claude-example",
+                        reasoning_effort="low"),
+                   dict(reasoning_effort="low", surprise=1))
+        with running_server() as (server, service):
+            with mock.patch.object(RequestModelClient, "complete") as completion:
+                for changes in refused:
+                    with self.subTest(changes=changes):
+                        config = diy_config(**{"provider": "minimax_cn", "model": "MiniMax-M4", **changes})
+                        status, _, body = request(server, "POST", "/api/chat", {
+                            "message": "Hello", "model_config": config}, authorized())
+                        self.assertEqual(status, 400, body)
+                        self.assertNotIn(DIY_KEY, json.dumps(body))
+                completion.assert_not_called()
+                self.assertFalse(service.health()["completion_verified"])
+
+    def test_a_request_ended_for_silence_comes_back_naming_the_setting(self):
+        def opener(provider_request, **kwargs):
+            raise TimeoutError("timed out")
+
+        with running_server() as (server, _):
+            with mock.patch("eagent.harness.request_client._request_opener", return_value=opener):
+                status, _, body = self.chat(server)
+                self.assertEqual(status, 502, body)
+                self.assertIn("stopped sending data for 120 s", body["error"])
+                self.assertIn("Reasoning effort is at the provider's default (max for MiniMax-M4)", body["error"])
+                self.assertIn("under Model settings, Reasoning effort", body["error"])
+                status, _, body = self.chat(server, reasoning_effort="low")
+                self.assertEqual(status, 502, body)
+                self.assertIn("stopped sending data for 120 s", body["error"])
+                self.assertNotIn("Reasoning effort", body["error"])
+                self.assertEqual(body["model_config"]["reasoning_effort"], "low")
+
+
 if __name__ == "__main__":
     unittest.main()

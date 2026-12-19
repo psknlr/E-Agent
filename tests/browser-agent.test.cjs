@@ -1435,3 +1435,306 @@ test("a body that is not a stream is still read strictly as UTF-8", async () => 
   });
   await assert.rejects(ask(runtime));
 });
+
+// ---------------------------------------------------------------------------
+// Reasoning effort. MiniMax's chat completions tune how long a model thinks
+// through one field, and a model that thinks for longer than the silence limit
+// is the case a lower level answers. These pin that the field is sent only
+// when it was chosen and only to MiniMax, never in the spelling MiniMax
+// refuses, that a gateway which does not know it is told so out loud, and that
+// the messages name the setting only where it can help.
+// ---------------------------------------------------------------------------
+const LEVELS = ["low", "medium", "high", "xhigh", "max"];
+const DEFAULT_NOTE = /Reasoning effort is at the provider’s default \(max for MiniMax-M4\); a lower level thinks for less time, and can be chosen under Model settings, Reasoning effort\. Send the question again\./;
+const SETTING_WORDS = /Reasoning effort|lower level/;
+const GENERIC_ADVICE = /choose a model or a setting that thinks for less time|a model or a setting that thinks for less time is the likelier way through/;
+const quickSilence = { timers: (delay) => (delay === 120000 ? 20 : delay) };
+const goesQuiet = () => new Response(new ReadableStream({
+  start(controller) { controller.enqueue(new TextEncoder().encode(eventLine(m4({ reasoning_content: "still thinking" })))); },
+}), { headers: { "Content-Type": "text/event-stream" } });
+const silenceOf = async (changes, provider = goesQuiet) => {
+  const { runtime } = harness(provider, quickSilence);
+  return ask(runtime, changes).then(() => { throw new Error("The request should have been ended for silence."); }, (caught) => caught);
+};
+
+test("a chosen reasoning effort is sent as MiniMax's own field, on both hosts, and recorded beside the model", async (parent) => {
+  for (const provider of ["minimax", "minimax_cn"]) {
+    for (const level of LEVELS) {
+      await parent.test(provider + " " + level, async () => {
+        const { runtime, calls } = harness(() => sse(chatChunks(READY)));
+        const result = await ask(runtime, { provider, reasoning_effort: level });
+        assert.equal(result.completion_verified, true);
+        const [body] = sent(calls);
+        assert.equal(body.reasoning_effort, level, "top level, as MiniMax's chat completions document it");
+        assert.equal(body.reasoning_split, true, "the split of thinking from the answer is as before");
+        for (const other of ["thinking", "effort", "reasoning", "output_config"]) assert.equal(Object.hasOwn(body, other), false, other + " is not how this protocol names it");
+        assert.equal(result.model_config.reasoning_effort, level);
+        assert.equal(result.transcript.reasoning_effort, level);
+        assert.ok(!JSON.stringify(result).includes(key), "the setting travels with the metadata, never with the key");
+      });
+    }
+  }
+});
+
+test("with no effort chosen nothing is sent or recorded, so a request is exactly what it was", async (parent) => {
+  for (const [name, changes] of [["left out", {}], ["empty", { reasoning_effort: "" }]]) {
+    await parent.test(name, async () => {
+      const { runtime, calls } = harness(() => sse(chatChunks(READY)));
+      const result = await ask(runtime, changes);
+      const [body] = sent(calls);
+      for (const field of ["reasoning_effort", "thinking", "effort"]) assert.equal(Object.hasOwn(body, field), false, field);
+      assert.equal(Object.hasOwn(result.model_config, "reasoning_effort"), false);
+      assert.equal(Object.hasOwn(result.transcript, "reasoning_effort"), false);
+    });
+  }
+});
+
+test("the model name never decides whether a chosen level is sent: MiniMax is asked, and may refuse", async () => {
+  for (const model of ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3", "model-example"]) {
+    const { runtime, calls } = harness(() => sse(chatChunks(READY)));
+    await ask(runtime, { model, reasoning_effort: "high" });
+    assert.equal(sent(calls)[0].reasoning_effort, "high", model);
+  }
+});
+
+test("a level outside the five MiniMax documents is refused before any request, and none is not one of them", async (parent) => {
+  for (const bad of ["none", "off", "disabled", "minimal", "ultra", "LOW", "Low", " low", "low ", 3, null, true, ["low"], {}]) {
+    await parent.test(JSON.stringify(bad), async () => {
+      const { runtime, calls } = harness(neverCalled);
+      const error = await ask(runtime, { reasoning_effort: bad }).then(() => { throw new Error("must be refused"); }, (caught) => caught);
+      assert.match(error.message, /^Reasoning effort must be one of low, medium, high, xhigh, max, or empty for the provider’s own default\.$/);
+      assert.equal(calls.length, 0, "not even the reference bundle was fetched");
+    });
+  }
+});
+
+test("only MiniMax has the setting: every other provider refuses a level and takes an empty one", async (parent) => {
+  for (const [provider, protocol] of [["openai", "openai_chat"], ["anthropic", "anthropic_messages"], ["custom", "openai_chat"], ["custom", "anthropic_messages"]]) {
+    await parent.test(provider + " " + protocol, async () => {
+      // A MiniMax model name behind another provider does not make it MiniMax.
+      const asked = { provider, protocol, model: "MiniMax-M4" };
+      const refused = harness(neverCalled);
+      const error = await refused.runtime.chat({ message: "Summarise the reference set.", model_config: config({ ...asked, reasoning_effort: "low" }) }).then(() => { throw new Error("must be refused"); }, (caught) => caught);
+      assert.match(error.message, new RegExp("^Reasoning effort is a setting for MiniMax models\\. Leave it empty for " + provider + "\\.$"));
+      assert.equal(refused.calls.length, 0);
+      const { runtime, calls } = harness(() => reply({ reasoning: "Ready." }, { anthropic: protocol === "anthropic_messages" }));
+      const result = await runtime.chat({ message: "Summarise the reference set.", model_config: config({ ...asked, reasoning_effort: "" }) });
+      assert.equal(result.completion_verified, true);
+      for (const field of ["reasoning_effort", "thinking", "effort", "output_config"]) assert.equal(Object.hasOwn(sent(calls)[0], field), false, field);
+      assert.equal(Object.hasOwn(result.model_config, "reasoning_effort"), false);
+    });
+  }
+});
+
+test("the five model settings are still the only ones: the sixth field is the effort and nothing else", async () => {
+  const { runtime, calls } = harness(neverCalled);
+  const error = await ask(runtime, { surprise: "yes" }).then(() => { throw new Error("must be refused"); }, (caught) => caught);
+  assert.match(error.message, /^Model settings require provider, API format, API key, model name and full API URL\.$/);
+  const both = await ask(runtime, { surprise: "yes", reasoning_effort: "low" }).then(() => { throw new Error("must be refused"); }, (caught) => caught);
+  assert.match(both.message, /^Model settings require provider/, "an extra field is not excused by the effort beside it");
+  assert.equal(calls.length, 0);
+});
+
+test("every request of a run carries the chosen effort, the turn after a tool included", async () => {
+  let turns = 0;
+  const { runtime, calls } = harness(() => {
+    turns += 1;
+    return reply(turns === 1
+      ? { reasoning: "Reading the endpoint.", tool_calls: [{ interface: "activity_endpoint", arguments: { enzyme_id: "Ssal-KRED", substrate_id: "2a" }, rationale: "named in the question" }] }
+      : { reasoning: "The stored endpoint is shown above exactly as the tool returned it." });
+  });
+  const result = await runtime.chat({ message: "Ssal-KRED on 2a?", model_config: m4config({ reasoning_effort: "medium" }) });
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.transcript.turns.length, 2);
+  assert.deepEqual(sent(calls).map((body) => body.reasoning_effort), ["medium", "medium"]);
+});
+
+test("a gateway that does not know the setting has it dropped by name, says so, and is asked again next run", async () => {
+  // This gateway knows neither extra, and says so one at a time, as gateways do.
+  const strict = (url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.reasoning_split !== undefined) return refusal("Unrecognized request argument supplied: reasoning_split");
+    if (body.reasoning_effort !== undefined) return refusal("Unrecognized request argument supplied: reasoning_effort");
+    return sse(chatChunks(READY));
+  };
+  const { runtime, calls } = harness(strict);
+  const first = await ask(runtime, { reasoning_effort: "low" });
+  assert.equal(first.completion_verified, true);
+  const bodies = sent(calls);
+  assert.deepEqual(bodies.map((body) => [body.reasoning_split, body.reasoning_effort]), [[true, "low"], [undefined, "low"], [undefined, undefined]]);
+  for (const body of bodies) assert.equal(body.model, "MiniMax-M4", "the model is never dropped");
+  assert.deepEqual(plain(first.transcript.provider_adaptations), [
+    "dropped reasoning_split, which this model does not accept",
+    "dropped reasoning_effort, which this model does not accept (it thinks at its own default depth)",
+  ]);
+  assert.match(first.transcript.caveat, /so the agent dropped reasoning_split, which this model does not accept, then dropped reasoning_effort, which this model does not accept \(it thinks at its own default depth\); the question and the tools were not changed\./);
+  // The page still says "low", so the next run asks for it again and reports
+  // its own drop. What the gateway said about reasoning_split is remembered,
+  // as it always was; what it said about this setting is not, because a run
+  // made without the setting has to say so itself.
+  const second = await ask(runtime, { reasoning_effort: "low" });
+  assert.equal(second.completion_verified, true);
+  assert.deepEqual(sent(calls).slice(3).map((body) => [body.reasoning_split, body.reasoning_effort]), [[undefined, "low"], [undefined, undefined]]);
+  assert.deepEqual(plain(second.transcript.provider_adaptations), ["dropped reasoning_effort, which this model does not accept (it thinks at its own default depth)"]);
+  assert.match(second.transcript.caveat, /dropped reasoning_effort/);
+});
+
+test("a refusal that is about the value of the setting is raised as it stands, never answered by dropping it", async (parent) => {
+  for (const message of [
+    "Invalid value for reasoning_effort: 'xhigh'. Supported values are: 'low', 'medium', 'high'.",
+    "reasoning_effort must be one of [low, medium, high]",
+    "Unsupported value: 'max' is not supported for reasoning_effort with this model.",
+    "Invalid parameter: reasoning_effort expected one of low, medium, high.",
+  ]) {
+    await parent.test(message, async () => {
+      const { runtime, calls } = harness(() => refusal(message));
+      const error = await ask(runtime, { reasoning_effort: "xhigh" }).then(() => { throw new Error("must be refused"); }, (caught) => caught);
+      assert.match(error.message, /HTTP 400/);
+      assert.ok(error.message.includes(message.slice(0, 40)), "the provider's own words are shown");
+      const bodies = sent(calls);
+      assert.equal(bodies.length, 1, "the request is not rewritten and sent again");
+      assert.equal(bodies[0].reasoning_effort, "xhigh", "the user's choice is not taken away");
+      assert.deepEqual(plain(error.data.transcript.provider_adaptations), []);
+    });
+  }
+});
+
+test("a gateway that will not stream is obeyed without losing the chosen effort", async () => {
+  const { runtime, calls } = harness((url, options) => (JSON.parse(options.body).stream
+    ? refusal("Unsupported parameter: stream")
+    : reply({ reasoning: "Ready to inspect the reference evidence." })));
+  const result = await ask(runtime, { reasoning_effort: "medium" });
+  assert.equal(result.completion_verified, true);
+  const bodies = sent(calls);
+  assert.equal(bodies[0].stream, true);
+  assert.equal(bodies[1].stream, undefined);
+  assert.deepEqual(bodies.map((body) => body.reasoning_effort), ["medium", "medium"]);
+});
+
+test("a request ended for silence names the setting, with the level now in force", async (parent) => {
+  for (const [name, changes, expected] of [
+    ["default", {}, DEFAULT_NOTE],
+    ["set to max", { reasoning_effort: "max" }, /Reasoning effort is set to max; a lower level thinks for less time, and can be chosen under Model settings, Reasoning effort\. Send the question again\./],
+    ["set to xhigh", { reasoning_effort: "xhigh" }, /Reasoning effort is set to xhigh; a lower level/],
+    ["set to medium", { reasoning_effort: "medium" }, /Reasoning effort is set to medium; a lower level/],
+    ["M4 Highspeed", { model: "MiniMax-M4-Highspeed" }, /Reasoning effort is at the provider’s default \(max for MiniMax-M4-Highspeed\)/],
+    ["M3.1 Flash", { model: "MiniMax-M3.1-Flash", reasoning_effort: "high" }, /Reasoning effort is set to high/],
+    ["a model name typed in other letters", { model: " minimax-m4 " }, /Reasoning effort is at the provider’s default \(max for minimax-m4\)/],
+    ["the global host", { provider: "minimax" }, DEFAULT_NOTE],
+  ]) {
+    await parent.test(name, async () => {
+      const error = await silenceOf(changes);
+      assert.match(error.message, /stopped sending data for 120 s and the request was ended/);
+      assert.match(error.message, /Before that it had sent 1 events: 0 characters of reasoning and 0 of the answer\.|Before that it had sent 1 events?: 14 characters of reasoning and 0 of the answer\./);
+      assert.match(error.message, expected);
+      assert.match(error.data.transcript.stopped_because, expected, "the transcript says the same");
+    });
+  }
+});
+
+test("a request ended for silence says nothing about a setting that cannot help", async (parent) => {
+  for (const [name, changes] of [
+    ["already at low", { reasoning_effort: "low" }],
+    ["a model MiniMax does not document it for", { model: "MiniMax-M3" }],
+    ["an unlisted model", { model: "model-example" }],
+    ["an unlisted model with a level chosen", { model: "model-example", reasoning_effort: "high" }],
+    ["another provider that names a MiniMax model", { provider: "custom", model: "MiniMax-M4" }],
+  ]) {
+    await parent.test(name, async () => {
+      const error = await silenceOf(changes);
+      assert.match(error.message, /stopped sending data for 120 s and the request was ended/);
+      assert.doesNotMatch(error.message, SETTING_WORDS);
+    });
+  }
+});
+
+test("a request that never answered at all is told about the setting too, streamed or not", async () => {
+  const hangs = (options) => new Promise((resolve, reject) => options.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
+  // Streamed, and not one byte arrived: the stream is described as empty.
+  const never = await silenceOf({}, (url, options) => hangs(options));
+  assert.match(never.message, /stopped sending data for 120 s/);
+  assert.match(never.message, /Nothing at all had arrived before that\./);
+  assert.match(never.message, DEFAULT_NOTE);
+  // A gateway that refused `stream` and then went quiet has no stream to
+  // describe, and is told about the setting all the same.
+  const plain = await silenceOf({ reasoning_effort: "high" }, (url, options) => (JSON.parse(options.body).stream ? refusal("Unsupported parameter: stream") : hangs(options)));
+  assert.match(plain.message, /stopped sending data for 120 s/);
+  assert.doesNotMatch(plain.message, /Before that it had sent|Nothing at all had arrived/, "no stream was opened, so none is described");
+  assert.match(plain.message, /Reasoning effort is set to high; a lower level thinks for less time/);
+});
+
+test("an empty reply from a model whose effort can be lowered names the setting, and never the generic advice beside it", async (parent) => {
+  const thought = [m4({ reasoning_content: "I am thinking about " }), m4({ reasoning_content: "the answer." })];
+  const kinds = [
+    ["the stream was closed on a long reply", () => m4wire(thought, { done: false }), /the stream ended before the model finished/],
+    ["it finished on its reasoning alone", () => m4wire([thought[0], { ...thought[1], choices: [{ ...thought[1].choices[0], finish_reason: "stop" }] }]), /without writing an answer/],
+    ["a think block that never closes", () => m4wire([m4({ content: "<think>weighing the scaffolds, and then" }, "stop")]), /never closed it/],
+  ];
+  for (const [name, make, what] of kinds) {
+    await parent.test(name + ": default level", async () => {
+      const { error } = await failureOf(make);
+      assert.match(error.message, what);
+      assert.match(error.message, DEFAULT_NOTE);
+      assert.doesNotMatch(error.message, GENERIC_ADVICE);
+    });
+    await parent.test(name + ": a level chosen", async () => {
+      const { error } = await failureOf(make, { reasoning_effort: "high" });
+      assert.match(error.message, /Reasoning effort is set to high; a lower level thinks for less time/);
+      assert.doesNotMatch(error.message, GENERIC_ADVICE);
+    });
+    await parent.test(name + ": already at low, the setting cannot help, so the generic advice stands", async () => {
+      const { error } = await failureOf(make, { reasoning_effort: "low" });
+      assert.match(error.message, what);
+      assert.doesNotMatch(error.message, SETTING_WORDS);
+      assert.match(error.message, GENERIC_ADVICE);
+    });
+    await parent.test(name + ": a model without the setting keeps the generic advice", async () => {
+      const { error } = await failureOf(make, { model: "model-example" });
+      assert.doesNotMatch(error.message, SETTING_WORDS);
+      assert.match(error.message, GENERIC_ADVICE);
+    });
+  }
+});
+
+test("an empty reply that no think length explains does not mention the setting", async (parent) => {
+  for (const [name, make] of [
+    ["the content filter", () => m4wire([m4({}, "content_filter")])],
+    ["a stream that carries only its terminator", () => m4wire([])],
+    ["an empty body", () => new Response("", { headers: { "Content-Type": "text/event-stream" } })],
+  ]) {
+    await parent.test(name, async () => {
+      const { error } = await failureOf(make);
+      assert.doesNotMatch(error.message, SETTING_WORDS);
+    });
+  }
+});
+
+test("an open answer sends the chosen effort and records it, and names it when it goes quiet", async () => {
+  const { runtime, calls } = harness(() => sse(chatChunks("A short answer, labelled as not evidence.")));
+  const result = await runtime.openChat({ message: "Design a carbonyltransferase from the gut microbiota.", model_config: m4config({ reasoning_effort: "medium" }) });
+  assert.equal(result.completion_verified, true);
+  assert.equal(JSON.parse(calls[0].options.body).reasoning_effort, "medium");
+  assert.equal(result.transcript.reasoning_effort, "medium");
+  assert.equal(result.model_config.reasoning_effort, "medium");
+  const plainAsk = harness(() => sse(chatChunks("A short answer, labelled as not evidence.")));
+  const without = await plainAsk.runtime.openChat({ message: "Design a carbonyltransferase from the gut microbiota.", model_config: m4config() });
+  assert.equal(Object.hasOwn(JSON.parse(plainAsk.calls[0].options.body), "reasoning_effort"), false);
+  assert.equal(Object.hasOwn(without.transcript, "reasoning_effort"), false);
+  const { runtime: quiet } = harness(goesQuiet, quickSilence);
+  const error = await quiet.openChat({ message: "Design a carbonyltransferase from the gut microbiota.", model_config: m4config() }).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.match(error.message, /stopped sending data for 120 s/);
+  assert.match(error.message, DEFAULT_NOTE);
+});
+
+test("the runtime publishes the levels, the default and the documented models once, for the page to read", () => {
+  const { runtime } = harness(neverCalled);
+  const { levels, defaultLevel, models, documented } = runtime.reasoningEffort;
+  assert.deepEqual([...levels], LEVELS);
+  assert.equal(defaultLevel, "max");
+  assert.deepEqual([...models], ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"]);
+  for (const name of models) assert.equal(documented(name), true, name);
+  assert.equal(documented(" minimax-m4 "), true, "the name is read as the request will read it");
+  for (const name of ["MiniMax-M3", "MiniMax-M4-Flash", "model-example", "", "gpt-5"]) assert.equal(documented(name), false, JSON.stringify(name));
+  assert.ok(Object.isFrozen(levels) && Object.isFrozen(models) && Object.isFrozen(runtime.reasoningEffort));
+  assert.throws(() => levels.push("none"), /not extensible/);
+});

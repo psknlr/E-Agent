@@ -316,6 +316,12 @@ A service that will not accept `stream` says so in a 400; the field is then
 dropped and the request sent again unstreamed, and the change is reported like
 any other adaptation.
 
+Backend mode is bounded the same way. The Python clients stream too, and
+because `urllib` applies its timeout to each socket read, streaming turns
+their timeout into the same silence bound (`PROVIDER_SILENCE_SECONDS`, 120 s);
+the backend tool loop allows a whole run of 900 s
+([`MODELS.md`](MODELS.md#how-long-a-call-may-take)).
+
 > Earlier versions waited 60 s for a whole, unstreamed reply and then reported
 > *The model API request timed out; no completion was verified* with an empty
 > answer and no tool calls. A reasoning model answering an open-ended design

@@ -190,14 +190,15 @@ class AgentService:
             # output limit at all where the wire format makes it optional, so
             # the selected model answers up to its own maximum rather than a
             # number chosen here. See OPENING_OUTPUT_LIMIT in harness.llm.
-            client = build_client(config.provider, config.model, timeout_s=60.0)
+            client = build_client(config.provider, config.model)
             self.loop = self._new_loop(client)
         except Exception as exc:  # configuration or loader failure: never pretend ready
             self._reason = str(_redact(f"Runtime initialization failed: {exc}", config.token))
 
     def _new_loop(self, client: LLMClient) -> ToolLoop:
+        # LoopLimits' own whole-run budget applies; see its max_wall_seconds.
         loop = ToolLoop(_JSONProtocolClient(client), guard=NumericGuard(strict=True),
-                        limits=LoopLimits(max_wall_seconds=180.0))
+                        limits=LoopLimits())
         loop.register_all(self._reference_tools)
         # The harness uses its JSON protocol rather than native function calls.
         loop.system = SYSTEM_PROMPT + "\nAvailable tool interfaces:\n" + json.dumps(

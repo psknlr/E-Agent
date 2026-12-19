@@ -69,8 +69,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
-from .llm import (MAX_ADAPTED_ATTEMPTS, AnthropicMessagesClient, LLMClient,
-                  LLMError, adapt_request, new_memo, replay_adaptations)
+from .llm import (MAX_ADAPTED_ATTEMPTS, PROVIDER_SILENCE_SECONDS,
+                  AnthropicMessagesClient, LLMClient, LLMError, adapt_request,
+                  new_memo, read_reply, replay_adaptations)
 
 __all__ = [
     "ProviderSpec",
@@ -289,7 +290,8 @@ class OpenAIChatClient(LLMClient):
     runs_remotely = True
 
     def __init__(self, model: str, *, provider: str = "openai",
-                 max_tokens: int | None = None, timeout_s: float = 60.0,
+                 max_tokens: int | None = None,
+                 timeout_s: float = PROVIDER_SILENCE_SECONDS,
                  base_url: str | None = None, path: str | None = None,
                  api_key_env: str | None = None,
                  opener: Callable[..., Any] | None = None) -> None:
@@ -339,6 +341,14 @@ class OpenAIChatClient(LLMClient):
             body["reasoning_split"] = True
         if seed is not None:
             body["seed"] = seed
+        # Streamed, and the reason is the timeout, not the user experience:
+        # urllib's timeout applies to each socket read, so an unstreamed reply
+        # that takes four minutes to generate is four minutes of silence and
+        # raises, while the same reply streamed keeps the socket busy and the
+        # timeout bounds a stall instead of a model that is working. See
+        # llm.accumulate_stream. A service that will not stream says so in its
+        # 400 and adapt_request drops the field.
+        body["stream"] = True
         # A 400 is the one status a differently written request could satisfy:
         # the service says what it wants, adapt_request makes that one change,
         # and the change is recorded. Any other status is the key, the path or
@@ -353,7 +363,7 @@ class OpenAIChatClient(LLMClient):
                          "content-type": "application/json"})
             try:
                 with self._opener(request, timeout=self.timeout_s) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
+                    payload = read_reply(response.read(), "openai_chat")
                 break
             except urllib.error.HTTPError as exc:
                 detail = ""

@@ -32,6 +32,7 @@ from typing import Any
 from unittest import mock
 
 from eagent.harness.llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT,
+                                PROVIDER_SILENCE_SECONDS,
                                 AnthropicMessagesClient, LLMClient, LLMError)
 from eagent.harness.providers import (
     MINIMAX_DOCUMENTED_MODELS, PROVIDERS, ROUTE_MARKERS, OpenAIChatClient,
@@ -657,3 +658,118 @@ class ARefusalThatNamesItsFixIsObeyedOnceAndRecorded(unittest.TestCase):
         self.assertEqual(len(sent), 4, "one refused, then three straight through")
         # The record is per call, so a later call that needed no change says so.
         self.assertEqual(list(client.adaptations), [])
+
+
+# ==========================================================================
+def sse(*events: Any, done: bool = True) -> bytes:
+    """A server-sent event stream exactly as these services write one."""
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    return (body + ("data: [DONE]\n\n" if done else "")).encode()
+
+
+def chat_stream(text: str, *, finish: str = "stop", thinking: str = "") -> bytes:
+    events: list[Any] = []
+    if thinking:
+        events.append({"choices": [{"delta": {"reasoning_content": thinking}}]})
+    events += [{"choices": [{"delta": {"content": piece}}]} for piece in text]
+    events.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+    return sse(*events)
+
+
+def message_stream(text: str, *, stop: str = "end_turn", thinking: str = "") -> bytes:
+    events: list[Any] = [{"type": "message_start", "message": {"content": []}}]
+    if thinking:
+        events.append({"type": "content_block_delta",
+                       "delta": {"type": "thinking_delta", "thinking": thinking}})
+    events += [{"type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": piece}} for piece in text]
+    events += [{"type": "message_delta", "delta": {"stop_reason": stop}},
+               {"type": "message_stop"}]
+    return sse(*events)
+
+
+class EveryProviderRequestIsStreamed(unittest.TestCase):
+    """Streaming is a timeout decision, not a presentation one.
+
+    ``urllib`` applies its timeout to each socket read. An unstreamed reply
+    that takes four minutes to generate is four minutes of silence on the
+    socket and raises; the same reply streamed keeps the socket busy, so the
+    timeout bounds a stalled connection and leaves a working model alone.
+    """
+
+    def setUp(self) -> None:
+        self.env = mock.patch.dict("os.environ", {"OPENAI_API_KEY": KEY,
+                                                  "ANTHROPIC_API_KEY": KEY,
+                                                  "MINIMAX_API_KEY": KEY})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_both_wire_formats_ask_to_be_streamed(self) -> None:
+        sent: list[Any] = []
+        OpenAIChatClient("gpt-4o", opener=opener_for(
+            chat_stream("ok"), sent)).complete("s", [{"role": "user", "content": "q"}])
+        AnthropicMessagesClient("claude-example", opener=opener_for(
+            message_stream("ok"), sent)).complete("s", [{"role": "user", "content": "q"}])
+        for request in sent:
+            self.assertIs(json.loads(request.data)["stream"], True)
+
+    def test_the_timeout_bounds_silence_and_is_named(self) -> None:
+        seen: list[Any] = []
+
+        def opener(request, timeout=None):        # noqa: ANN001
+            seen.append(timeout)
+            return _Reply(chat_stream("ok"))
+
+        OpenAIChatClient("gpt-4o", opener=opener).complete("s", [])
+        self.assertEqual(seen, [PROVIDER_SILENCE_SECONDS])
+
+    def test_thinking_that_streams_beside_the_answer_never_becomes_it(self) -> None:
+        chat = OpenAIChatClient("MiniMax-M4", provider="minimax", opener=opener_for(
+            chat_stream("the answer", thinking="weighing scaffolds")))
+        self.assertEqual(chat.complete("s", []), "the answer")
+        messages = AnthropicMessagesClient("claude-example", opener=opener_for(
+            message_stream("the answer", thinking="weighing scaffolds")))
+        self.assertEqual(messages.complete("s", []), "the answer")
+
+    def test_a_truncated_stream_is_reported_as_truncated(self) -> None:
+        client = OpenAIChatClient("gpt-4o", opener=opener_for(
+            chat_stream("cut off here", finish="length")))
+        with self.assertRaisesRegex(LLMError, "output token limit"):
+            client.complete("s", [])
+
+    def test_an_error_inside_a_200_stream_is_surfaced(self) -> None:
+        minimax = OpenAIChatClient("MiniMax-M4", provider="minimax", opener=opener_for(
+            sse({"base_resp": {"status_code": 1004, "status_msg": "login fail"}})))
+        with self.assertRaisesRegex(LLMError, "login fail"):
+            minimax.complete("s", [])
+
+    def test_a_reply_that_ignores_streaming_is_still_read(self) -> None:
+        client = OpenAIChatClient("gpt-4o", opener=opener_for(
+            {"choices": [{"message": {"content": "whole object"}}]}))
+        self.assertEqual(client.complete("s", []), "whole object")
+
+    def test_a_stream_that_carries_nothing_is_a_failure_not_an_empty_answer(self) -> None:
+        client = OpenAIChatClient("gpt-4o", opener=opener_for(sse()))
+        with self.assertRaisesRegex(LLMError, "holds no message content"):
+            client.complete("s", [])
+
+    def test_a_service_that_will_not_stream_has_the_field_dropped(self) -> None:
+        bodies: list[Any] = []
+        refusal = urllib.error.HTTPError(
+            "https://api.example/v1/chat/completions", 400, "Bad Request", {},
+            io.BytesIO(b'{"error":{"message":"Unsupported parameter: stream"}}'))
+
+        def opener(request, timeout=None):        # noqa: ANN001
+            body = json.loads(request.data)
+            bodies.append(body)
+            if body.get("stream"):
+                raise refusal
+            return _Reply({"choices": [{"message": {"content": "unstreamed"}}]})
+
+        client = OpenAIChatClient("gpt-4o", opener=opener)
+        self.assertEqual(client.complete("s", []), "unstreamed")
+        self.assertEqual(len(bodies), 2)
+        self.assertNotIn("stream", bodies[1])
+        self.assertEqual(len(client.adaptations), 1)
+        self.assertIn("stream", client.adaptations[0])
+        self.assertIn("long silence", client.adaptations[0])

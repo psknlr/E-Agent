@@ -44,6 +44,11 @@
   // Counts cleared conversations: a browser run started before a reset does not
   // answer into the conversation that follows it.
   let conversation = 0;
+  // Backend mode waits on the server’s own bounded tool loop, which allows a
+  // whole run of 900 s (harness LoopLimits.max_wall_seconds). This only has to
+  // outlast it, so a long run ends with the backend’s own explanation rather
+  // than with this blunt abort. It was 245 s, which cut the loop short.
+  const BACKEND_CHAT_TIMEOUT_MS = 960000;
   const verdictKind = { reachable: "ok", wrong_path: "warn", provider_error: "warn", blocked: "bad", unreachable: "bad", timeout: "bad" };
   const localHost = (hostname) => ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
   const make = (tag, className, text) => {
@@ -806,7 +811,7 @@
     try {
       const headers = { "Content-Type": "application/json", Accept: "application/json" };
       if (state.token) headers.Authorization = "Bearer " + state.token;
-      const data = state.execution === "browser" ? await browserChat(message, history, configuration, generation, onResult) : await jsonRequest(state.backend + "/api/chat", { method: "POST", headers, body: payload }, 245000);
+      const data = state.execution === "browser" ? await browserChat(message, history, configuration, generation, onResult) : await jsonRequest(state.backend + "/api/chat", { method: "POST", headers, body: payload }, BACKEND_CHAT_TIMEOUT_MS);
       if (generation !== state.generation) return;
       if (typeof data.answer !== "string" || !data.answer.trim()) throw new Error("The agent returned no answer. Check the tool trace before retrying.");
       const article = appendMessage("assistant", data.answer);

@@ -129,6 +129,33 @@ such change is recorded in `LLMClient.adaptations` and reaches the caller's
 transcript: the contract is still that implementations must not retry
 silently.
 
+### How long a call may take
+
+**Every provider request is streamed** (`stream: true` in both wire formats),
+and the reason is the timeout rather than the display. `urllib` applies its
+timeout to each socket read, not to the whole call: an unstreamed reply that
+takes four minutes to generate is four minutes of silence on the socket and
+raises, while the identical reply streamed keeps the socket busy throughout.
+Streaming therefore turns the existing timeout into the bound it should always
+have been — **silence, not duration** — and `PROVIDER_SILENCE_SECONDS` (120 s)
+is what every client now uses.
+
+`accumulate_stream` rebuilds the events as the single response object the
+parsers already read, so nothing downstream had to learn about streaming:
+MiniMax's `base_resp` check, a `length` finish, an Anthropic `max_tokens`
+stop and the `<think>` strip all see the shape they always saw. Thinking is
+read and discarded — MiniMax's `reasoning_content` and Anthropic's
+`thinking_delta` are not the answer, and letting either through is the exact
+mistake that separating them prevents. A body that carried no events at all is
+a service that ignored `stream` and answered with one JSON object, and is
+parsed as before. A service that refuses `stream` says so in a 400, and
+`adapt_request` drops the field like any other extra and says what it cost.
+
+The tool loop's own whole-run budget (`LoopLimits.max_wall_seconds`) is 900 s,
+a bound on a runaway loop rather than on a model that takes its time. The
+browser port uses the same two numbers for the same reasons
+([`WEB_CHAT.md`](WEB_CHAT.md#how-long-a-request-may-take)).
+
 ## Web chat
 
 [The GitHub Pages interface](https://psknlr.github.io/E-Agent/) connects to
@@ -182,6 +209,13 @@ as evidence of whether your backend is available.
 并在本次会话后续请求中沿用。每一次这样的改动都会记录在 `adaptations` 里并出现在回答的说明中。
 密钥只在调用时从环境变量读取，不存在对象上、不进异常、不进记录文件，仓库里没有也不会写任何密钥配置文件；
 没有密钥的提供方**直接拒绝**，不会回退到别的提供方。
+**请求一律用流式**（两种协议都发 `stream: true`）。这是为了超时语义，不是为了显示效果：`urllib` 的 timeout
+作用在每一次 socket 读取上，所以不用流式时，一个要生成四分钟的回复就是四分钟的静默，必然超时；改成流式之后
+socket 一直有数据，超时限制的才是**真正的卡死**，而不是正在认真思考的模型。统一用
+`PROVIDER_SILENCE_SECONDS`（120 秒）。`accumulate_stream` 把事件流重新拼回解析器原本就认识的那个响应对象，
+所以下游的检查（MiniMax 的 `base_resp`、`length` 截断、Anthropic 的 `max_tokens`、`<think>` 剥离）一行都不用改；
+思考内容（`reasoning_content` / `thinking_delta`）读取后丢弃，绝不混进答案。工具循环整轮上限
+`LoopLimits.max_wall_seconds` 为 900 秒，限制的是失控的循环，而不是慢的模型。浏览器端用的是同样的两个数字。
 
 **已确认与未确认**：三个提供方的路由都真实存在——各自返回了自己的结构化认证错误（2026-10-09 实测），
 所以主机、路径和请求解析是真的 API。但**没有任何一个请求体被验证过**：本环境里没有任何提供方密钥，

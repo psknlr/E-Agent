@@ -10,7 +10,8 @@ from unittest import mock
 import urllib.error
 import urllib.request
 
-from eagent.harness.llm import OPENING_OUTPUT_LIMIT, LLMError
+from eagent.harness.llm import (OPENING_OUTPUT_LIMIT,
+                                PROVIDER_SILENCE_SECONDS, LLMError)
 from eagent.harness.request_client import (
     RequestModelClient, RequestModelConfig, _PinnedHTTPSHandler, _RejectRedirects,
     validate_api_url,
@@ -51,7 +52,7 @@ class RequestClientTests(unittest.TestCase):
 
                 def opener(request, **kwargs):
                     seen.append(request)
-                    self.assertEqual(kwargs["timeout"], 60.0)
+                    self.assertEqual(kwargs["timeout"], PROVIDER_SILENCE_SECONDS)
                     return Response(reply)
 
                 client = RequestModelClient(configuration(provider=provider, protocol=protocol), opener=opener)
@@ -325,3 +326,103 @@ class TheRequestScopedClientObeysARefusalThatNamesItsFix(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Stream(io.BytesIO):
+    """A urlopen body that is a server-sent event stream."""
+
+    status = 200
+
+    def __init__(self, *events, done=True):
+        body = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+        super().__init__((body + ("data: [DONE]\n\n" if done else "")).encode())
+
+
+def chat_events(text, *, finish="stop", thinking=""):
+    events = [{"choices": [{"delta": {"reasoning_content": thinking}}]}] if thinking else []
+    events += [{"choices": [{"delta": {"content": piece}}]} for piece in text]
+    return events + [{"choices": [{"delta": {}, "finish_reason": finish}]}]
+
+
+def message_events(text, *, stop="end_turn", thinking=""):
+    events = [{"type": "message_start", "message": {"content": []}}]
+    if thinking:
+        events.append({"type": "content_block_delta",
+                       "delta": {"type": "thinking_delta", "thinking": thinking}})
+    events += [{"type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": piece}} for piece in text]
+    return events + [{"type": "message_delta", "delta": {"stop_reason": stop}}]
+
+
+class TheRequestScopedClientStreamsSoASlowModelIsNotAStalledOne(unittest.TestCase):
+    """The browser's own backend path, bounded on silence rather than duration.
+
+    ``urllib`` applies its timeout to each socket read, so an unstreamed reply
+    that takes minutes to generate is minutes of silence and raises. Streamed,
+    the same reply keeps the socket busy and the timeout bounds a stall.
+    """
+
+    def _client(self, body, **changes):
+        seen = []
+
+        def opener(request, **kwargs):
+            seen.append((request, kwargs))
+            return body() if callable(body) else body
+
+        return RequestModelClient(configuration(**changes), opener=opener), seen
+
+    def test_both_wire_formats_ask_to_be_streamed(self):
+        for provider, protocol, events in (
+            ("openai", "openai_chat", chat_events("ok")),
+            ("minimax_cn", "openai_chat", chat_events("ok")),
+            ("anthropic", "anthropic_messages", message_events("ok")),
+        ):
+            with self.subTest(provider=provider):
+                client, seen = self._client(lambda e=events: Stream(*e),
+                                            provider=provider, protocol=protocol)
+                self.assertEqual(client.complete("s", [{"role": "user", "content": "q"}]), "ok")
+                self.assertIs(json.loads(seen[0][0].data)["stream"], True)
+                self.assertEqual(seen[0][1]["timeout"], PROVIDER_SILENCE_SECONDS)
+
+    def test_thinking_never_becomes_the_answer(self):
+        client, _ = self._client(Stream(*chat_events("the answer", thinking="weighing")),
+                                 provider="minimax_cn")
+        self.assertEqual(client.complete("s", []), "the answer")
+        client, _ = self._client(Stream(*message_events("the answer", thinking="weighing")),
+                                 provider="anthropic", protocol="anthropic_messages")
+        self.assertEqual(client.complete("s", []), "the answer")
+
+    def test_a_truncated_stream_is_reported_as_truncated(self):
+        client, _ = self._client(Stream(*chat_events("cut", finish="length")))
+        with self.assertRaisesRegex(LLMError, "output token limit"):
+            client.complete("s", [])
+        client, _ = self._client(Stream(*message_events("cut", stop="max_tokens")),
+                                 provider="anthropic", protocol="anthropic_messages")
+        with self.assertRaisesRegex(LLMError, "output token limit"):
+            client.complete("s", [])
+
+    def test_an_error_inside_a_200_stream_is_surfaced(self):
+        client, _ = self._client(Stream({"base_resp": {"status_code": 1004,
+                                                       "status_msg": "login fail"}}),
+                                 provider="minimax_cn")
+        with self.assertRaisesRegex(LLMError, "login fail"):
+            client.complete("s", [])
+        client, _ = self._client(Stream({"error": {"message": "overloaded"}}))
+        with self.assertRaisesRegex(LLMError, "overloaded"):
+            client.complete("s", [])
+
+    def test_a_reply_that_ignores_streaming_is_still_read(self):
+        client, _ = self._client(Response({"choices": [{"message": {"content": "whole"}}]}))
+        self.assertEqual(client.complete("s", []), "whole")
+
+    def test_a_stream_that_carries_nothing_is_a_failure(self):
+        client, _ = self._client(Stream())
+        with self.assertRaisesRegex(LLMError, "holds no final message content"):
+            client.complete("s", [])
+
+    def test_a_streamed_failure_carries_no_key(self):
+        client, _ = self._client(Stream({"error": {"message": "bad key " + KEY}}))
+        with self.assertRaises(LLMError) as caught:
+            client.complete("s", [])
+        self.assertNotIn(KEY, str(caught.exception))
+        self.assertIn("[credential redacted]", str(caught.exception))

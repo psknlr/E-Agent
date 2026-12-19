@@ -268,6 +268,13 @@ class ModelTurn:
 
 #: How many times one request may be sent, counting the first.
 MAX_ADAPTED_ATTEMPTS = 3
+#: How long one provider request may stay SILENT -- not how long it may take.
+#: ``urllib`` applies its timeout to each socket read, so with every request
+#: streamed (see :func:`accumulate_stream`) this bounds a stalled connection
+#: while leaving a model that is still writing alone, however long it thinks.
+#: The browser port bounds the same thing at the same number
+#: (``web/browser-agent.js``, ``SILENCE_MS``).
+PROVIDER_SILENCE_SECONDS = 120.0
 #: The output limit to ask for where a limit is *required* -- the Anthropic
 #: Messages API, and any gateway that insists on one. It is an opening ask and
 #: nothing more: where the wire format makes the field optional it is left out
@@ -287,7 +294,7 @@ _CEILING_PAIR = re.compile(
 _CEILING_WORDS = re.compile(
     r"maximum[^.]{0,40}?(?:output |completion )tokens[^.]{0,40}?\b(\d{2,7})\b", re.I)
 #: Only fields this code adds may be dropped; never ``model`` or ``messages``.
-_DROPPABLE = ("reasoning_split", "temperature", "top_p", "seed")
+_DROPPABLE = ("reasoning_split", "stream", "temperature", "top_p", "seed")
 _SAMPLING = {"temperature", "top_p"}
 #: A refusal that asks for a field rather than objecting to one.
 _REQUIRES = re.compile(
@@ -380,6 +387,10 @@ def adapt_request(body: dict[str, Any], detail: str,
                     return (f"dropped {name}, which this model fixes at its own "
                             "default, so the reply was not requested at the "
                             "setting this harness asks for")
+                if name == "stream":
+                    return ("dropped stream, which this service does not "
+                            "accept, so the reply was read whole and a long "
+                            "generation is again a long silence")
                 return f"dropped {name}, which this model does not accept"
     # A service that requires the limit its own format calls optional. Supply
     # one, in whichever field the refusal names, and remember that it insists.
@@ -394,6 +405,108 @@ def adapt_request(body: dict[str, Any], detail: str,
         return (f"sent {wanted} of {OPENING_OUTPUT_LIMIT}, which this service "
                 "requires although its format makes the field optional")
     return ""
+
+
+#: Every provider request asks to be streamed, and the reason is the timeout.
+#: ``urllib`` applies its timeout to each socket read, not to the whole call,
+#: so an unstreamed request that takes four minutes to generate is four minutes
+#: of silence on the socket and raises; the identical request streamed never
+#: goes quiet, and that same timeout then bounds a stalled connection instead
+#: of a model that is working. The browser port makes the same change for the
+#: same reason (``web/browser-agent.js``, ``SILENCE_MS``).
+_STREAM_DONE = "[DONE]"
+
+
+def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
+    """Rebuild a streamed reply as the one response object the parsers know.
+
+    Returns ``None`` when the body carried no server-sent events at all, which
+    is exactly what a service that accepted ``stream`` and answered with a
+    single JSON object looks like; the caller then parses the body as before.
+    Nothing downstream has to learn about streaming: every check on the reply
+    -- MiniMax's ``base_resp``, a ``length`` finish, an Anthropic
+    ``max_tokens`` stop, the ``<think>`` strip -- reads the same shape it
+    always did.
+
+    Thinking is read and discarded rather than concatenated. MiniMax's
+    ``reasoning_content`` and Anthropic's ``thinking_delta`` are not the
+    answer, and letting either through is the precise mistake that separating
+    them was meant to prevent.
+    """
+    answer: list[str] = []
+    finish: str | None = None
+    stop: str | None = None
+    failure: Any = None
+    seen = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue                 # `event:` lines, comments, blank framing
+        # One `data:` line is enough to know this is a stream, even if it is
+        # only the terminator. A stream that carried no completion must reach
+        # the parser as an empty reply -- "holds no message content" -- and not
+        # be mistaken for a body that was never a stream and re-parsed as JSON.
+        seen = True
+        data = line[len("data:"):].strip()
+        if not data or data == _STREAM_DONE:
+            continue
+        try:
+            event = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        if event.get("error"):
+            failure = {"error": event["error"]}
+            continue
+        reported = event.get("base_resp")
+        if isinstance(reported, Mapping) and reported.get("status_code"):
+            failure = {"base_resp": dict(reported)}
+            continue
+        if protocol == "anthropic_messages":
+            kind = event.get("type")
+            delta = event.get("delta")
+            if kind == "content_block_delta" and isinstance(delta, Mapping):
+                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                    answer.append(delta["text"])
+            elif kind == "message_delta" and isinstance(delta, Mapping):
+                if isinstance(delta.get("stop_reason"), str):
+                    stop = delta["stop_reason"]
+            elif kind == "error":
+                failure = {"error": event.get("error") or event}
+            continue
+        choices = event.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        first = choices[0]
+        if not isinstance(first, Mapping):
+            continue
+        delta = first.get("delta")
+        if isinstance(delta, Mapping):
+            piece = delta.get("content")
+            if isinstance(piece, str):
+                answer.append(piece)
+            elif isinstance(piece, list):
+                answer.extend(part["text"] for part in piece
+                              if isinstance(part, Mapping) and isinstance(part.get("text"), str))
+        if isinstance(first.get("finish_reason"), str):
+            finish = first["finish_reason"]
+    if not seen:
+        return None
+    if failure is not None:
+        return failure
+    if protocol == "anthropic_messages":
+        return {"content": [{"type": "text", "text": "".join(answer)}],
+                "stop_reason": stop}
+    return {"choices": [{"finish_reason": finish,
+                         "message": {"content": "".join(answer)}}]}
+
+
+def read_reply(raw: bytes | str, protocol: str) -> Any:
+    """The reply as one object, however it arrived -- streamed or whole."""
+    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    payload = accumulate_stream(text, protocol)
+    return json.loads(text) if payload is None else payload
 
 
 def _fold_system(body: dict[str, Any]) -> str:
@@ -531,7 +644,8 @@ class AnthropicMessagesClient(LLMClient):
 
     def __init__(self, model: str, *, max_tokens: int = OPENING_OUTPUT_LIMIT,
                  api_key_env: str = "ANTHROPIC_API_KEY",
-                 endpoint: str | None = None, timeout_s: float = 60.0,
+                 endpoint: str | None = None,
+                 timeout_s: float = PROVIDER_SILENCE_SECONDS,
                  opener: Callable[..., Any] | None = None) -> None:
         if not model or not model.strip():
             raise ValueError("a model identifier is required; there is no default")
@@ -552,9 +666,11 @@ class AnthropicMessagesClient(LLMClient):
         # This API requires an output limit, so one is sent. It is an opening
         # ask: a model with a lower ceiling names its number in a 400 and
         # adapt_request lowers the field to it, for this call and the next.
+        # Streamed, so the socket timeout bounds silence rather than the
+        # length of the answer; see accumulate_stream.
         body = {"model": self.model, "max_tokens": self.max_tokens,
                 "system": system, "messages": messages,
-                "temperature": temperature}
+                "temperature": temperature, "stream": True}
         # As in the OpenAI-compatible client: a 400 names the change it wants
         # -- an older model's output ceiling, most often -- and that one change
         # is made and recorded. Anything else is raised as it stands.
@@ -568,7 +684,7 @@ class AnthropicMessagesClient(LLMClient):
                          "content-type": "application/json"})
             try:
                 with self._opener(request, timeout=self.timeout_s) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
+                    payload = read_reply(response.read(), "anthropic_messages")
                 break
             except urllib.error.HTTPError as exc:
                 detail = ""

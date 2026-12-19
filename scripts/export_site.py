@@ -50,12 +50,14 @@ REQUIRED = ("index.html", "styles.css", "app.js", "browser-agent.js",
             "endpoint.js", "reference-tools.js", "reference-data.json", "config.json",
             "agents.js", "agent-catalog.json", "compute-ui.js", "engine-client.js",
             "engine-install.js", "engine-worker.js", "structure.js", "structure-viewer.js",
-            "structure-agent.js", "visuals.js", "structure-pins.json")
+            "structure-agent.js", "visuals.js", "structure-pins.json",
+            "framework-tools.js", "framework-ui.js")
 
 #: What index.html must still reference, or the page would not load.
 PAGE_ASSETS = ("styles.css", "app.js", "browser-agent.js", "endpoint.js", "reference-tools.js",
                "agents.js", "compute-ui.js", "engine-client.js", "engine-install.js",
-               "structure.js", "structure-viewer.js", "structure-agent.js", "visuals.js")
+               "structure.js", "structure-viewer.js", "structure-agent.js", "visuals.js",
+               "framework-tools.js", "framework-ui.js")
 
 #: A redirect target is embedded in HTML, JavaScript, JSON and several servers'
 #: config languages, so it is held to the characters none of them treat as syntax.

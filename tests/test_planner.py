@@ -21,7 +21,8 @@ from eagent.harness.approval import BATCH_GATE, CRITERIA_GATE, REACTION_GATE
 from eagent.harness.controller import (
     ControllerHooks, ResearchController, RunOutcome, Stage,
 )
-from eagent.harness.llm import CallbackClient, EchoClient, LLMClient
+from eagent.harness.llm import (PROVIDER_SILENCE_SECONDS, CallbackClient,
+                                EchoClient, LLMClient)
 from eagent.harness.planner import (
     LLMPlanner, PlannerError, WIDENABLE_ARGUMENTS, scan_for_unpublished_content,
 )
@@ -499,7 +500,10 @@ class TestAnthropicClient(unittest.TestCase):
         self.assertEqual(body["system"], "sys")
         self.assertEqual(body["model"], "some-model")
         self.assertNotIn("seed", body)            # the API has none
-        self.assertEqual(timeout, 60.0)
+        # Streamed, so the socket timeout below bounds silence rather than how
+        # long the model takes: urllib applies it to each read.
+        self.assertIs(body["stream"], True)
+        self.assertEqual(timeout, PROVIDER_SILENCE_SECONDS)
 
     def test_text_blocks_are_joined_and_others_ignored(self) -> None:
         client, _ = self.client({"content": [

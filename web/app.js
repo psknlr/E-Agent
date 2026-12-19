@@ -44,6 +44,11 @@
   // Counts cleared conversations: a browser run started before a reset does not
   // answer into the conversation that follows it.
   let conversation = 0;
+  // Backend mode waits on the server’s own bounded tool loop, which allows a
+  // whole run of 900 s (harness LoopLimits.max_wall_seconds). This only has to
+  // outlast it, so a long run ends with the backend’s own explanation rather
+  // than with this blunt abort. It was 245 s, which cut the loop short.
+  const BACKEND_CHAT_TIMEOUT_MS = 960000;
   const verdictKind = { reachable: "ok", wrong_path: "warn", provider_error: "warn", blocked: "bad", unreachable: "bad", timeout: "bad" };
   const localHost = (hostname) => ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
   const make = (tag, className, text) => {
@@ -76,6 +81,13 @@
   })();
   // The structure view is offered to the model only in browser mode, where it runs.
   const structureArgument = () => (visuals && state.execution === "browser" ? { structures: visuals.loader } : {});
+  // The public enzymology resources (UniProtKB, InterPro, PDBe, AlphaFold DB, Rhea).
+  // They read over the network, so they obey the same download consent the structure
+  // views do: one switch covers everything this page fetches from a third party.
+  const frameworks = window.EAgentFrameworkTools
+    ? window.EAgentFrameworkTools.createClient({ allowDownloads: () => (visuals ? visuals.downloadsAllowed() : true) })
+    : null;
+  const frameworkArgument = () => (frameworks && state.execution === "browser" ? { frameworks } : {});
   const visualRun = (label) => (visuals ? visuals.run(ui.messages, { label }) : null);
 
   function validateBackend(value) {
@@ -255,7 +267,7 @@
     status("Loading browser tools", "Preparing local calculations and enzyme evidence. No backend connection is required.", "checking");
     try {
       if (!window.EAgentBrowserRuntime?.prepare) throw new Error("Browser runtime did not load. Refresh this page to load the latest E-Agent scripts.");
-      const data = await window.EAgentBrowserRuntime.prepare({ signal: controller.signal, ...structureArgument() });
+      const data = await window.EAgentBrowserRuntime.prepare({ signal: controller.signal, ...structureArgument(), ...frameworkArgument() });
       if (generation !== state.generation) return;
       if (data?.runtime_ready !== true || !Array.isArray(data.tools)) throw new Error("The browser tools could not be prepared. Reload them and try again.");
       showHealth({ ...data, ready: false, authentication_required: false });
@@ -756,7 +768,7 @@
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 960000);
     try {
       return await window.EAgentBrowserRuntime.chat({
-        message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...(onResult ? { onResult } : {}),
+        message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...frameworkArgument(), ...(onResult ? { onResult } : {}),
         onProgress: (detail) => {
           if (generation === state.generation && typeof detail === "string") ui.progressLabel.textContent = detail;
         },
@@ -806,7 +818,7 @@
     try {
       const headers = { "Content-Type": "application/json", Accept: "application/json" };
       if (state.token) headers.Authorization = "Bearer " + state.token;
-      const data = state.execution === "browser" ? await browserChat(message, history, configuration, generation, onResult) : await jsonRequest(state.backend + "/api/chat", { method: "POST", headers, body: payload }, 245000);
+      const data = state.execution === "browser" ? await browserChat(message, history, configuration, generation, onResult) : await jsonRequest(state.backend + "/api/chat", { method: "POST", headers, body: payload }, BACKEND_CHAT_TIMEOUT_MS);
       if (generation !== state.generation) return;
       if (typeof data.answer !== "string" || !data.answer.trim()) throw new Error("The agent returned no answer. Check the tool trace before retrying.");
       const article = appendMessage("assistant", data.answer);
@@ -884,7 +896,7 @@
     const visual = visualRun("STRUCTURE · RUN IN THE BROWSER");
     const visualArgument = visual ? { onResult: (result) => { if (current()) { visual.add(result); scrollToLatest(); } } } : {};
     try {
-      const data = await window.EAgentBrowserRuntime.local({ message, ...computeArgument(), ...structureArgument(), ...visualArgument });
+      const data = await window.EAgentBrowserRuntime.local({ message, ...computeArgument(), ...structureArgument(), ...frameworkArgument(), ...visualArgument });
       if (!current()) return;
       const article = appendMessage("assistant", data.answer, false, computeOption() ? "BROWSER AGENTS · NO MODEL" : "BROWSER TOOLS · NO MODEL");
       visual?.attach(article);

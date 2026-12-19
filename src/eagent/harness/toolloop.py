@@ -126,7 +126,13 @@ class LoopLimits:
     max_calls_per_turn: int = 4
     max_calls_total: int = 20
     max_result_bytes: int = 8_000
-    max_wall_seconds: float = 120.0
+    #: A whole run of up to ``max_turns`` turns. A reasoning model can think
+    #: for minutes on one hard question, so a budget in the low hundreds of
+    #: seconds ends runs that are working; with every provider request
+    #: streamed this is a bound on a runaway loop rather than on a model that
+    #: takes its time. The browser port uses the same number
+    #: (``web/browser-agent.js``, ``LIMITS.max_wall_seconds``).
+    max_wall_seconds: float = 900.0
 
     def __post_init__(self) -> None:
         for name, value in (("max_turns", self.max_turns),

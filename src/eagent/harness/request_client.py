@@ -18,8 +18,9 @@ from urllib.parse import quote, quote_plus, urlsplit
 import urllib.error
 import urllib.request
 
-from .llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT, LLMClient,
-                  LLMError, adapt_request, new_memo, replay_adaptations)
+from .llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT,
+                  PROVIDER_SILENCE_SECONDS, LLMClient, LLMError, adapt_request,
+                  new_memo, read_reply, replay_adaptations)
 
 PROVIDER_PROTOCOLS = {
     "minimax": "openai_chat", "minimax_cn": "openai_chat", "openai": "openai_chat",
@@ -30,6 +31,11 @@ PROVIDER_PROTOCOLS = {
 MINIMAX_PROVIDERS = frozenset({"minimax", "minimax_cn"})
 PROTOCOLS = {"openai_chat", "anthropic_messages"}
 MAX_RESPONSE_BYTES = 2_097_152
+#: A streamed reply is read with a larger ceiling than the object it yields.
+#: Every event carries its own `data: ` framing and its own JSON envelope, and
+#: a reasoning model's discarded thinking crosses the wire too, so the bytes
+#: read are legitimately several times the answer that survives them.
+MAX_STREAM_BYTES = 16_777_216
 REDACTABLE_SECRET_LENGTH = 8
 
 
@@ -212,7 +218,8 @@ class RequestModelClient(LLMClient):
     runs_remotely = True
 
     def __init__(self, config: RequestModelConfig, *, allow_local: bool = False,
-                 max_tokens: int = OPENING_OUTPUT_LIMIT, timeout_s: float = 60.0,
+                 max_tokens: int = OPENING_OUTPUT_LIMIT,
+                 timeout_s: float = PROVIDER_SILENCE_SECONDS,
                  opener: Callable[..., Any] | None = None) -> None:
         self.config = config
         self.allow_local = allow_local
@@ -255,6 +262,11 @@ class RequestModelClient(LLMClient):
             # are omitted.
             if config.provider in MINIMAX_PROVIDERS:
                 body["reasoning_split"] = True
+        # Streamed in both formats, so the socket timeout bounds silence rather
+        # than the length of the answer: urllib applies it to each read, and an
+        # unstreamed reply that takes minutes to generate is minutes of silence.
+        # See llm.accumulate_stream; a service that refuses says so in its 400.
+        body["stream"] = True
         # A 400 is the one status a differently written request could satisfy.
         # The service names the change, that one change is made and recorded,
         # and what it asked for is remembered for this client's later calls.
@@ -271,10 +283,10 @@ class RequestModelClient(LLMClient):
                     status = int(getattr(response, "status", 200) or 200)
                     if 300 <= status < 400:
                         raise LLMError("The API endpoint redirected; use its final URL in model settings.")
-                    raw = response.read(MAX_RESPONSE_BYTES + 1)
-                    if len(raw) > MAX_RESPONSE_BYTES:
+                    raw = response.read(MAX_STREAM_BYTES + 1)
+                    if len(raw) > MAX_STREAM_BYTES:
                         raise LLMError("The provider response exceeded the size limit.")
-                    payload = json.loads(raw.decode("utf-8"))
+                    payload = read_reply(raw, config.protocol)
                 break
             except urllib.error.HTTPError as exc:
                 if 300 <= exc.code < 400:

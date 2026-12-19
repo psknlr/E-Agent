@@ -308,7 +308,8 @@ scripts/          the evidence-bundle, compute-engine and site-export builders
 | [`docs/DATA_LAYER.md`](docs/DATA_LAYER.md) | The six-layer data architecture, joins, identity ladder, lineage, snapshots. *(owned elsewhere)* |
 | [`docs/DATASOURCES.md`](docs/DATASOURCES.md) | The 49 registered sources and the specific caution attached to each. *(owned elsewhere)* |
 | [`docs/HOUSE_DATABASE.md`](docs/HOUSE_DATABASE.md) | The project's own per-substrate database and its four storage-layer refusals. *(owned elsewhere)* |
-| [`docs/WEB_CHAT.md`](docs/WEB_CHAT.md) | The browser chat and optional Python backend: run modes, provider presets, templates, 3D structure views, and the status the runtime actually reports. |
+| [`docs/WEB_CHAT.md`](docs/WEB_CHAT.md) | The browser chat and optional Python backend: run modes, provider presets, templates, 3D structure views, the public-resource tools, and the status the runtime actually reports. |
+| [`docs/FRAMEWORK_TOOLS.md`](docs/FRAMEWORK_TOOLS.md) | The seven tools that read the public resources live from the browser — UniProtKB, InterPro, PDBe SIFTS, AlphaFold DB, Rhea, and conservation computed on your CPU — the claim kind each result carries, what they refuse to do, and what each one draws. |
 | [`docs/ENGINE.md`](docs/ENGINE.md) | The model API as controller and the agents on your device: the compute agents (including a run of the project's own controller), which pipeline steps can and cannot run in a browser, how a computed number becomes citable, the security model, the pinned and hash-checked WebAssembly build, and how to add an agent. |
 | [`docs/DEPLOY_ENZYME_IMPF.md`](docs/DEPLOY_ENZYME_IMPF.md) | Lead a domain (e.g. `enzyme.impf.ai`) to the GitHub Pages site with a redirect, or serve your own copy: the portable export, per-host steps, DNS and the CORS note. |
 | [`examples/walkthrough.md`](examples/walkthrough.md) | The pilot task, end to end, with the real commands and their real output. |
@@ -327,7 +328,17 @@ interactive 3D view in the chat, downloaded from the RCSB PDB only when it is
 shown. The audited entries are checked against their pinned SHA-256. Each
 view's reaction-site distance, angle and pocket are measured in the browser by a
 port of the project's structure reader, with conformers explicit, and are
-citable like any other number. The model API acts as the controller that routes a
+citable like any other number. Seven further tools read the field's own
+public resources live from the browser, with no backend and no account —
+UniProtKB (search and entry), InterPro, PDBe SIFTS, AlphaFold DB and Rhea, plus
+a conservation profile the browser computes with the project's own aligner. Each
+result carries the kind of claim it is (experimental, curated, a reaction that
+names no protein, a prediction, or computed here), is citable like any other
+number, and is drawn in the conversation as a domain track, a coverage track, a
+per-residue confidence line, a conservation line, a candidate table or the
+equation. Nothing there scores or ranks a design, and a resource that cannot be
+reached produces a refusal naming it, never a record. See
+[`docs/FRAMEWORK_TOOLS.md`](docs/FRAMEWORK_TOOLS.md). The model API acts as the controller that routes a
 question to agents; an optional **compute engine** runs eight of them as the
 project's own Python compiled to WebAssembly, on the visitor's CPU (alignment,
 sequence distance, Wilson intervals, geometry, variant checks, task gate reports,

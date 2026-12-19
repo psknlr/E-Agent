@@ -18,7 +18,7 @@
     keyHelp: byId("provider-key-help"), apiHelp: byId("api-url-help"), scopeHelp: byId("scope-help"), toolsTitle: byId("tools-title"),
     progressLabel: byId("progress-label"), apiResolved: byId("api-url-resolved"),
     testBox: byId("connection-test-box"), testButton: byId("test-connection"), testResult: byId("connection-test"),
-    runLocal: byId("run-local"),
+    runLocal: byId("run-local"), askOpen: byId("ask-open"),
     structureForm: byId("structure-open"), structureId: byId("structure-id"), structureFile: byId("structure-file"),
     structureFileButton: byId("structure-file-button"), structureDownloads: byId("structure-downloads"), structureError: byId("structure-error"),
     structurePicks: byId("structure-picks"), structurePanel: byId("structures-panel"),
@@ -177,6 +177,10 @@
     const localReady = state.execution === "browser" && state.health?.runtime_ready === true;
     ui.runLocal.hidden = state.execution !== "browser";
     ui.runLocal.disabled = state.busy || state.connecting || localRunning || !localReady || !ui.message.value.trim();
+    // Asking without evidence still needs the selected API and its key; it does
+    // not need the reference bundle, because it never reads it.
+    ui.askOpen.hidden = state.execution !== "browser";
+    ui.askOpen.disabled = state.busy || state.connecting || localRunning || !configured || !ui.message.value.trim();
     ui.cancel.hidden = !state.busy;
     ui.progress.hidden = !state.busy;
     ui.message.disabled = state.busy;
@@ -655,10 +659,15 @@
         notices.push("Not independently verified on turn " + turn.turn + ": " + guard.declared_quantities.map(String).join(", ") + ". Each is cited to a calculation of that very number, which restates it and does not check it.");
       }
     }
+    // An open answer is not checked at all, and the transcript says that in
+    // words rather than leaving it to be inferred from a missing guard record.
+    if (typeof transcript.citation_guard === "string" && transcript.citation_guard) notices.push("Citation guard: " + transcript.citation_guard);
     if (failed) notices.push(failed + " tool call" + (failed === 1 ? "" : "s") + " failed or refused. Review the trace below.");
     if (response.warnings) notices.push(typeof response.warnings === "string" ? response.warnings : safeJson(response.warnings));
     if (notices.length) article.append(make("div", "run-notice", notices.join("\n\n")));
-    if (transcript.caveat) article.append(make("div", "run-notice neutral", transcript.caveat));
+    // An evidence-backed run’s caveat is background. An open answer’s caveat is
+    // the most important line in the message, so it is not dressed as background.
+    if (transcript.caveat) article.append(make("div", "run-notice" + (transcript.evidence_backed === false ? "" : " neutral"), transcript.caveat));
     // "Run ended" adds nothing when it only repeats the provider error shown above.
     const repeatsProviderError = turns.some((turn) => typeof turn.provider_error === "string" && turn.provider_error && String(transcript.stopped_because || "").endsWith(turn.provider_error));
     if (transcript.stopped_because && !repeatsProviderError) {
@@ -739,7 +748,12 @@
     const controller = new AbortController();
     state.controller = controller;
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 245000);
+    // A last resort, deliberately longer than the runtime's own wall clock
+    // (LIMITS.max_wall_seconds) so that a run which overruns is ended by the
+    // runtime, with a transcript and a sentence saying what happened, rather
+    // than by this blunt abort. Before streaming this was 245 s and cut off
+    // reasoning models that were still working.
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 960000);
     try {
       return await window.EAgentBrowserRuntime.chat({
         message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...(onResult ? { onResult } : {}),
@@ -886,6 +900,67 @@
     }
   }
 
+  // Ask the selected model with no evidence tools and no reference bundle. The
+  // same key, the same API and the same streaming as Send question, but one
+  // request and no tool loop, so the answer is the model’s own knowledge. It is
+  // labelled as that in the heading, in the rail colour, in the caveat under it
+  // and in the conversation a later request sends -- an evidence-backed answer
+  // and an open one are never allowed to look alike.
+  async function runOpen() {
+    const message = ui.message.value.trim();
+    if (state.execution !== "browser" || state.busy || state.connecting || localRunning || !message) return;
+    if (configurationIssue() || typeof window.EAgentBrowserRuntime?.openChat !== "function") return;
+    let configuration;
+    try { configuration = modelConfig(); } catch (error) { templateFeedback(error.message, true); refreshConfigurationStatus(); return; }
+    if (!configuration) return;
+    const generation = state.generation;
+    const history = recentHistory(message, configuration);
+    appendMessage("user", message);
+    ui.message.value = "";
+    resizeInput();
+    state.busy = true;
+    syncComposer();
+    ui.progressLabel.textContent = "Asking your model API without the evidence tools…";
+    status("Request running", "Waiting for an open answer. No E-Agent tool will run and nothing will be read from the evidence bundle.", "checking");
+    scrollToLatest();
+    const controller = new AbortController();
+    state.controller = controller;
+    try {
+      const data = await window.EAgentBrowserRuntime.openChat({
+        message, history, model_config: configuration, signal: controller.signal,
+        onProgress: (detail) => { if (generation === state.generation && typeof detail === "string") ui.progressLabel.textContent = detail; },
+      });
+      if (generation !== state.generation) return;
+      if (typeof data.answer !== "string" || !data.answer.trim()) throw new Error("The model returned no open answer.");
+      const article = appendMessage("assistant", data.answer, false, "OPEN ANSWER · NOT EVIDENCE-BACKED");
+      article.classList.add("open-answer");
+      addTrace(article, data.transcript, data);
+      const mark = window.EAgentBrowserRuntime.OPEN_HISTORY_MARK || "";
+      state.history.push({ role: "user", content: message }, { role: "assistant", content: mark + data.answer });
+      state.verified = data.completion_verified === true;
+      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = [data.model_config.provider, data.model_config.model].filter((value) => typeof value === "string").join(" · ");
+      if (state.verified) status("Chat ready", "Your selected model API answered. This answer used no E-Agent tool and cites no evidence; send the same question with Send question for an answer built from the bundle.", "ready");
+      else status("Ready to verify", "A response was returned, but model completion was not verified. Review the trace.", "configured");
+    } catch (error) {
+      if (generation !== state.generation) return;
+      const article = appendMessage("assistant", error.message + "\n\nYour question was not added to the model’s conversation history. You can edit it and retry after resolving the issue.", true);
+      if (error instanceof TypeError) article.append(make("div", "run-notice neutral", "The browser could not reach the model API. Check the API URL and that it allows cross-origin requests (CORS)."));
+      if (error.data?.transcript) addTrace(article, error.data.transcript, error.data);
+      state.verified = false;
+      status(error.message.startsWith("Request cancelled") ? "Request cancelled" : "Model request failed", error.message + " Browser tools remain loaded. Check Model settings and retry.", "error");
+      ui.message.value = message;
+      resizeInput();
+    } finally {
+      if (state.controller === controller) state.controller = null;
+      if (generation === state.generation) {
+        state.busy = false;
+        syncComposer();
+        scrollToLatest();
+        ui.message.focus({ preventScroll: true });
+      }
+    }
+  }
+
   // ---- the Structures panel: open a PDB entry or a file, and the download switch ----
   function structureProblem(message) {
     ui.structureError.textContent = message || "";
@@ -969,6 +1044,7 @@
   });
   ui.testButton.addEventListener("click", testConnection);
   ui.runLocal.addEventListener("click", () => runLocal());
+  ui.askOpen.addEventListener("click", () => runOpen());
   ui.saveTemplate.addEventListener("click", saveTemplate);
   ui.exportTemplate.addEventListener("click", exportTemplate);
   ui.importTemplate.addEventListener("click", () => ui.templateFile.click());

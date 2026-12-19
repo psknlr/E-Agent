@@ -30,13 +30,21 @@ PROVIDER_PROTOCOLS = {
 MINIMAX_PROVIDERS = frozenset({"minimax", "minimax_cn"})
 PROTOCOLS = {"openai_chat", "anthropic_messages"}
 MAX_RESPONSE_BYTES = 2_097_152
+REDACTABLE_SECRET_LENGTH = 8
 
 
 def redact_credentials(text: str, secrets: Iterable[str]) -> str:
-    """Remove literal, JSON-escaped and URL-escaped credential representations."""
+    """Remove literal, JSON-escaped and URL-escaped credential representations.
+
+    Only a secret of at least ``REDACTABLE_SECRET_LENGTH`` characters is
+    searched for. A shorter one cannot be a real credential, and looking for it
+    mangles ordinary prose -- a one-character secret turns every answer and
+    transcript into redaction markers. ``providers.redact`` applies the same
+    floor, as does the browser port in ``web/browser-agent.js``.
+    """
     variants: set[str] = set()
     for secret in secrets:
-        if not isinstance(secret, str) or not secret:
+        if not isinstance(secret, str) or len(secret) < REDACTABLE_SECRET_LENGTH:
             continue
         variants.update((secret, quote(secret, safe=""), quote_plus(secret, safe="")))
         escaped = secret

@@ -12,6 +12,9 @@ alignment, intervals, geometry, variant checks, task gate reports and a run
 of the project's own controller. The chat
 displays the answer, citations, guard results and tool transcript. Follow-up
 questions include a bounded conversation history. A Python backend is optional.
+Two buttons sit beside Send: **Run in browser** answers from the bundle with no
+model at all, and **Ask without evidence** asks the model with no bundle — a
+clearly labelled open answer for questions the evidence cannot reach.
 See [`ENGINE.md`](ENGINE.md) for how the compute agents work.
 
 ## Run directly in your browser
@@ -199,7 +202,7 @@ written: OpenAI's reasoning models reject `max_tokens` and name
 [deprecated `max_tokens`](https://platform.minimax.io/docs/api-reference/text/api/openapi-chat-openai.json)
 in favour of the same field, older Claude models cap the output below the 8192
 asked for where a limit is required, some models have no system role, and a
-gateway may not know an extra such as `reasoning_split`. A table of model names
+gateway may not know an extra such as `reasoning_split` or refuse to stream at all. A table of model names
 for that is wrong by the next release, so this page keeps none.
 
 Instead, a **400** is read for the one thing it asks to be changed, that change
@@ -209,7 +212,8 @@ and no rewriting answers it. The changes it will make are: moving the output
 limit to the field the refusal names, lowering it to a ceiling the refusal
 states, supplying a limit a service requires although its own format makes the
 field optional, moving the system instructions into the first user message
-(losing none of them), and dropping an extra the refusal names. The model and
+(losing none of them), and dropping an extra the refusal names — including
+`stream` itself, after which the reply is read whole rather than as it arrives. The model and
 the messages are never dropped, and a refusal that names nothing recognisable
 is reported as it stands.
 
@@ -284,6 +288,79 @@ Two cases do send one, and both are asks rather than claims:
 Either way the change is listed in the answer's notice, like every other
 adaptation. If a reply is cut off, the agent says so rather than presenting a
 truncated answer: *The provider reply reached its output token limit.*
+
+## How long a request may take
+
+**Every provider request is streamed** (`stream: true`, in both wire formats),
+and the page reads the reply as it is written. That is what makes an uncapped
+answer safe to ask for, and it is also what a timeout should be measured
+against: a reasoning model working on a hard question and a stalled connection
+both take a long time, but only the stalled one stops sending bytes.
+
+So the page bounds **silence, not duration**:
+
+- **120 s without a single byte** ends the request. The timer restarts on every
+  chunk that arrives, so a model that keeps writing is never ended for being
+  slow. The notice says exactly that: *The model API stopped sending data for
+  120 s and the request was ended; no completion was verified.* Whatever had
+  arrived is discarded rather than shown as if it were a complete answer.
+- **900 s for a whole run** of up to six turns. This is a bound on a runaway
+  loop, not on a model that takes its time.
+
+While a request is in flight the page says what is actually arriving — *The
+model is thinking… 4,210 characters so far*, then *Receiving the answer from
+minimax… 151 characters* — so a long wait reads as work rather than as a frozen
+spinner, and **Cancel** is available throughout.
+
+A service that will not accept `stream` says so in a 400; the field is then
+dropped and the request sent again unstreamed, and the change is reported like
+any other adaptation.
+
+> Earlier versions waited 60 s for a whole, unstreamed reply and then reported
+> *The model API request timed out; no completion was verified* with an empty
+> answer and no tool calls. A reasoning model answering an open-ended design
+> question exceeds 60 s routinely, so that ceiling ended runs that were working.
+
+## Ask without evidence: a labelled open answer
+
+The evidence tools answer from the published bundle and refuse what the bundle
+does not hold. Ask for a carbonyltransferase from the gut microbiota and
+**Send question** will tell you, correctly, that the bundle covers
+ketoreductases and holds no such enzyme. That is the right answer about the
+evidence and a useless one for designing anything.
+
+**Ask without evidence**, beside Send, puts the question to your selected model
+**alone**:
+
+- **One request, no tool loop.** The reference bundle is never opened — it is
+  not even fetched — no tool is offered, and the model has nothing of this
+  project's data to read. It therefore works even when the bundle cannot be
+  downloaded.
+- **No citation or numeric check.** The guard that refuses an uncited quantity
+  in evidence mode does not run here. It is not waived: there is nothing for it
+  to check the answer against, because no bundle reading went into it.
+- **Said in the answer, not only in the small print.** The message is headed
+  `OPEN ANSWER · NOT EVIDENCE-BACKED`, its rail and label are amber rather than
+  green, and the notice under it reads *This answer is not evidence-backed … so
+  every number, sequence, accession, organism and reference in it is unverified
+  here and may be wrong.* The transcript records
+  `execution: "browser-open"`, `evidence_backed: false`, `tools_offered: []` and
+  a `citation_guard` field that says in words that no check was run.
+- **It cannot contaminate a sourced answer.** An open answer enters the
+  conversation prefixed `[open answer — the model's own knowledge, not E-Agent
+  evidence]`, and a later evidence-mode request tells the model what that mark
+  means: *nothing in it may be cited or treated as established.*
+- **The model is asked to mark its own uncertainty too.** Its instructions
+  require it to say, in the same sentence as any number, accession, organism or
+  PDB ID, how sure it is and that the value is unverified here — but the page
+  does not rely on that. The separation above holds whatever the model writes.
+
+It is also the quickest way to prove your API key and model name work at all:
+`completion_verified` is true when the selected API really answered, while
+`evidence_backed` stays false.
+
+For anything that has to be sourced, ask the same question with **Send
+question**.
 
 ## Run in browser: compute without a model
 

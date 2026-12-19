@@ -143,6 +143,27 @@ not license a line, and a citation placed *before* a number backs nothing.
 > "the distance is 3.6 Å and the pLDDT is 42 `[cite …]`" — refused; one
 > citation, two numbers, and only the second one is backed.
 
+`field` is the path to the value inside the result: keys joined by dots and a
+list item by its number (`entries.2.pdb_id`, `ligand_rscc.0`), because a citation
+ends at the first `]` and a bracketed item could never be written in one. The
+browser bundle (`scripts/build_browser_bundle.py`) names every field of a stored
+result that way and `describe` in `web/reference-tools.js` does the same for a
+result computed in the page, so what a tool lets a model cite and what the guard
+checks are the same list. A part of a row may be cited whole for a claim that is
+not a number, and backs a number only when it holds exactly one. A number
+written inside a sentence of a result (a note) is checked as a quotation of that
+sentence: the same value, to no more digits than the sentence gives, in the unit
+it was written with, and never a zero. A refusal names the citation it is about
+and the nearest names that exist; it never repairs the answer.
+
+A refused reply is not the end of a run while a turn is left. `ToolLoop` (and
+its browser port) discards the reply, runs none of its tool calls, sends the
+model the guard's own findings and checks the next reply from scratch, at most
+`LoopLimits.max_corrections` (2) times. The refused replies stay in the
+transcript, `guard_corrections` counts them and the caveat says that the answer
+shown was corrected. A model still refused after that ends the run, and the
+refused reply is never served as the answer.
+
 **`ModelTurn`** restricts a response to three shapes and nothing else:
 `tool_calls` (only against registered interfaces), `hypotheses` (each needing
 both a `test` and a `would_falsify`, or `validate_turn` rejects it as not
@@ -622,6 +643,18 @@ s⁻¹、mM/µM/nM、pLDDT、ee、kcat、Km、度），紧随其后必须带一�
 引用无法为整行背书，写在数字**之前**的引用什么也不支持。`method=read` 与 `method=rounded`
 会被逐格验证；`method=derived:...` 只记为"已声明未核验"，`NumericGuard(require_verified=True)`
 连这种也拒绝。
+
+`field` 是该数值在结果内部的路径：键之间用点连接，列表项用它的序号（`entries.2.pdb_id`、
+`ligand_rscc.0`）——因为引用在第一个 `]` 处结束，带方括号的列表项根本无法写进引用里。结果中
+的一整个部分（一个字典或列表）可以被整体引用，用于说明非数字的论断；只有它恰好只含一个数
+字时才能为某个数字背书。写在结果的一句话（例如备注）里的数字，按"引述"核对：数值相同、位数
+不超过原句、单位与原句一致、且不能是零。守卫的拒绝信息会指明是哪一条引用出了问题，并列出
+最接近的真实字段名，但绝不会替模型改写答案。
+
+被拒绝的回复不等于运行结束：只要还剩一轮，`ToolLoop`（及其浏览器版本）会丢弃该回复（其中的
+工具调用不执行），把守卫自己的发现告诉模型，再从头检查新回复，最多 `max_corrections`（2）
+次。被拒绝的回复保留在记录里，`guard_corrections` 计数，附注会说明所示答案经过了更正；若仍
+被拒绝，运行就此结束，被拒绝的回复绝不会当作答案提供。
 
 `ModelTurn` 只允许三种形状：`tool_calls`（只能调已注册接口）、`hypotheses`（必须同时给出
 `test` 和 `would_falsify`，否则 `validate_turn` 判为不可证伪）、`questions`（只有人能做的

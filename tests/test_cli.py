@@ -895,6 +895,48 @@ class ModelTests(CLICase):
         self.assertEqual(transcript["question"], "how many lineages?")
 
 
+    def _ask_strict(self, replies: list[str], *extra: str):
+        from eagent.harness.llm import EchoClient
+
+        scripted = EchoClient(replies)
+        out_path = self.tmp / "transcript.json"
+        with mock.patch("eagent.harness.providers.build_client", return_value=scripted):
+            result = self.invoke(["model", "ask", "what is its kcat?", "--provider", "openai",
+                                  "--model", "gpt-4o", "--allow-network", "--strict-citations",
+                                  "--out", str(out_path), *extra], offline=False)
+        import json as _json
+        return result, _json.loads(out_path.read_text(encoding="utf-8")), scripted
+
+    def test_a_refused_reply_is_handed_back_and_the_command_says_so(self) -> None:
+        import json as _json
+
+        result, transcript, scripted = self._ask_strict([
+            _json.dumps({"reasoning": "Its kcat is 30 s-1."}),
+            _json.dumps({"reasoning": "No record states a kcat."})])
+        self.assertEqual(result.exit_code, EXIT_OK, result.output)
+        self.assertIn("No record states a kcat.", result.output)
+        self.assertIn("guard corrections", result.output)
+        self.assertEqual(transcript["guard_corrections"], 1)
+        self.assertEqual(transcript["limits"]["max_corrections"], 2)
+        self.assertTrue(transcript["turns"][0]["guard"]["refused"])
+
+    def test_zero_corrections_stops_at_the_first_refusal(self) -> None:
+        import json as _json
+
+        result, transcript, scripted = self._ask_strict(
+            [_json.dumps({"reasoning": "Its kcat is 30 s-1."})], "--max-corrections", "0")
+        self.assertEqual(transcript["limits"]["max_corrections"], 0)
+        self.assertNotIn("guard_corrections", transcript)
+        self.assertEqual(transcript["answer"], "")
+        self.assertIn("the numeric guard refused the model's output", transcript["stopped_because"])
+        self.assertNotIn("guard corrections", result.output)
+
+    def test_a_negative_number_of_corrections_is_a_usage_error(self) -> None:
+        result = self.invoke(["model", "ask", "q", "--provider", "openai", "--model", "gpt-4o",
+                              "--allow-network", "--max-corrections", "-1"], offline=False)
+        self.assertEqual(result.exit_code, EXIT_USAGE)
+
+
 # ---------------------------------------------------------------------------
 # the package surface
 # ---------------------------------------------------------------------------

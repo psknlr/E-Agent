@@ -11,6 +11,8 @@
   // registers a row only after computing it; the model can only name one.
   const COMPUTED_ARTIFACTS = Object.freeze(['browser_calculation', 'engine_compute', 'browser_structure', 'framework_record']);
   const MAX_COMPUTED_ROWS = 500, MAX_COMPUTED_FIELDS = 2000;
+  // A part of a result is a path too, and a result of two thousand leaves nested a few deep holds more parts than leaves.
+  const MAX_COMPUTED_CONTAINERS = 4 * MAX_COMPUTED_FIELDS;
   const calculateSchema = {
     name: 'calculate', description: 'Compute a finite arithmetic expression locally; no code execution or network.',
     parameters: {expression: 'Arithmetic expression using numbers, + - * / % ^, parentheses, pi, e and approved math functions.'}
@@ -25,16 +27,19 @@
   // quantity); only a letter, digit, underscore or point before it makes it part
   // of a longer token. This must stay in step with MEASUREMENT_PATTERN in
   // src/eagent/harness/llm.py.
-  const measurement = () => /(?<![\w.])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(%|per\s?cent|pct\b|angstroms?|Å|A\b|nm|kcal\/mol|kJ\/mol|s-1|s\^-1|\/s|mM|[uµμ]M|nM|M\b|pLDDT|ee\b|kcat|Km|degrees?|deg\b|°)/gi;
+  const UNITS = '(%|per\\s?cent|pct\\b|angstroms?|Å|A\\b|nm|kcal\\/mol|kJ\\/mol|s-1|s\\^-1|\\/s|mM|[uµμ]M|nM|M\\b|pLDDT|ee\\b|kcat|Km|degrees?|deg\\b|°)';
+  const measurement = () => new RegExp('(?<![\\w.])([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?)\\s*' + UNITS, 'gi');
 
   const quantities = text => [...text.matchAll(measurement())].filter(match => !/^[amå]$/.test(match[2]));
 
   // The text as a person reads it. Full-width digits and signs, the angstrom and
   // micro signs and superscript forms become the characters the patterns know,
   // and so do the digits of other scripts. Without this, "９９．９％" and "٩٩ %" are
-  // the same claim as "99.9 %" that no pattern sees.
+  // the same claim as "99.9 %" that no pattern sees. The minus sign (U+2212) that
+  // typesetting puts before a negative number is a minus: read as no sign at all,
+  // "−3.2" would be the claim "3.2" and contradict the value it quotes.
   function readable(text) {
-    return text.normalize('NFKC').replace(/\p{Nd}/gu, char => {
+    return text.normalize('NFKC').replace(/\u2212/g, '-').replace(/\p{Nd}/gu, char => {
       const point = char.codePointAt(0);
       if (point < 128) return char;
       // Decimal digits come in unbroken runs of ten, zero first.
@@ -203,6 +208,107 @@
     return Math.abs(actual - number) <= Math.max(1e-9 * Math.max(Math.abs(actual), Math.abs(number)), 10 ** -(decimals + 6));
   }
 
+  // ---- what a citation can point at -------------------------------------------
+  // A result is named for citation by the paths of its leaves: its keys from the
+  // top, joined by dots, with a list item by its number (entries.2.pdb_id,
+  // ligand_rscc.0). A citation ends at the first "]", so a bracketed item such as
+  // entries[2] could never be written inside one, and no name here holds a
+  // bracket. Beside the leaves go the parts of a result a citation may point at
+  // whole (ligands), the numbers (null where a value is withheld) and the text
+  // that writes a number, which is all a number can be quoted from.
+  // scripts/build_browser_bundle.py derives the same for the stored results, and
+  // tests/browser-tools.test.cjs holds the two equal; a result computed in this
+  // browser is described here, by the one function every computed tool uses.
+  const MAX_TEXT_CHARS = 2000;
+  function describe(value, sha256) {
+    const fields = {}, names = [], containers = [], texts = {};
+    (function walk(node, path) {
+      const parts = Array.isArray(node) ? node.map((item, index) => [String(index), item])
+        : plainObject(node) ? Object.entries(node).filter(([name]) => name !== 'cite') : null;
+      if (!parts) {
+        names.push(path);
+        if (typeof node === 'number' && Number.isFinite(node)) fields[path] = node;
+        else if (node === null) fields[path] = null;
+        else if (typeof node === 'string' && node.length <= MAX_TEXT_CHARS && numbersWritten(node).length) texts[path] = node;
+        return;
+      }
+      for (const [name, item] of parts) {
+        const here = path ? `${path}.${name}` : name;
+        if (Array.isArray(item) || plainObject(item)) containers.push(here);
+        walk(item, here);
+      }
+    })(value, '');
+    return {sha256, fields, field_names: names, containers, texts};
+  }
+
+  // ---- a number quoted from text -------------------------------------------------
+  // Some of what the readers return is a sentence (a note on a selection, what a
+  // measure means) and a number written there can only be checked against that
+  // sentence. It is checked as a quotation: the number is written there, to no
+  // more digits than the text gives, with its unit where the model wrote one. It
+  // is never a zero, because a zero concentration is a detection limit and an
+  // absent value is not a zero, and no sentence about either backs one.
+  //
+  // A digit inside a longer token (Ser148, 6ZZO, 2a) is not a number there, and a
+  // hyphen is a minus only when it stands alone before the digits, not the dash in
+  // "105-107". A range writes its unit once, after its second number ("105-107
+  // degrees"), and it is the unit of both.
+  const NUMBER_TOKEN = /(?<![\w.])(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\w)/g;
+  const UNIT_AFTER = new RegExp('^\\s{0,2}' + UNITS, 'i');
+  function numbersWritten(text) {
+    const plain = readable(text), found = [];
+    for (const match of plain.matchAll(NUMBER_TOKEN)) {
+      const before = plain[match.index - 1], earlier = plain[match.index - 2];
+      const signed = (before === '-' || before === '+') && (earlier === undefined || /[\s(\[=:,;/]/.test(earlier));
+      const unit = UNIT_AFTER.exec(plain.slice(match.index + match[0].length));
+      found.push({text: (signed ? before : '') + match[0], unit: unit && !/^[amå]$/.test(unit[1]) ? unit[1] : '',
+        start: match.index, end: match.index + match[0].length});
+    }
+    for (let index = found.length - 2; index >= 0; index -= 1) {
+      const here = found[index], next = found[index + 1];
+      if (!here.unit && next.unit && /^\s*(?:[-\u2013\u2014]|to)\s*$/i.test(plain.slice(here.end, next.start - (/^[-+]/.test(next.text) ? 1 : 0)))) here.unit = next.unit;
+    }
+    return found;
+  }
+  const decimalPlaces = digits => (digits.split(/e/i)[0].split('.')[1] || '').length;
+  function quotedIn(text, written, unit) {
+    const number = Number(written);
+    if (!Number.isFinite(number) || number === 0) return false;
+    return numbersWritten(text).some(item => Number(item.text) === number && decimalPlaces(written) <= decimalPlaces(item.text)
+      && (!unit || (item.unit !== '' && proseUnit(item.unit) === proseUnit(unit))));
+  }
+
+  // ---- naming the field a citation should have used -----------------------------
+  // A citation to a field the row does not have is refused with the nearest names
+  // that it does, so the next attempt can be right. Nothing here is ever applied: a
+  // guess at what was meant is a suggestion in a message, not a repair of the answer.
+  function editDistance(a, b) {
+    if (Math.abs(a.length - b.length) > 2) return 3;
+    let row = Array.from({length: b.length + 1}, (_, index) => index);
+    for (let i = 1; i <= a.length; i += 1) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j += 1) next.push(Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)));
+      row = next;
+    }
+    return row[b.length];
+  }
+  const quoted = list => list.map(name => `“${name}”`).join(', ');
+  const listed = (list, count = 4) => quoted(list.slice(0, count)) + (list.length > count ? `, and ${list.length - count} more` : '');
+  function nearestNames(known, field) {
+    const parts = field.split('.');
+    // A prefix the result does not have: model.ligands.0.residue is ligands.0.residue here.
+    for (let drop = 1; drop < parts.length; drop += 1) {
+      const rest = parts.slice(drop).join('.');
+      if (known.includes(rest)) return [rest];
+    }
+    // The front of a path left off: pocket.2.closest_angstrom is focus.pocket.2.closest_angstrom.
+    const longer = known.filter(name => name.endsWith('.' + field)).sort();
+    if (longer.length) return longer.slice(0, 3);
+    // The right name spelled a little differently: resolution_a is resolution_A.
+    return known.map(name => [editDistance(name.toLowerCase(), field.toLowerCase()), name]).filter(([distance]) => distance <= 2)
+      .sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : 1)).slice(0, 3).map(([, name]) => name);
+  }
+
   // ---- routing a question to the stored tools without a model ---------------
   // This is a keyword lookup, not language understanding: it matches ids and
   // words in the question to the tools that can answer them, and it says why
@@ -358,7 +464,10 @@
       }
       const missing = ['artifact', 'sha256', 'row', 'field', 'method'].filter(key => !fields[key]);
       if (duplicate || missing.length || !/^[0-9a-f]{12,64}$/i.test(fields.sha256 || '')) {
-        problems.push(`${whole}: malformed citation${missing.length ? '; missing ' + missing.join(', ') : ''}.`);
+        // A citation ends at the first "]", so a field written entries[0] cuts it short
+        // there and leaves the method outside it: say what to write instead.
+        const bracket = span.body.includes('[') ? '; a citation ends at the first “]”, so write a list item by its number after a dot (entries.0), never in brackets' : '';
+        problems.push(`${whole}: malformed citation${missing.length ? '; missing ' + missing.join(', ') : ''}${bracket}.`);
         continue;
       }
       citations.push({...fields, sha256: fields.sha256.toLowerCase(), start: span.start, end: span.end});
@@ -379,8 +488,12 @@
     for (const artifact of Object.values(bundle.citation_rows)) {
       if (!plainObject(artifact)) throw new Error('The browser citation index is invalid.');
       for (const row of Object.values(artifact)) {
+        // containers and texts are optional: a bundle published before they existed
+        // still loads, and then only leaves can be cited.
         if (!plainObject(row) || !/^[0-9a-f]{64}$/.test(row.sha256 || '') || !plainObject(row.fields)
-            || !Array.isArray(row.field_names) || row.field_names.some(name => typeof name !== 'string')) {
+            || !Array.isArray(row.field_names) || row.field_names.some(name => typeof name !== 'string')
+            || (row.containers !== undefined && (!Array.isArray(row.containers) || row.containers.some(name => typeof name !== 'string')))
+            || (row.texts !== undefined && (!plainObject(row.texts) || Object.values(row.texts).some(text => typeof text !== 'string')))) {
           throw new Error('The browser citation index is invalid.');
         }
       }
@@ -401,7 +514,11 @@
           || !Array.isArray(entry.field_names) || entry.field_names.some(name => typeof name !== 'string')
           || Object.values(entry.fields).some(value => value !== null && !(typeof value === 'number' && Number.isFinite(value)))
           || Object.keys(entry.fields).length > MAX_COMPUTED_FIELDS || entry.field_names.length > MAX_COMPUTED_FIELDS
-          || (entry.literal !== undefined && typeof entry.literal !== 'boolean')) {
+          || (entry.literal !== undefined && typeof entry.literal !== 'boolean')
+          || (entry.containers !== undefined && (!Array.isArray(entry.containers) || entry.containers.length > MAX_COMPUTED_CONTAINERS
+            || entry.containers.some(name => typeof name !== 'string')))
+          || (entry.texts !== undefined && (!plainObject(entry.texts) || Object.keys(entry.texts).length > MAX_COMPUTED_FIELDS
+            || Object.values(entry.texts).some(text => typeof text !== 'string' || text.length > MAX_TEXT_CHARS)))) {
         throw new Error('A computed row needs a SHA-256 and bounded finite numeric fields.');
       }
       const rows = computed[artifact];
@@ -412,7 +529,8 @@
       if (Object.keys(rows).length >= MAX_COMPUTED_ROWS) throw new Error('Too many computed rows in one run.');
       // A row that only restates a number cannot verify it, so the guard counts a
       // number it backs as declared, not verified.
-      rows[row] = {sha256: entry.sha256, fields: clone(entry.fields), field_names: [...entry.field_names], literal: entry.literal === true};
+      rows[row] = {sha256: entry.sha256, fields: clone(entry.fields), field_names: [...entry.field_names],
+        containers: [...(entry.containers || [])], texts: clone(entry.texts || {}), literal: entry.literal === true};
     }
 
     async function execute(call) {
@@ -456,6 +574,59 @@
       return result;
     }
 
+    // Why a citation could not be followed to a row, in words that say what to write
+    // instead. Each says which citation it is about: a list of refusals that all read
+    // alike cannot be acted on.
+    function unknownRow(citation, row) {
+      const where = `${citation.artifact} row ${citation.row}`;
+      if (row) return `${where}: the digest ${citation.sha256.slice(0, 12)}… is not that row’s; copy the sha256 from the result’s own "cite".`;
+      const isComputed = COMPUTED_ARTIFACTS.includes(citation.artifact);
+      if (!isComputed && !own(data.citation_rows, citation.artifact)) {
+        const artifacts = [...Object.keys(data.citation_rows), ...COMPUTED_ARTIFACTS], near = nearestNames(artifacts, citation.artifact);
+        return `${where}: there is no artifact “${citation.artifact}”; ` + (near.length ? `did you mean ${quoted(near)}?` : `the artifacts are ${listed(artifacts, 8)}.`);
+      }
+      const rows = Object.keys(isComputed ? computed[citation.artifact] : data.citation_rows[citation.artifact]), near = nearestNames(rows, citation.row);
+      if (near.length) return `${where}: there is no such row${isComputed ? ' in this run' : ''}; did you mean ${quoted(near)}?`;
+      return `${where}: there is no such row` + (isComputed
+        ? ' in this run; cite the row in the "cite" of a result you were given.'
+        : `; the rows of ${citation.artifact} include ${listed(rows, 6)}.`);
+    }
+    function absentField(citation, row) {
+      const where = `${citation.artifact} row ${citation.row}`;
+      const near = nearestNames([...row.field_names, ...(row.containers || [])], citation.field);
+      if (near.length) return `${where}: there is no field “${citation.field}”; did you mean ${quoted(near)}?`;
+      return `${where}: there is no field “${citation.field}”; its fields begin ${listed([...new Set(row.field_names.map(name => name.split('.')[0]))], 8)}.`;
+    }
+
+    // Whether a number written beside a citation of this field is backed by what the
+    // row holds there; '' when it is, and why not when it is not. A number is backed
+    // by a number the row holds at that field (or the only value under it, when the
+    // field names a part of the row), to the rounding it was written at. A null
+    // there is a value the reference withholds and backs none. Failing a number,
+    // the text there backs it as a quotation (see quotedIn).
+    function backs(citation, row, written, unit) {
+      const field = citation.field, prefix = field + '.', parts = new Set(row.containers || []);
+      let name = field;
+      if (!own(row.fields, name) && parts.has(field)) {
+        const under = Object.keys(row.fields).filter(key => key.startsWith(prefix));
+        if (under.length > 1) return `“${field}” holds ${under.length} values (${listed(under, 3)}); cite the one this number came from.`;
+        if (under.length === 1) name = under[0];
+      }
+      if (own(row.fields, name)) {
+        const stored = row.fields[name];
+        if (stored === null) return `“${name}” is withheld in the reference (it holds no value), so it backs no number.`;
+        if (!agrees(written, stored)) return `“${name}” is ${stored} in the reference, not ${written}.`;
+        return unit ? unitProblem(citation.artifact, name, unit) : '';
+      }
+      const texts = row.texts || {};
+      const sentences = own(texts, field) ? [texts[field]]
+        : parts.has(field) ? Object.keys(texts).filter(key => key.startsWith(prefix)).map(key => texts[key]) : [];
+      if (sentences.some(sentence => quotedIn(sentence, written, unit))) return '';
+      return sentences.length
+        ? `“${field}” is text, which backs a number only as a quotation: it must write ${written}${unit ? ' ' + unit : ''} itself, to no more digits than it gives, and never as a zero.`
+        : `“${field}” holds no number, so it backs none.`;
+    }
+
     function inspect(text) {
       const report = {clean: false, fully_verified: false, summary: '', uncited_quantities: [],
         cited_quantities: [], verified_quantities: [], declared_quantities: [], broken_citations: []};
@@ -473,11 +644,11 @@
         }
         const method = citation.method.split(':', 1)[0].trim().toLowerCase();
         if (!row || !row.sha256.startsWith(citation.sha256)) {
-          report.broken_citations.push('Citation names an unknown artifact/row or mismatched data digest.');
-        } else if (!row.field_names.includes(citation.field)) {
-          report.broken_citations.push('Citation names a field absent from the exported source row.');
+          report.broken_citations.push(unknownRow(citation, row));
+        } else if (!row.field_names.includes(citation.field) && !(row.containers || []).includes(citation.field)) {
+          report.broken_citations.push(absentField(citation, row));
         } else if (!['read', 'rounded'].includes(method)) {
-          report.broken_citations.push('An uncomputed derivation must first use calculate.');
+          report.broken_citations.push(`${citation.artifact} row ${citation.row}, field “${citation.field}”: an uncomputed derivation must first use calculate.`);
         } else validRows.set(citation, row);
       }
       for (const old of text.matchAll(/\[(?:artifact|table|file|record|evidence):[^\]]{1,300}\]/gi)) {
@@ -508,11 +679,8 @@
         measuredCitations.add(citation);
         const row = validRows.get(citation);
         if (!row) return;
-        if (!own(row.fields, citation.field) || !agrees(match[1], row.fields[citation.field])) {
-          report.broken_citations.push(`${token}: the cited field is withheld, ambiguous, absent or contradicts the reference value.`); return;
-        }
-        const mismatch = unitProblem(citation.artifact, citation.field, match[2]);
-        if (mismatch) { report.broken_citations.push(`${token}: ${mismatch}`); return; }
+        const problem = backs(citation, row, match[1], match[2]);
+        if (problem) { report.broken_citations.push(`${token}: ${problem}`); return; }
         accept(token, row);
       });
       // Arithmetic and record counts may be unitless. Validate a cited plain
@@ -527,9 +695,9 @@
         if (!direct) continue;
         const number = direct[1], row = validRows.get(citation);
         report.cited_quantities.push(number);
-        if (!own(row.fields, citation.field) || !agrees(number, row.fields[citation.field])) {
-          report.broken_citations.push(`${number}: the cited plain number contradicts or is withheld by its source.`);
-        } else accept(number, row);
+        const problem = backs(citation, row, number, '');
+        if (problem) report.broken_citations.push(`${number}: ${problem}`);
+        else accept(number, row);
       }
       report.clean = report.uncited_quantities.length === 0 && report.broken_citations.length === 0;
       report.fully_verified = report.clean && report.declared_quantities.length === 0;
@@ -680,10 +848,10 @@
 
     return {systemPrompt: data.system_prompt, bundleDigest: data.bundle_digest,
       names: schemaList.map(schema => schema.name), toolNames: () => schemaList.map(schema => schema.name),
-      schemas: () => clone(schemaList), execute, inspect, guard: inspect, ids, plan, registerComputed};
+      schemas: () => clone(schemaList), execute, inspect, guard: inspect, ids, plan, registerComputed, describe};
   }
 
-  const api = {create, systemPrompt: '', fieldUnit, asksWhatItCanDo, namedIds};
+  const api = {create, systemPrompt: '', fieldUnit, asksWhatItCanDo, namedIds, describe};
   scope.EAgentBrowserTools = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : window);

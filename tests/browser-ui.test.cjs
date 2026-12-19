@@ -827,6 +827,82 @@ test("the trace says where each result ran and which project function produced i
   assert.equal((shown.match(/Runs eagent/g) || []).length, 1, "a result without provenance claims none");
 });
 
+const refusedGuard = (broken) => ({ clean: false, refused: true, fully_verified: false, summary: `1 verified, 0 declared but unchecked, 0 uncited, ${broken.length} broken citation(s)`,
+  uncited_quantities: [], broken_citations: broken, declared_quantities: [] });
+const refusal = (turns, message = "The numeric guard refused the model’s output: 1 verified, 0 declared but unchecked, 0 uncited, 2 broken citation(s); it was still refused after 2 corrections") =>
+  Object.assign(new Error(message), { data: { completion_verified: false, transcript: { limits: { max_corrections: 2 }, guard_corrections: 2, turns, tool_calls_made: 1 } } });
+
+test("a reply the guard would not accept is not reported as a failed model request, and does not send anyone to their settings", async () => {
+  const guard = refusedGuard(["a: there is no field “x”", "b: there is no field “y”"]);
+  const h = await harness({ chat: async () => { throw refusal([{ turn: 1, guard }]); } });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Ligand?");
+  assert.equal(h.ui("status-label").textContent, "Reply not accepted");
+  const detail = h.ui("status-detail").textContent;
+  assert.match(detail, /The numeric guard refused the model’s output/);
+  assert.match(detail, /The model answered, so the connection and settings work/);
+  assert.doesNotMatch(detail, /Check Model settings|Check your settings/);
+  assert.equal(h.ui("send-button").disabled, false, "the question can be sent again");
+  assert.equal(h.ui("message").value, "Ligand?", "and it is still in the box");
+  assert.match(visibleText(h.ui("messages")), /Your question was not added to the model’s conversation history/);
+  // A run that failed for another reason is still a failed request.
+  const other = await harness({ chat: async () => { throw Object.assign(new Error("Model API rejected the API key."), { status: 401, data: { transcript: { turns: [{ turn: 1, guard: { clean: true } }] } } }); } });
+  other.input("provider-key", "invalid-test-key");
+  await other.send("Anything");
+  assert.equal(other.ui("status-label").textContent, "Model request failed");
+  assert.match(other.ui("status-detail").textContent, /Check Model settings/);
+});
+
+test("a model refused for the same findings again is shown the findings once, and the later turns say they repeat them", async () => {
+  const same = refusedGuard(["a: there is no field “x”", "b: there is no field “y”"]);
+  const other = refusedGuard(["c: there is no such row"]);
+  const h = await harness({ chat: async () => { throw refusal([
+    { turn: 1, guard: same, correction: { attempt: 1, sent: "…" } },
+    { turn: 2, guard: { ...same }, correction: { attempt: 2, sent: "…" } },
+    { turn: 3, guard: other },
+    { turn: 4, guard: { ...other } }]); } });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Ligand?");
+  const notices = withClass(h.ui("messages"), "run-notice").map((node) => node.textContent).join("\n");
+  assert.equal((notices.match(/there is no field “x”/g) || []).length, 1, "a list that repeats is shown once");
+  assert.match(notices, /Citation guard on turn 2: 1 verified, 0 declared but unchecked, 0 uncited, 2 broken citation\(s\)\. The same findings as on turn 1\./);
+  assert.match(notices, /Citation guard on turn 3: [^\n]*1 broken citation\(s\)\n/, "different findings are shown in full");
+  assert.equal((notices.match(/there is no such row/g) || []).length, 1);
+  assert.match(notices, /Citation guard on turn 4: [^\n]*\. The same findings as on turn 3\./);
+  assert.match(notices, /correction 1 of 2/);
+  assert.match(notices, /correction 2 of 2/, "each correction is still said");
+  // Two turns that are refused with no findings listed at all are not said to repeat anything.
+  const empty = { clean: false, refused: true, summary: "0 verified, 0 declared but unchecked, 0 uncited, 0 broken citation(s)", uncited_quantities: [], broken_citations: [] };
+  const bare = await harness({ chat: async () => { throw refusal([{ turn: 1, guard: empty }, { turn: 2, guard: { ...empty } }]); } });
+  bare.input("provider-key", "test-provider-key");
+  await bare.send("x");
+  assert.doesNotMatch(withClass(bare.ui("messages"), "run-notice").map((node) => node.textContent).join("\n"), /The same findings/);
+});
+
+test("a reply the guard refused and the agent handed back is shown as refused, with how often it may be, above the answer that followed", async () => {
+  const refused = { clean: false, refused: true, fully_verified: false, summary: "4 verified, 0 declared but unchecked, 0 uncited, 1 broken citation(s)", uncited_quantities: [],
+    broken_citations: ["browser_structure row r: there is no field “model.ligands”; did you mean “ligands”?"], declared_quantities: [] };
+  const accepted = { clean: true, fully_verified: true, summary: "5 verified, 0 declared but unchecked, 0 uncited, 0 broken citation(s)", uncited_quantities: [], broken_citations: [], declared_quantities: [] };
+  const caveat = "Review the evidence. The numeric guard refused the model’s reply once: the agent told the model which citations or numbers failed and asked it to answer again, and the refused reply was discarded.";
+  const h = await harness({ chat: async () => ({ answer: "The ligand is NAD.", completion_verified: true, transcript: {
+    limits: { max_corrections: 2 }, guard_corrections: 1, caveat,
+    turns: [{ turn: 1, guard: refused, correction: { attempt: 1, sent: "…" }, results: [] }, { turn: 2, guard: accepted }], tool_calls_made: 1 } }) });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Ligand?");
+  const notices = withClass(h.ui("messages"), "run-notice").map((node) => node.textContent).join("\n");
+  assert.match(notices, /Citation guard on turn 1: 4 verified, 0 declared but unchecked, 0 uncited, 1 broken citation\(s\)/);
+  assert.match(notices, /did you mean “ligands”\?/, "the page shows the finding the model was sent");
+  assert.match(notices, /The agent discarded that reply, sent the model these findings and asked it to answer again \(correction 1 of 2\)\./);
+  assert.doesNotMatch(notices, /Citation guard on turn 2/, "the answer that followed was clean");
+  assert.match(notices, /The numeric guard refused the model’s reply once/, "and the caveat says the answer was corrected");
+  assert.match(visibleText(h.ui("messages")), /The ligand is NAD\./);
+  // A transcript from before corrections existed shows no such line.
+  const old = await harness({ chat: async () => ({ answer: "x", completion_verified: true, transcript: { turns: [{ turn: 1, guard: refused }], tool_calls_made: 0 } }) });
+  old.input("provider-key", "test-provider-key");
+  await old.send("x");
+  assert.doesNotMatch(withClass(old.ui("messages"), "run-notice").map((node) => node.textContent).join("\n"), /asked it to answer again/);
+});
+
 test("a number cited only to a calculation of itself is shown as not independently verified", async () => {
   const guard = { clean: true, fully_verified: false, summary: "0 verified, 1 declared but unchecked, 0 uncited, 0 broken citation(s)", uncited_quantities: [], broken_citations: [], declared_quantities: ["87.5 %"] };
   const h = await harness({ chat: async () => ({ answer: "Identity is 87.5 %.", completion_verified: true, transcript: { turns: [{ turn: 1, guard, results: [] }], tool_calls_made: 1 } }) });

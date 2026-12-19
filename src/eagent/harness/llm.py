@@ -70,10 +70,12 @@ def _readable(text: str) -> str:
     Full-width digits and signs, the angstrom and micro signs and superscript
     forms are folded to the characters the patterns know (NFKC), and the digits
     of other scripts become ASCII digits. Without it ``９９．９％`` and
-    ``٩٩ %`` are the same claim as ``99.9 %`` that no pattern sees.
+    ``٩٩ %`` are the same claim as ``99.9 %`` that no pattern sees. The minus
+    sign (U+2212) that typesetting puts before a negative number is a minus:
+    read as no sign at all, ``−3.2`` would be the claim ``3.2``.
     """
     return re.sub(r"\d", lambda digit: str(int(digit.group())),
-                  unicodedata.normalize("NFKC", text))
+                  unicodedata.normalize("NFKC", text).replace("\u2212", "-"))
 
 #: The old citation form: a bracketed file name and nothing else. Recognised
 #: only so the guard can say what is wrong with it. It names no row, no field,

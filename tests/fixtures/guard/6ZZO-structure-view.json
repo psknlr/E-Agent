@@ -1,0 +1,190 @@
+{
+ "pdb_id": "6ZZO",
+ "shown_to_user": "An interactive 3D view of this structure is shown in the chat, in the conformer named here, with these measurements drawn.",
+ "source": {
+  "host": "files.rcsb.org",
+  "url": "https://files.rcsb.org/download/6ZZO.cif",
+  "file": null,
+  "bytes": 995428,
+  "sha256": "295b2835a7571b1fca038aa2620b8d84ca12d7a2eb0992b0fac77c63b90a2d45",
+  "integrity": "verified",
+  "integrity_note": "SHA-256 matches the pin in E-Agent's coordinate manifest (retrieved 2026-10-08)."
+ },
+ "entry": {
+  "title": "Crystal structure of (R)-3-hydroxybutyrate dehydrogenase from Psychrobacter arcticus complexed with NAD+ and acetoacetate",
+  "method": "X-RAY DIFFRACTION",
+  "resolution_angstrom": 1.28,
+  "last_revision": "2024-01-31",
+  "predicted_model": false
+ },
+ "model": {
+  "polymer_chains": 4,
+  "chains": [
+   {
+    "chain": "A",
+    "residues_observed": 249,
+    "residues_deposited": 266
+   },
+   {
+    "chain": "B",
+    "residues_observed": 253,
+    "residues_deposited": 266
+   },
+   {
+    "chain": "C",
+    "residues_observed": 265,
+    "residues_deposited": 266
+   },
+   {
+    "chain": "D",
+    "residues_observed": 263,
+    "residues_deposited": 266
+   }
+  ],
+  "waters": 1265,
+  "alternate_locations": [
+   "A",
+   "B"
+  ],
+  "models_in_file": 1
+ },
+ "conformer": "A",
+ "conformer_source": "the workbook's selection",
+ "secondary_structure": "as stated in the file",
+ "ligands": [
+  {
+   "residue": "A/NAD301",
+   "name": "NICOTINAMIDE-ADENINE-DINUCLEOTIDE",
+   "heavy_atoms": 44
+  },
+  {
+   "residue": "B/NAD301",
+   "name": "NICOTINAMIDE-ADENINE-DINUCLEOTIDE",
+   "heavy_atoms": 44
+  },
+  {
+   "residue": "C/NAD301",
+   "name": "NICOTINAMIDE-ADENINE-DINUCLEOTIDE",
+   "heavy_atoms": 44
+  },
+  {
+   "residue": "D/NAD301",
+   "name": "NICOTINAMIDE-ADENINE-DINUCLEOTIDE",
+   "heavy_atoms": 44
+  },
+  {
+   "residue": "A/AAE302",
+   "name": "ACETOACETIC ACID",
+   "heavy_atoms": 7,
+   "alternate_locations": [
+    "A",
+    "B"
+   ],
+   "lowest_occupancy": 0.5
+  },
+  {
+   "residue": "B/AAE302",
+   "name": "ACETOACETIC ACID",
+   "heavy_atoms": 7,
+   "alternate_locations": [
+    "A",
+    "B"
+   ],
+   "lowest_occupancy": 0.5
+  },
+  {
+   "residue": "C/AAE302",
+   "name": "ACETOACETIC ACID",
+   "heavy_atoms": 7,
+   "alternate_locations": [
+    "A",
+    "B"
+   ],
+   "lowest_occupancy": 0.5
+  },
+  {
+   "residue": "D/AAE302",
+   "name": "ACETOACETIC ACID",
+   "heavy_atoms": 7,
+   "alternate_locations": [
+    "A",
+    "B"
+   ],
+   "lowest_occupancy": 0.5
+  }
+ ],
+ "focus": {
+  "residue": "B/AAE302",
+  "chosen_as": "the substrate named by the committed binding",
+  "name": "ACETOACETIC ACID",
+  "pocket_radius_angstrom": 4.5,
+  "pocket_definition": "residues with a heavy atom within the radius of a heavy atom of the focus, in the conformer named; waters omitted. A scope for looking, not a claim that a residue matters.",
+  "pocket": [
+   {
+    "residue": "B/LYS158",
+    "closest_angstrom": 2.685
+   },
+   {
+    "residue": "B/SER148",
+    "closest_angstrom": 2.811
+   },
+   {
+    "residue": "B/GLN99",
+    "closest_angstrom": 2.851
+   },
+   {
+    "residue": "B/GLN202",
+    "closest_angstrom": 2.882
+   },
+   {
+    "residue": "B/TYR161",
+    "closest_angstrom": 2.995
+   },
+   {
+    "residue": "B/HIS150",
+    "closest_angstrom": 3.187
+   },
+   {
+    "residue": "B/NAD301",
+    "closest_angstrom": 3.43
+   },
+   {
+    "residue": "B/PHE193",
+    "closest_angstrom": 3.533
+   },
+   {
+    "residue": "B/LEU198",
+    "closest_angstrom": 3.707
+   },
+   {
+    "residue": "B/GLY192",
+    "closest_angstrom": 3.986
+   },
+   {
+    "residue": "B/TRP263",
+    "closest_angstrom": 4.12
+   },
+   {
+    "residue": "B/VAL199",
+    "closest_angstrom": 4.495
+   }
+  ]
+ },
+ "reaction_site": {
+  "binding_status": "rule-derived from the pinned coordinates; not reviewed by a person (review_status rule_derived_unreviewed)",
+  "hydride_donor": "B/NAD301/C4N",
+  "carbonyl_carbon": "B/AAE302/C5.A",
+  "carbonyl_oxygen": "B/AAE302/O8.A",
+  "donor_to_carbonyl_carbon_angstrom": 3.449,
+  "approach_angle_degrees": 81.61,
+  "distance_meaning": "heavy-atom C4N to carbonyl-carbon separation, not the path of the hydride",
+  "angle_meaning": "donor-C=O angle; the small-molecule expectation is 105-107 degrees (Burgi, Dunitz and Shefter, J. Am. Chem. Soc. 95 (1973) 5065), an expectation and not a cutoff"
+ },
+ "workbook_selection_notes": "B302 alt A preferred conditionally; alt B Ser148 clash 2.36 A. Shared EDS fit, each occupancy 0.5. Not an NADH Michaelis complex.",
+ "cite": {
+  "artifact": "browser_structure",
+  "method": "read",
+  "row": "structure-6ZZO-abc76eb659138360",
+  "sha256": "abc76eb659138360bbd6ca276fc45325e4f07112ca57acb22ee789c658853645"
+ }
+}

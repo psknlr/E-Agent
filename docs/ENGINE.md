@@ -122,8 +122,11 @@ mechanism.
    it is immutable, and it belongs to the run that computed it.
 3. The model quotes a number with a citation to the field it came from
    (`identity_percent_over_aligned_columns`, `gates.0.n_unresolved`; nested
-   fields use dotted paths because the citation grammar ends at `]`). A field
-   carries its unit in its name: `_percent`, `_angstrom` or `_degrees`. A field
+   fields use dotted paths because the citation grammar ends at `]`). A part
+   of a result (`gates`) may be cited whole for a claim that is not a number;
+   a wrong path is refused with the nearest names the result does have (see
+   [WEB_CHAT.md](WEB_CHAT.md#how-a-number-is-checked-and-what-happens-when-it-is-refused)).
+   A field carries its unit in its name: `_percent`, `_angstrom` or `_degrees`. A field
    with none is a count, a fraction or a score, and every fraction has a
    `_percent` twin that is exactly 100 times it (a test holds this for every
    field the agents return).

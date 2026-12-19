@@ -64,6 +64,8 @@ Arithmetic is performed by a bounded expression parser, not by executing model
 code. Model numbers are checked against tool citations, including numbers from
 compute agents, which are checked against the exact result that computed them
 and in the unit that result gives (a fraction cannot be quoted as a percentage).
+A reply the guard refuses is handed back to the model, with what was wrong, before
+the run gives up: see [How a number is checked](#how-a-number-is-checked-and-what-happens-when-it-is-refused).
 This mode supports reference queries, arithmetic, 3D structure views and the
 compute agents; sequence search, structure prediction, docking, the full pipeline and
 experimental approvals remain in the CLI. The page shows which of the pipeline's
@@ -171,7 +173,9 @@ What happens, and what is promised:
 - **Every number is citable and checked.** A model cites a value from the view
   as `[cite artifact=browser_structure sha256=… row=… field=… method=read]`. The
   numeric guard checks the number against that exact result and in its unit:
-  an `_angstrom` field backs Å, a `_degrees` field backs °. The reader is a port
+  an `_angstrom` field backs Å, a `_degrees` field backs °. The `field` is the path
+  to the value in the result, written with dots and a list item by its number
+  (`ligands.0.residue`), never in brackets. The reader is a port
   of `structure_io.py`, and tests compare the two atom by atom and measurement by
   measurement.
 
@@ -517,6 +521,78 @@ index, or whole in a JSON body) and Anthropic `tool_use` blocks.
 service sends no trailing newline; it does not count a closing whole-message
 summary on top of the deltas it repeats; and it reads `content` given as an
 array of typed parts (`thinking` parts are reasoning, not answer).
+
+## How a number is checked, and what happens when it is refused
+
+A number with a unit in the model's answer is accepted only when a citation
+copied from the `cite` of a tool result follows it, and only when the number is
+what that result holds at the citation's `field`. The guard refuses the whole
+reply otherwise, and it says which citation and which number failed.
+
+**A field is a path, and it is written one way.** The keys from the top of the
+result joined by dots, and a list item by its number: `cofactor_rscc`,
+`entries.2.pdb_id`, `ligand_rscc.0`. A citation ends at the first `]`, so an
+item written `entries[2]` could never be carried inside one. The stored
+results and every result computed in the browser are named with dots only, and
+a bracket in a citation is told so in the message. Nothing goes in front of the
+path: `model.ligands.0.residue` is not `ligands.0.residue`.
+
+**A part of a result can be cited whole.** `field=ligands` points at the
+list, which is right for a claim that is not a number. A number cited to a part
+is accepted only when that part holds a single number; when it holds several,
+the message counts them and asks for the one the number came from.
+
+**A number written in a sentence is checked as a quotation.** A few results carry
+a sentence with a number in it (why a structure was selected, what an angle
+means). Citing that sentence's field backs a number only when the sentence
+writes it: the same value, to no more decimal places than the sentence gives,
+with the unit it was written with, and never as a zero (a zero concentration is
+a detection limit, and no sentence about one is a measurement). Digits inside a name
+(`Ser148`, `6ZZO`, `2a`) are not numbers, a hyphen is a minus only when it stands
+alone before the digits, and a range writes its unit once (`105-107 degrees`).
+
+**A value the reference withholds backs nothing.** A field that is null in the
+reference is "withheld", and no number can be cited to it.
+
+**A refusal says what to write instead.** Each problem names the citation it is
+about (artifact, row, field) and what to do: the nearest field names the row
+has (*did you mean “ligands.0.residue”?*), the digest that belongs to the row, or
+the rows an artifact has. A suggestion is only ever words in a message. The
+agent never rewrites an answer on a guess about what was meant.
+
+**A refused reply is handed back, twice at most.** While a turn is left, the
+agent does not stop at a refusal. It discards the reply (a tool call in it is
+not run, and nothing in it is shown or kept as the answer), sends the model the
+guard's own findings (at most twelve, each at most 400 characters, with a count
+of the rest) and asks it to answer again. The new reply is checked from
+scratch. A correction uses one of the run's six turns, so it never lengthens the
+run, and there are at most two. A model still refused after that ends the run
+with the guard's findings and the number of corrections made; the refused
+reply is never served as the answer. Your API key is never part of what is
+sent back.
+
+What you see and what is recorded:
+
+- The progress line says so while it happens: *… agent turn 2 · correcting the
+  refused reply, 1 of 2*, on every line of that request.
+- The trace shows each refused turn with the guard's findings and a notice,
+  *The agent discarded that reply, sent the model these findings and asked it to
+  answer again (correction 1 of 2).* A turn refused for the same findings as the
+  one before says so (*The same findings as on turn 1*) instead of listing them
+  again; the transcript keeps every list.
+- A run that ends because the reply was never accepted is reported as *Reply
+  not accepted*, not as a failed model request: the model did answer, so the
+  connection and the settings are not what to check. The message lists what
+  failed, and the question stays in the box to be sent again.
+- The transcript keeps every refused reply (`turns[].guard.refused`) and what
+  was sent back (`turns[].correction`), counts them in `guard_corrections`
+  (present only when there was one), and records the limit in
+  `limits.max_corrections`.
+- The caveat under a corrected answer says that the guard refused an earlier
+  reply, so a corrected answer never reads as if it had been right the first
+  time. The answer shown passed the same guard, unchanged.
+- The Python backend does the same (`LoopLimits.max_corrections`, default 2;
+  0 stops at the first refusal), with the same wording.
 
 ## Ask without evidence: a labelled open answer
 

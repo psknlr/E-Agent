@@ -734,13 +734,25 @@
     const results = turns.flatMap((turn) => Array.isArray(turn.results) ? turn.results : []);
     const failed = results.filter((result) => result.ok === false).length;
     const notices = [];
+    // A model that is refused and writes the same thing again is refused for the same
+    // findings: the list is shown once and the later turns say they repeat it, so a
+    // long list of broken citations is not three long lists. The transcript keeps each.
+    let previous = null;
     for (const turn of turns) {
       if (turn.provider_error) notices.push("Provider error on turn " + turn.turn + ": " + (typeof turn.provider_error === "string" ? turn.provider_error : safeJson(turn.provider_error)) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) : ""));
       const guard = turn.guard;
       if (guard && (guard.clean === false || guard.refused)) {
-        notices.push("Citation guard on turn " + turn.turn + ": " + (guard.summary || "The answer contained quantities or citations that could not be verified."));
-        if (guard.uncited_quantities?.length) notices.push("Uncited quantities: " + safeJson(guard.uncited_quantities));
-        if (guard.broken_citations?.length) notices.push("Broken citations: " + safeJson(guard.broken_citations));
+        const findings = JSON.stringify([guard.uncited_quantities || [], guard.broken_citations || []]);
+        const repeated = previous !== null && previous.findings === findings && findings !== "[[],[]]";
+        notices.push("Citation guard on turn " + turn.turn + ": " + (guard.summary || "The answer contained quantities or citations that could not be verified.") + (repeated ? ". The same findings as on turn " + previous.turn + "." : ""));
+        if (!repeated) {
+          if (guard.uncited_quantities?.length) notices.push("Uncited quantities: " + safeJson(guard.uncited_quantities));
+          if (guard.broken_citations?.length) notices.push("Broken citations: " + safeJson(guard.broken_citations));
+        }
+        previous = { turn: turn.turn, findings };
+        // A refused reply that was handed back is said to have been, with how many
+        // times the agent may do so, so the answer after it is not read as a first try.
+        if (turn.correction) notices.push("The agent discarded that reply, sent the model these findings and asked it to answer again (correction " + turn.correction.attempt + (transcript.limits?.max_corrections ? " of " + transcript.limits.max_corrections : "") + ").");
       } else if (guard?.declared_quantities?.length) {
         // Cited, but to a calculation of the number itself: nothing was derived or looked up.
         notices.push("Not independently verified on turn " + turn.turn + ": " + guard.declared_quantities.map(String).join(", ") + ". Each is cited to a calculation of that very number, which restates it and does not check it.");
@@ -918,7 +930,12 @@
         article.append(action);
       }
       state.verified = false;
-      if (state.execution === "browser") {
+      // The model answered and the guard would not accept the answer: the connection
+      // and the settings are not the trouble, so the page does not send anyone to them.
+      const refusedByGuard = error.data?.transcript?.turns?.some?.((turn) => turn?.guard?.refused === true) === true;
+      if (refusedByGuard) {
+        status("Reply not accepted", error.message + " The model answered, so the connection and settings work. The message above lists the numbers or citations that could not be checked, and the question can be sent again.", "error");
+      } else if (state.execution === "browser") {
         status(error.message.startsWith("Request cancelled") ? "Request cancelled" : "Model request failed", error.message + " Browser tools remain loaded. Check Model settings and retry.", "error");
       } else if (error.status === 401 || error.status === 403) {
         state.health = null;

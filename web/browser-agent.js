@@ -8,7 +8,12 @@
   // end runs that were working; the request is streamed now, so a long wait is
   // visible and cancellable rather than a frozen spinner, and this is a bound
   // on a runaway loop rather than on a model that takes its time.
-  const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900 });
+  //
+  // max_corrections is how many times a reply the numeric guard refused may be
+  // handed back to the model with what was wrong. Each one is a turn of the run,
+  // so it never lengthens it; the Python backend holds the same number
+  // (toolloop.LoopLimits.max_corrections).
+  const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900, max_corrections: 2 });
   // How long one provider request may stay SILENT, not how long it may take.
   // A stalled connection and a thinking model both take a long time; only the
   // stalled one stops sending bytes, so silence is what is bounded, and the
@@ -1028,6 +1033,33 @@
   const adaptationNote = (changes, tail) => (changes.length
     ? " The provider refused the first request and named what to change, so the agent " + changes.join(", then ") + "; " + tail
     : "");
+  // What the model is told when the numeric guard refuses its reply. The reply is
+  // discarded, not repaired: nothing in it was run or shown, the model answers again
+  // and the new answer is checked from scratch. The problems are the guard's own
+  // words, so what the model reads is what the transcript records, and none of them
+  // is a guess at what the model meant. The wording is the same in the Python
+  // backend (toolloop.correction_notice).
+  const MAX_NOTICE_PROBLEMS = 12;
+  const MAX_NOTICE_PROBLEM_CHARS = 400;
+  function correctionNotice(guard) {
+    const problems = [
+      ...guard.broken_citations,
+      ...[...new Set(guard.uncited_quantities)].map((token) => token + ": a number with no citation after it; cite the tool result it came from, or leave it out"),
+    ];
+    const lines = problems.slice(0, MAX_NOTICE_PROBLEMS).map((problem) => "- " + (problem.length > MAX_NOTICE_PROBLEM_CHARS ? problem.slice(0, MAX_NOTICE_PROBLEM_CHARS - 1) + "…" : problem));
+    if (problems.length > lines.length) lines.push("- …and " + (problems.length - lines.length) + " more like these.");
+    return [
+      "The numeric guard did not accept your last reply (" + guard.summary + "). It was discarded: nothing in it was run, shown or kept as an answer.",
+      "Answer again in the same JSON format and fix every problem below. A number with a unit is accepted only when a citation copied from the \"cite\" of a tool result follows it. The citation's field is the path to that value in the result: its keys from the top joined by dots, a list item by its number (ligand_rscc.0), and nothing added in front of it. A number that no tool result holds must not be written.",
+      "",
+      ...lines,
+    ].join("\n");
+  }
+  // Said whenever a reply was refused and handed back, so a corrected answer never
+  // reads as if it had been right the first time.
+  const correctionNote = (count) => (count > 0
+    ? " The numeric guard refused the model’s reply " + (count === 1 ? "once" : count + " times") + ": the agent told the model which citations or numbers failed and asked it to answer again, and the refused " + (count === 1 ? "reply was" : "replies were") + " discarded. The answer shown is the last reply, and it passed the same numeric guard unchanged; the refused " + (count === 1 ? "reply is" : "replies are") + " in the transcript."
+    : "");
   // Said whenever the model chose a tool through the provider's own channel
   // rather than the agent's JSON reply, because the run then rests on a reading
   // of the reply that the model did not write in so many words.
@@ -1081,7 +1113,7 @@
     // A request this provider refused and then accepted is said out loud, with
     // the change it asked for, so a reply never rests on an unexplained retry.
     const adaptationCaveat = () => adaptationNote(transcript.provider_adaptations, "the question and the tools were not changed.");
-    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns); };
+    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns) + correctionNote(transcript.guard_corrections || 0); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
@@ -1113,12 +1145,18 @@
       transcript.tools_offered = tools.toolNames();
       const system = tools.systemPrompt + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas());
       const messages = [{ role: "user", content: question }];
+      let corrections = 0;
+      // What the page says while a refused reply is being corrected, so that the next
+      // request is not mistaken for the first one over again. The line that names the
+      // refusal is replaced by that request's own line in the same instant, so every
+      // line of the request carries this.
+      const retried = () => (corrections ? " · correcting the refused reply, " + corrections + " of " + LIMITS.max_corrections : "");
       for (let index = 0; index < LIMITS.max_turns; index++) {
         checkSignal(controller.signal);
         let turn;
         let reply;
         try {
-          progress("Calling " + config.provider + " · agent turn " + (index + 1) + "…");
+          progress("Calling " + config.provider + " · agent turn " + (index + 1) + retried() + "…");
           const raw = await complete(config, system, messages, controller.signal, {
             tools: true,
             onAdapt: (change) => {
@@ -1132,8 +1170,8 @@
             onStream: ({ answer, thinking }) => {
               if (!answer.length && !thinking.length) return;
               progress(answer.length
-                ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters"
-                : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
+                ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters" + retried()
+                : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far" + retried());
             },
             onReply: (facts) => { reply = facts; },
           });
@@ -1153,7 +1191,23 @@
         transcript.turns.push(entry);
         if (guard.clean !== true) {
           entry.guard = { ...guard, refused: true };
-          transcript.stopped_because = "The numeric guard refused the model’s output: " + guard.summary;
+          // A refusal is not the end while the model can still be told what was
+          // wrong and a turn is left to do it in. The refused reply is discarded
+          // (its tool calls are not run) but stays in the transcript, the model
+          // is sent the guard's own findings, and whatever it answers is checked
+          // from scratch. Every correction is counted and the caveat says so.
+          if (corrections < LIMITS.max_corrections && index + 1 < LIMITS.max_turns) {
+            corrections++;
+            transcript.guard_corrections = corrections;
+            const feedback = redactString(correctionNotice(guard), config.api_key);
+            entry.correction = { attempt: corrections, sent: feedback };
+            messages.push({ role: "assistant", content: JSON.stringify(redact(turn, config.api_key)) }, { role: "user", content: feedback });
+            progress("The numeric guard refused that reply (" + guard.summary + "); asking " + config.provider + " to correct it, " + corrections + " of " + LIMITS.max_corrections + "…");
+            continue;
+          }
+          transcript.stopped_because = "The numeric guard refused the model’s output: " + guard.summary
+            + (corrections ? "; it was still refused after " + corrections + (corrections === 1 ? " correction" : " corrections")
+              : index + 1 >= LIMITS.max_turns ? "; no turn was left to ask for a correction" : "");
           throw new Error(transcript.stopped_because);
         }
         if (!turn.tool_calls.length) {

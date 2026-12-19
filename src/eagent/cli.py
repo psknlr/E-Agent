@@ -2794,11 +2794,18 @@ def model_providers(probe: bool, allow_network: bool) -> None:
               help="Refuse the model's answer when a quantity in it carries no "
                    "citation naming the row. Off by default because this "
                    "console has no artifact index to check a value against.")
+@click.option("--max-corrections", default=2, show_default=True,
+              type=click.IntRange(min=0),
+              help="With --strict-citations: how many times a reply the guard "
+                   "refuses is handed back to the model, with what was wrong, "
+                   "before the run stops. Each uses one of the turns. 0 stops "
+                   "at the first refusal.")
 @click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
               help="Write the full transcript as JSON.")
 def model_ask(question: str, provider: str, model_id: str, allow_network: bool,
               max_turns: int, max_calls: int, reasoning_effort: str | None,
-              strict_citations: bool, out_path: Path | None) -> None:
+              strict_citations: bool, max_corrections: int,
+              out_path: Path | None) -> None:
     """Ask a model a question about the reference set, through read-only tools.
 
     Everything the model is shown and everything it asked for is recorded. The
@@ -2831,7 +2838,8 @@ def model_ask(question: str, provider: str, model_id: str, allow_network: bool,
         raise Refusal(str(exc), exit_code=EXIT_USAGE) from exc
 
     loop = ToolLoop(client, limits=LoopLimits(max_turns=max_turns,
-                                              max_calls_total=max_calls),
+                                              max_calls_total=max_calls,
+                                              max_corrections=max_corrections),
                     guard=NumericGuard(strict=strict_citations))
     loop.register_all(reference_tools())
     transcript = loop.run(question)
@@ -2850,6 +2858,8 @@ def model_ask(question: str, provider: str, model_id: str, allow_network: bool,
     if transcript.get("reasoning_effort"):
         out.kv("  reasoning effort", transcript["reasoning_effort"], width=22)
     out.kv("  tool calls", transcript["tool_calls_made"], width=22)
+    if transcript.get("guard_corrections"):
+        out.kv("  guard corrections", transcript["guard_corrections"], width=22)
     out.kv("  stopped because", transcript["stopped_because"], width=22)
     out.line(f"    {transcript['caveat']}")
     if out_path is not None:

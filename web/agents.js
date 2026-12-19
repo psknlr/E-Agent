@@ -63,14 +63,14 @@
     return out;
   }
 
+  // What a citation to a result can point at is described by the one function the
+  // guard itself reads (reference-tools.js describe), so what may be cited and what
+  // is checked cannot differ: the leaves above, the parts a citation may name
+  // whole, and the text a number may be quoted from.
   function rowFor(value, sha256) {
-    const fields = {}, names = [];
-    for (const [path, leaf] of leaves(value)) {
-      names.push(path);
-      if (typeof leaf === 'number' && Number.isFinite(leaf)) fields[path] = leaf;
-      else if (leaf === null) fields[path] = null;
-    }
-    return {sha256, fields, field_names: names};
+    const reference = scope.EAgentBrowserTools || (typeof require === 'function' ? require('./reference-tools.js') : null);
+    if (!reference || typeof reference.describe !== 'function') throw new Error('The reference tools are not loaded, so this result cannot be made citable.');
+    return reference.describe(value, sha256);
   }
 
   // What the page promises the model about compute agents. It is appended to the
@@ -87,6 +87,7 @@
       `  [cite artifact=${ARTIFACT} sha256=<digest> row=<row> field=<field path> method=read]`,
       '  using the digest and row in that result\'s own "cite", and for field the name of the result field the number',
       '  came from (a path such as identity_percent_over_aligned_columns, or gates.0.n_unresolved for the first item of a list).',
+      '  Copy the path from the result as it is, with nothing in front of it, and write a list item by its number, never in brackets.',
       '  One citation backs one number, and the number is checked in its unit. A field ending _percent backs a number written',
       '  with % or percent, _angstrom one written with Å or A, _degrees one written with ° or degrees; a field with none of',
       '  these (a count, a fraction, a score) backs only a number written with no unit. Where a result holds a fraction it also',

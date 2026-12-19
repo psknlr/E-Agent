@@ -37,7 +37,7 @@ A model given the CSV would have read `5400` and reported a Michaelis constant.
 | read-only | `ToolLoop.register` refuses any tool declaring `writes` or `reaches_network`. The shipped tools are closures over data loaded before the loop starts. |
 | bounded | turns, calls per turn, calls in total, bytes per result, wall-clock. Each is a field of `LoopLimits` and each has a test that stops the loop. |
 | the model decides nothing | nothing in the module writes to the repository. The output is a transcript. |
-| quantities stay sourced | the same `NumericGuard` the planner uses. With `--strict-citations` an answer containing an uncited number is withheld and the transcript says so. Every tool result carries the artifact key, data digest and row, so a model *can* cite properly. |
+| quantities stay sourced | the same `NumericGuard` the planner uses. With `--strict-citations` a reply containing an uncited or unbacked number is not served: the model is first told what the guard found and asked to answer again (`LoopLimits.max_corrections`, 2 by default, `--max-corrections` on the command; 0 stops at the first refusal), and a model still refused after that ends the run with the findings. Every refusal and correction is in the transcript. Every tool result carries the artifact key, data digest and row, so a model *can* cite properly. |
 | the question leaves the machine | `--allow-network` is required, and the refusal says what is sent. |
 
 ## Providers
@@ -280,7 +280,10 @@ was; the browser port does the same
 The backend includes tool schemas in the system prompt so the model can
 discover the actual readers. Read-only catalogs enumerate structure and activity
 identifiers before individual records are requested. The web backend uses strict
-citation checks and exposes the full tool transcript, including refusals.
+citation checks and exposes the full tool transcript, including refusals. A reply
+the guard refuses is handed back to the model, with what was wrong, up to twice
+before the run gives up; the refused replies stay in the transcript and the
+caveat says that the answer shown was corrected.
 
 [WEB_CHAT.md](WEB_CHAT.md) describes backend hosting and connection settings.
 The web settings also support request-scoped model configuration: select
@@ -311,7 +314,8 @@ as evidence of whether your backend is available.
 
 围栏：注册时拒绝任何声明会写入或联网的工具；轮数、每轮调用数、总调用数、单条结果字节数、挂钟时间都有上限；
 模块不向仓库写任何东西，输出只是一份完整记录；沿用 planner 的数值守卫，`--strict-citations` 下未标注来源的
-数字会让答案被扣留；发送需要 `--allow-network`，拒绝信息会说明什么会离开本机。
+数字会让答案被扣留——但在放弃之前，会先把守卫发现的问题告诉模型并请它重答（`--max-corrections`，默认 2 次，
+0 表示第一次被拒就停止），被拒的回复保留在记录里；发送需要 `--allow-network`，拒绝信息会说明什么会离开本机。
 
 支持四个提供方：`anthropic`（Messages API），以及 `openai`、`minimax`（国际站 `api.minimax.io`）与
 `minimax_cn`（中国站 `api.minimax.cn`）——后三者都是 chat-completions 格式。MiniMax 的两个站点是各自独立的

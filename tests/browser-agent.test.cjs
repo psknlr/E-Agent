@@ -364,6 +364,190 @@ test("strict local guard refuses unsourced and forged-citation quantities", asyn
   }
 });
 
+// ---- a refused reply is handed back, not thrown away ---------------------------
+const FEEDBACK = /^The numeric guard did not accept your last reply/;
+
+test("a reply the numeric guard refuses is handed back with what was wrong, and the corrected answer says it was corrected", async () => {
+  const sent = [];
+  const progress = [];
+  const { runtime } = harness((url, options) => {
+    sent.push(JSON.parse(options.body).messages);
+    return sent.length === 1
+      ? reply({ reasoning: "Its kcat is 30 s-1.", tool_calls: [{ interface: "reference_summary", arguments: {} }] })
+      : reply({ reasoning: "No record states a kcat for it." });
+  });
+  const result = await runtime.chat({ message: "What is its kcat?", model_config: config(), onProgress: (text) => progress.push(text) });
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "No record states a kcat for it.");
+  assert.equal(result.transcript.stopped_because, "the model answered without asking for another tool");
+  assert.equal(result.transcript.guard_corrections, 1);
+  assert.equal(result.transcript.limits.max_corrections, 2);
+  const [refused, accepted] = result.transcript.turns;
+  assert.equal(refused.guard.refused, true, "what was refused stays in the transcript, as refused");
+  assert.equal(refused.reasoning, "Its kcat is 30 s-1.");
+  assert.deepEqual([...refused.guard.uncited_quantities], ["30 s-1"]);
+  assert.equal(refused.correction.attempt, 1);
+  assert.equal(refused.results, undefined, "the tool call in a refused reply is not run");
+  assert.equal(result.transcript.tool_calls_made, 0);
+  assert.equal(accepted.guard.clean, true);
+  assert.equal(accepted.correction, undefined);
+  // What the model was told is what the transcript records, in the guard's own words.
+  const [, , refusedByModel, told] = sent[1].slice(-4).length === 4 ? sent[1].slice(-4) : [null, null, ...sent[1].slice(-2)];
+  assert.equal(refusedByModel.role, "assistant");
+  assert.match(refusedByModel.content, /30 s-1/, "the model sees its own refused reply");
+  assert.equal(told.role, "user");
+  assert.match(told.content, FEEDBACK);
+  assert.match(told.content, /\(0 verified, 0 declared but unchecked, 1 uncited, 0 broken citation\(s\)\)\. It was discarded: nothing in it was run, shown or kept as an answer\./);
+  assert.match(told.content, /\n- 30 s-1: a number with no citation after it; cite the tool result it came from, or leave it out$/);
+  assert.match(told.content, /its keys from the top joined by dots, a list item by its number \(ligand_rscc\.0\), and nothing added in front of it\. A number that no tool result holds must not be written\./);
+  assert.equal(refused.correction.sent, told.content);
+  // Nothing is silent: the caveat says it, and so does the progress line.
+  assert.match(result.transcript.caveat, /The numeric guard refused the model’s reply once: the agent told the model which citations or numbers failed and asked it to answer again, and the refused reply was discarded\. The answer shown is the last reply, and it passed the same numeric guard unchanged; the refused reply is in the transcript\./);
+  assert.ok(progress.some((text) => /The numeric guard refused that reply \(0 verified, .*\); asking minimax to correct it, 1 of 2/.test(text)), progress.join("\n"));
+});
+
+test("while a refused reply is corrected, every line the page shows about that request says so", async () => {
+  // The line that names the refusal is replaced by the next request's own line in
+  // the same instant, so nobody would read it. The lines that stay on screen for the
+  // minute a correction can take have to carry it, or the second request looks like
+  // the first one over again.
+  const progress = [];
+  let count = 0;
+  const { runtime } = harness(() => sseStream(chatChunks(JSON.stringify({ reasoning: ++count === 1 ? "Its kcat is 30 s-1." : "No record states a kcat." }), { thinking: "weighing it" })));
+  const result = await runtime.chat({ message: "What is its kcat?", model_config: config({ provider: "minimax" }), onProgress: (text) => progress.push(text) });
+  assert.equal(result.completion_verified, true);
+  const second = progress.findIndex((text) => /agent turn 2/.test(text));
+  assert.ok(second > 0, progress.join("\n"));
+  const before = progress.slice(0, second).filter((text) => /agent turn|The model is thinking|Receiving the answer/.test(text));
+  const after = progress.slice(second);
+  assert.ok(before.length >= 3 && before.every((text) => !/correcting/.test(text)), "the first request is not a correction:\n" + before.join("\n"));
+  assert.ok(after.length >= 3, "the second request reports its think and its answer too:\n" + after.join("\n"));
+  for (const text of after) assert.match(text, / · correcting the refused reply, 1 of 2/, text);
+  assert.match(after[0], /^Calling minimax · agent turn 2 · correcting the refused reply, 1 of 2…$/);
+  assert.ok(after.some((text) => /^The model is thinking… [\d,]+ characters so far · correcting/.test(text)));
+  assert.ok(after.some((text) => /^Receiving the answer from minimax… [\d,]+ characters · correcting/.test(text)));
+});
+
+test("a corrected reply may go on to use tools, and is held to the guard like any other", async () => {
+  let count = 0;
+  const { runtime } = harness(() => {
+    count++;
+    if (count === 1) return reply({ reasoning: "Its kcat is 30 s-1.", tool_calls: [{ interface: "reference_summary", arguments: {} }] });
+    if (count === 2) return reply({ reasoning: "Reading the summary first.", tool_calls: [{ interface: "reference_summary", arguments: {} }] });
+    return reply({ reasoning: "Its kcat is 30 s-1." });
+  });
+  await assert.rejects(runtime.chat({ message: "What is its kcat?", model_config: config() }), (error) => {
+    assert.match(error.message, /numeric guard refused/);
+    assert.equal(error.data.transcript.tool_calls_made, 1, "the corrected reply's call ran, the refused reply's did not");
+    assert.equal(error.data.transcript.turns[0].results, undefined);
+    assert.equal(error.data.transcript.turns[1].results.length, 1);
+    assert.equal(error.data.transcript.turns[2].guard.refused, true);
+    assert.equal(error.data.transcript.guard_corrections, 2);
+    return true;
+  });
+});
+
+test("a model that writes the refused reply again is stopped after two corrections and no answer is shown", async () => {
+  let requests = 0;
+  const { runtime } = harness(() => { requests++; return reply({ reasoning: "Its kcat is 30 s-1." }); });
+  await assert.rejects(runtime.chat({ message: "What is its kcat?", model_config: config() }), (error) => {
+    assert.match(error.message, /numeric guard refused the model’s output: 0 verified, 0 declared but unchecked, 1 uncited, 0 broken citation\(s\); it was still refused after 2 corrections/);
+    assert.equal(error.data.completion_verified, false);
+    assert.equal(error.data.transcript.answer, "");
+    assert.equal(error.data.transcript.guard_corrections, 2);
+    assert.deepEqual([...error.data.transcript.turns.map((turn) => [turn.guard.refused, turn.correction?.attempt])], [[true, 1], [true, 2], [true, undefined]]);
+    assert.match(error.data.transcript.caveat, /refused the model’s reply 2 times/);
+    assert.match(error.data.transcript.caveat, /the refused replies were discarded/);
+    return true;
+  });
+  assert.equal(requests, 3, "the first reply and two corrections, no more");
+});
+
+test("a refusal on the last turn of the run is final, and says that no turn was left", async () => {
+  let count = 0;
+  const { runtime } = harness(() => (++count < 6
+    ? reply({ reasoning: "Reading again.", tool_calls: [{ interface: "reference_summary", arguments: {} }] })
+    : reply({ reasoning: "Its kcat is 30 s-1." })));
+  await assert.rejects(runtime.chat({ message: "What is its kcat?", model_config: config() }), (error) => {
+    assert.match(error.message, /1 uncited, 0 broken citation\(s\); no turn was left to ask for a correction$/);
+    assert.equal(error.data.transcript.guard_corrections, undefined);
+    assert.equal(error.data.transcript.turns.length, 6);
+    return true;
+  });
+  assert.equal(count, 6);
+});
+
+test("what the model is told about a refusal never carries the API key, and a broken citation is quoted as the guard found it", async () => {
+  const sent = [];
+  const { runtime } = harness((url, options) => {
+    sent.push(options.body);
+    return sent.length === 1
+      ? reply({ reasoning: `See [cite artifact=kred_reference sha256=zz row=${key} field=x method=read] and 3.4 Å.` })
+      : reply({ reasoning: "No number is claimed." });
+  });
+  const result = await runtime.chat({ message: "What is the distance?", model_config: config() });
+  assert.equal(result.completion_verified, true);
+  const feedback = JSON.parse(sent[1]).messages.at(-1).content;
+  assert.match(feedback, FEEDBACK);
+  assert.match(feedback, /malformed citation/, "the guard's finding is passed on");
+  assert.match(feedback, /- 3\.4 Å: a number with no citation after it/);
+  assert.doesNotMatch(sent[1], new RegExp(key), "neither the feedback nor the refused reply carries the key");
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(key));
+});
+
+test("the guard's findings sent back are capped, and say how many more there were", async () => {
+  const many = Array.from({ length: 30 }, (_, index) => `${index + 1}.5 Å`).join(" and ");
+  let seen = "";
+  let count = 0;
+  const { runtime } = harness((url, options) => { count++; seen = JSON.parse(options.body).messages.at(-1).content; return reply({ reasoning: count === 1 ? many : "None." }); });
+  await runtime.chat({ message: "Give distances.", model_config: config() });
+  const lines = seen.split("\n").filter((line) => line.startsWith("- "));
+  assert.equal(lines.length, 13);
+  assert.equal(lines.at(-1), "- …and 18 more like these.");
+  assert.match(seen, /- 1\.5 Å: a number with no citation/);
+  assert.match(seen, /30 uncited/);
+});
+
+test("one finding longer than the notice allows is cut with an ellipsis, so it cannot swamp the correction", async () => {
+  // The citation is as long as one can be (500 characters) and lacks its method.
+  const long = "[cite artifact=kred_reference sha256=" + "ab".repeat(8) + " row=" + "r".repeat(430) + " field=x]";
+  let seen = "";
+  let count = 0;
+  const { runtime } = harness((url, options) => { count++; seen = JSON.parse(options.body).messages.at(-1).content; return reply({ reasoning: count === 1 ? "The value " + long : "None." }); });
+  await runtime.chat({ message: "Give it.", model_config: config() });
+  const line = seen.split("\n").find((entry) => entry.startsWith("- [cite"));
+  assert.ok(line, "the finding is passed on");
+  assert.equal(line.length, 2 + 400, "two for the dash, then at most 400 characters");
+  assert.ok(line.endsWith("…"));
+  assert.match(line, /^- \[cite artifact=kred_reference sha256=/, "it is still the start of the guard's own sentence");
+});
+
+test("a number written twice without a citation is listed once in what the model is told, and counted twice in the summary", async () => {
+  let seen = "";
+  let count = 0;
+  const { runtime } = harness((url, options) => { count++; seen = JSON.parse(options.body).messages.at(-1).content; return reply({ reasoning: count === 1 ? "It is 3.4 Å here and 3.4 Å there." : "None." }); });
+  await runtime.chat({ message: "Distance?", model_config: config() });
+  assert.equal(seen.split("\n").filter((line) => line.startsWith("- 3.4 Å:")).length, 1);
+  assert.match(seen, /2 uncited/);
+});
+
+test("the correction names the citation that was wrong, so a model can write the right one", async () => {
+  const sent = [];
+  const { runtime } = harness((url, options) => {
+    sent.push(JSON.parse(options.body).messages);
+    if (sent.length === 1) return reply({ tool_calls: [{ interface: "reference_summary", arguments: {} }] });
+    if (sent.length === 2) {
+      const cite = JSON.parse(sent[1].at(-1).content.slice("Tool results:\n".length))[0].value.cite;
+      return reply({ reasoning: `Counts: 5 records [cite artifact=${cite.artifact} sha256=${cite.sha256} row=${cite.row} field=model.counts.kinetic_records method=read].` });
+    }
+    return reply({ reasoning: "I cannot state a count." });
+  });
+  const result = await runtime.chat({ message: "How many records?", model_config: config() });
+  assert.equal(result.completion_verified, true);
+  assert.match(sent[2].at(-1).content, /there is no field “model\.counts\.kinetic_records”/);
+  assert.equal(result.transcript.guard_corrections, 1);
+});
+
 test("failed model requests keep completed tool evidence and scrub literal and JSON-escaped keys", async () => {
   const specialKey = 'fake-quote"slash\\browser-key';
   let count = 0;

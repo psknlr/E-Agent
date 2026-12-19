@@ -57,14 +57,18 @@ const turn = (value) => new Response(JSON.stringify({ choices: [{ finish_reason:
 const cite = (c, field) => `[cite artifact=${c.artifact} sha256=${c.sha256} row=${c.row} field=${field} method=read]`;
 
 // Ask for one agent, then answer with whatever `say(value, citeFor)` writes from
-// the real result. Returns the finished chat and the real result.
+// the real result. Returns the finished chat and the real result. When the guard
+// hands a refused reply back, this model says the same thing again: it is the
+// stubborn one, so a wrong number still ends the run.
 async function ask(agent, args, say) {
   const live = await started();
-  let seen;
+  let seen, last;
   const runtime = runtimeWith((count, body) => {
     if (count === 1) return turn({ reasoning: `I will call ${agent}.`, tool_calls: [{ interface: agent, arguments: args, rationale: "compute it" }] });
+    if (body.messages.at(-1).content.startsWith("The numeric guard did not accept your last reply")) return turn(last);
     seen = JSON.parse(body.messages.at(-1).content.slice("Tool results:\n".length))[0];
-    return turn({ reasoning: say(seen.value, (field) => cite(seen.value.cite, field)) });
+    last = { reasoning: say(seen.value, (field) => cite(seen.value.cite, field)) };
+    return turn(last);
   });
   const result = await runtime.chat({ message: `Use ${agent}.`, model_config: modelConfig, compute: { engine: live, catalog } });
   return { result, seen };

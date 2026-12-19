@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any, Iterator
 
@@ -25,6 +26,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from eagent.engine import static_catalog
 from eagent.errors import EAgentError
+from eagent.harness.llm import _readable
 from eagent.harness.toolloop import SYSTEM_PROMPT, reference_tools
 
 
@@ -32,30 +34,93 @@ def canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def numeric_fields(value: Any, path: str = "") -> Iterator[tuple[str, Any]]:
-    if value is None or isinstance(value, (int, float)) and not isinstance(value, bool):
-        if value is not None and not math.isfinite(value):
-            raise ValueError("A reference reader returned a non-finite numeric value")
-        yield path, value
-    elif isinstance(value, dict):
-        for name, item in value.items():
-            if name != "cite":
-                yield from numeric_fields(item, f"{path}.{name}" if path else name)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from numeric_fields(item, f"{path}[{index}]")
+#: The longest string the browser holds to check a number quoted from it. Longer
+#: text is refused here, at build time, rather than clipped there.
+MAX_TEXT_CHARS = 2000
 
 
-def field_names(value: Any, path: str = "") -> Iterator[str]:
+def leaves(value: Any, path: str = "") -> Iterator[tuple[str, Any]]:
+    """Every leaf of a reader's result with the path a citation names it by.
+
+    A path is written the way a model writes it into ``field=``: keys joined by
+    dots and a list item by its number (``entries.2.pdb_id``, ``ligand_rscc.0``).
+    A citation ends at the first ``]``, so a bracketed ``entries[2]`` could never
+    be written inside one: the names exported here are the only ones a citation
+    can carry, and ``web/reference-tools.js`` (``describe``) derives the same
+    paths for a result computed in the browser. ``cite`` is provenance, not a
+    field.
+    """
     if isinstance(value, dict):
         for name, item in value.items():
             if name != "cite":
-                yield from field_names(item, f"{path}.{name}" if path else name)
+                yield from leaves(item, f"{path}.{name}" if path else name)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from field_names(item, f"{path}[{index}]")
+            yield from leaves(item, f"{path}.{index}" if path else str(index))
     else:
-        yield path
+        yield path, value
+
+
+def container_paths(value: Any, path: str = "") -> Iterator[str]:
+    """The paths of the dicts and lists inside a result, empty ones included.
+
+    A citation may point at a whole part of a row (``ligands``) to back a claim
+    that is not a number. They are listed rather than inferred from the leaf
+    names because a key may itself hold a dot or a space.
+    """
+    if isinstance(value, (dict, list)):
+        items = ([(name, item) for name, item in value.items() if name != "cite"]
+                 if isinstance(value, dict) else [(str(index), item) for index, item in enumerate(value)])
+        for name, item in items:
+            here = f"{path}.{name}" if path else name
+            if isinstance(item, (dict, list)):
+                yield here
+            yield from container_paths(item, here)
+
+
+def numeric_fields(value: Any, path: str = "") -> Iterator[tuple[str, Any]]:
+    for name, leaf in leaves(value, path):
+        if leaf is None or isinstance(leaf, (int, float)) and not isinstance(leaf, bool):
+            if leaf is not None and not math.isfinite(leaf):
+                raise ValueError("A reference reader returned a non-finite numeric value")
+            yield name, leaf
+
+
+#: A number as written in text: not part of a longer token (Ser148, 6ZZO, 2a), with
+#: ASCII digits and ASCII word characters only, as ``NUMBER_TOKEN`` in
+#: ``web/reference-tools.js`` reads it.
+NUMBER_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![A-Za-z0-9_])")
+
+
+def quotable(text: str) -> bool:
+    """Whether a number could be quoted from this text: it writes one.
+
+    The text is read as the guard reads a reply (``_readable``), so a full-width
+    digit counts as the digit it is. ``describe`` in ``web/reference-tools.js``
+    keeps exactly the texts for which this holds, and the bundle carries no
+    other: a note without a number cannot back one.
+    """
+    return NUMBER_TOKEN.search(_readable(text)) is not None
+
+
+def text_fields(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
+    """The strings a number could be quoted from."""
+    for name, leaf in leaves(value, path):
+        if isinstance(leaf, str) and quotable(leaf):
+            if len(leaf) > MAX_TEXT_CHARS:
+                raise ValueError(f"The text at {name!r} is longer than the {MAX_TEXT_CHARS} characters the browser holds")
+            yield name, leaf
+
+
+def field_names(value: Any, path: str = "") -> Iterator[str]:
+    for name, _ in leaves(value, path):
+        yield name
+
+
+def citable(name: str) -> bool:
+    """Whether a citation can carry this name: it may not hold the character that ends one."""
+    return "]" not in name and "[" not in name
 
 
 def build_bundle(root: Path = ROOT) -> dict[str, Any]:
@@ -77,10 +142,26 @@ def build_bundle(root: Path = ROOT) -> dict[str, Any]:
             citation = value["cite"]
             artifact, row_id = citation["artifact"], citation["row"]
             row = rows.setdefault(artifact, {}).setdefault(row_id, {
-                "sha256": citation["sha256"], "fields": {}, "field_names": []})
-            row["field_names"] = sorted(set(row["field_names"]) | set(field_names(value)))
+                "sha256": citation["sha256"], "fields": {}, "field_names": [], "containers": [], "texts": {}})
+            names, parts = list(field_names(value)), list(container_paths(value))
+            unciteable = [name for name in names + parts if not citable(name)]
+            if unciteable:
+                raise ValueError(f"{artifact} row {row_id} has a field no citation could name: {unciteable[0]!r}")
+            row["field_names"] = sorted(set(row["field_names"]) | set(names))
+            row["containers"] = sorted(set(row["containers"]) | set(parts))
             if row["sha256"] != citation["sha256"]:
                 raise ValueError("One exported citation row has conflicting data versions")
+            for field, text in text_fields(value):
+                # Two results that share a row and disagree about a text leave
+                # no text a number could be checked against.
+                marker = (artifact, row_id, "text:" + field)
+                if marker in conflicts:
+                    continue
+                if field in row["texts"] and row["texts"][field] != text:
+                    del row["texts"][field]
+                    conflicts.add(marker)
+                else:
+                    row["texts"][field] = text
             for field, number in numeric_fields(value):
                 # Printed zeros on censored rows remain visible as source
                 # metadata but cannot license a claimed point measurement.

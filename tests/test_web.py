@@ -359,6 +359,63 @@ class WebTransportTests(unittest.TestCase):
             self.assertTrue(body["transcript"]["turns"][0]["guard"]["refused"])
             self.assertFalse(service.health()["completion_verified"])
 
+    def test_a_refused_reply_is_handed_back_and_the_corrected_answer_is_served(self):
+        sent = []
+
+        def completion(client, system, messages, **kwargs):
+            sent.append(messages[-1]["content"])
+            if len(sent) == 1:
+                return json.dumps({"reasoning": f"Its kcat is 30 s-1 (key {KEY}, token {TOKEN})."})
+            return '{"reasoning":"No record states a kcat."}'
+
+        with running_server() as (server, service):
+            with mock.patch.object(OpenAIChatClient, "complete", autospec=True, side_effect=completion):
+                status, _, body = request(server, "POST", "/api/chat",
+                                          {"message": "Its kcat?"}, authorized())
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["answer"], "No record states a kcat.")
+            self.assertTrue(body["completion_verified"])
+            self.assertTrue(service.health()["completion_verified"])
+            transcript = body["transcript"]
+            self.assertEqual(transcript["guard_corrections"], 1)
+            # The refused reply stays in the record, marked, and was never shown as the answer.
+            refused, corrected = transcript["turns"][0], transcript["turns"][1]
+            self.assertTrue(refused["guard"]["refused"])
+            self.assertEqual(refused["correction"]["attempt"], 1)
+            self.assertIn("30 s-1", refused["reasoning"])
+            self.assertTrue(corrected["guard"]["clean"])
+            self.assertNotIn("refused", corrected["guard"])
+            # The model was told what the guard found, in the guard's own words.
+            self.assertEqual(len(sent), 2)
+            self.assertIn("did not accept your last reply", sent[1])
+            self.assertIn("a number with no citation after it", sent[1])
+            self.assertIn("refused the model's reply once", transcript["caveat"])
+            # The refused reply is in the record, and the record never holds a credential.
+            self.assertIn("30 s-1", refused["reasoning"])
+            self.assertNotIn(KEY, json.dumps(body))
+            self.assertNotIn(TOKEN, json.dumps(body))
+
+    def test_a_reply_that_is_refused_every_time_is_never_served(self):
+        sent = []
+
+        def completion(client, system, messages, **kwargs):
+            sent.append(messages[-1]["content"])
+            return '{"reasoning":"Its kcat is 30 s-1."}'
+
+        with running_server() as (server, service):
+            with mock.patch.object(OpenAIChatClient, "complete", autospec=True, side_effect=completion):
+                status, _, body = request(server, "POST", "/api/chat",
+                                          {"message": "Its kcat?"}, authorized())
+            self.assertEqual(status, 502)
+            self.assertNotIn("answer", body)
+            self.assertIn("it was still refused after 2 corrections", body["error"])
+            transcript = body["transcript"]
+            self.assertEqual(transcript["guard_corrections"], 2)
+            self.assertEqual(len(sent), 3, "one reply and two corrections, then it stops")
+            self.assertEqual([turn["correction"]["attempt"] for turn in transcript["turns"][:2]], [1, 2])
+            self.assertTrue(all(turn["guard"]["refused"] for turn in transcript["turns"]))
+            self.assertFalse(service.health()["completion_verified"])
+
     def test_questions_only_and_reasoning_with_questions_are_real_answers(self):
         responses = (
             ({"questions": ["Which enzyme do you want to inspect?", "Which substrate?"]},

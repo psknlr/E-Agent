@@ -190,22 +190,22 @@ test("the numeric guard checks a computed number against the field it cites, and
 
   const wrong = agents.inspect(`They are 95.0 percent identical ${citation(result, "identity_percent_over_aligned_columns")}.`);
   assert.equal(wrong.clean, false);
-  assert.match(wrong.broken_citations.join(), /contradicts the reference value/);
+  assert.match(wrong.broken_citations.join(), /“identity_percent_over_aligned_columns” is 90\.9090909090909 in the reference, not 95\.0/, "it says which field, what it holds and what was written");
 
   const wrongField = agents.inspect(`They are 90.9 percent identical ${citation(result, "score")}.`);
   assert.equal(wrongField.clean, false, "the number is checked against the field named, not any field");
 
   const absent = agents.inspect(`They are 90.9 percent identical ${citation(result, "no_such_field")}.`);
-  assert.match(absent.broken_citations.join(), /field absent/);
+  assert.match(absent.broken_citations.join(), /there is no field “no_such_field”/);
 
   const bare = agents.inspect("They are 90.9 percent identical.");
   assert.deepEqual(bare.uncited_quantities, ["90.9 percent"]);
 
   const forged = agents.inspect("90.9 percent [cite artifact=engine_compute sha256=" + "ab".repeat(32) + " row=align_sequences-deadbeefdeadbeef field=score method=read]");
-  assert.match(forged.broken_citations.join(), /unknown artifact\/row/, "a row that was never computed cannot be cited");
+  assert.match(forged.broken_citations.join(), /row align_sequences-deadbeefdeadbeef: there is no such row in this run/, "a row that was never computed cannot be cited");
 
   const stolen = agents.inspect(`90.9 percent [cite artifact=engine_compute sha256=${"ab".repeat(32)} row=${result.value.cite.row} field=identity_percent_over_aligned_columns method=read]`);
-  assert.match(stolen.broken_citations.join(), /mismatched data digest/, "a real row with the wrong digest is not accepted");
+  assert.match(stolen.broken_citations.join(), /the digest abababababab… is not that row’s/, "a real row with the wrong digest is not accepted");
 
   const other = composed();
   const fresh = other.agents.inspect(`90.9 percent ${citation(result, "identity_percent_over_aligned_columns")}`);
@@ -330,6 +330,24 @@ test("results are flattened to dotted field paths that the citation grammar can 
   assert.deepEqual(row.field_names, ["a", "b", "c", "d.0", "d.1", "e"]);
   // Every name can sit inside a citation: none holds "]" or whitespace, which end one.
   for (const [name] of Agents.leaves({ list: [{ deep: [{ n: 1 }] }] })) assert.doesNotMatch(name, /[\]\s]/);
+});
+
+test("every tool that makes a result citable describes it with the guard's own function", () => {
+  // What may be cited is decided once, by the function the guard reads, so a result
+  // from the engine, a structure view or a public resource cannot be named in one
+  // way here and checked in another there.
+  require(path.join(project, "web/structure.js"));
+  const Structure = require(path.join(project, "web/structure-agent.js"));
+  const Framework = require(path.join(project, "web/framework-tools.js"));
+  const value = { a: 1.25, b: "a note, 2.5 mM", c: { d: [3, null, { e: "x" }] }, f: [], g: {}, cite: { row: "skip 7" }, h: Number.NaN };
+  const sha = "f".repeat(64), expected = plain(Tools.describe(value, sha));
+  assert.deepEqual(expected.field_names, ["a", "b", "c.d.0", "c.d.1", "c.d.2.e", "h"]);
+  assert.deepEqual(expected.containers, ["c", "c.d", "c.d.2", "f", "g"]);
+  assert.deepEqual(expected.texts, { b: "a note, 2.5 mM" });
+  for (const [name, rowFor] of [["engine agents", Agents.rowFor], ["structure view", Structure.rowFor], ["framework tools", Framework.rowFor]]) {
+    assert.deepEqual(plain(rowFor(value, sha)), expected, name);
+  }
+  assert.deepEqual(Agents.leaves(value).map(([name]) => name), expected.field_names, "the leaves listed for a caller are the leaves a citation can name");
 });
 
 test("the live engine must offer exactly the agents the page was published with", () => {
@@ -535,10 +553,14 @@ test("without the compute option the model is offered the reference tools alone"
 
 test("a model that misquotes a computed number is stopped by the guard", async () => {
   const engine = engineOf(standard);
+  let last;
   const { runtime } = runtimeWith((count, body) => {
     if (count === 1) return turn({ reasoning: "Aligning.", tool_calls: [{ interface: "align_sequences", arguments: { sequence_a: SEQ_A, sequence_b: SEQ_B } }] });
+    // Handed its refused reply back, this model repeats it: the stubborn one.
+    if (body.messages.at(-1).content.startsWith("The numeric guard did not accept your last reply")) return turn(last);
     const cite = JSON.parse(body.messages.at(-1).content.slice("Tool results:\n".length))[0].value.cite;
-    return turn({ reasoning: `They are 99.0 percent identical [cite artifact=${cite.artifact} sha256=${cite.sha256} row=${cite.row} field=identity_percent_over_aligned_columns method=read].` });
+    last = { reasoning: `They are 99.0 percent identical [cite artifact=${cite.artifact} sha256=${cite.sha256} row=${cite.row} field=identity_percent_over_aligned_columns method=read].` };
+    return turn(last);
   });
   await assert.rejects(runtime.chat({ message: question, model_config: modelConfig, compute: { engine, catalog } }),
     (error) => /numeric guard refused/.test(error.message) && error.data.completion_verified === false);

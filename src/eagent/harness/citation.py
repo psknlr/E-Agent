@@ -143,10 +143,16 @@ def parse_citations(text: str) -> tuple[list[Citation], list[str]]:
             pairs[key.strip().lower()] = (quoted if quoted else bare).strip()
         missing = [k for k in CITATION_KEYS if not pairs.get(k)]
         if missing:
+            # A citation ends at the first "]", so a field written entries[0]
+            # cuts it short there and leaves the method outside it: say what to
+            # write instead.
+            bracket = ("; a citation ends at the first \u201c]\u201d, so write a "
+                       "list item by its number after a dot (entries.0), never "
+                       "in brackets" if "[" in body else "")
             problems.append(
-                f"{match.group(0)}: missing {', '.join(missing)}. A citation "
-                f"without them does not say where the number can be found "
-                f"again")
+                f"{match.group(0)}: missing {', '.join(missing)}{bracket}. A "
+                f"citation without them does not say where the number can be "
+                f"found again")
             continue
         digest = pairs["sha256"].strip().lower()
         if not re.fullmatch(r"[0-9a-f]{%d,64}" % MIN_SHA256_PREFIX, digest):

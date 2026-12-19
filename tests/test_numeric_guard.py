@@ -236,6 +236,13 @@ class UnitsAsTheyAreActuallyWritten(_WithTable):
     def test_a_range_written_with_a_hyphen_still_holds_a_quantity(self) -> None:
         self.assertEqual(self.caught("Identity is 80-95 percent."), ["95 percent"])
 
+    def test_the_minus_sign_typesetting_uses_is_a_minus(self) -> None:
+        # Read as no sign at all, "\u22123.5 mM" would be the claim "3.5 mM".
+        self.assertEqual(self.caught("The shift was \u22123.5 mM."), ["-3.5 mM"])
+        self.assertEqual(self.caught("The shift was -3.5 mM."), ["-3.5 mM"])
+        # A range keeps its dash: the number after it is not negative.
+        self.assertEqual(self.caught("Identity is 80\u221295 percent."), ["95 percent"])
+
     def test_a_full_width_citation_still_checks_the_number(self) -> None:
         # The reader sees 3.6 Å and a citation; the guard must see the same.
         text = f"The distance is ３．６ Å {cite('distance_A', 'rounded')}."

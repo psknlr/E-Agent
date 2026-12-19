@@ -64,6 +64,8 @@ Arithmetic is performed by a bounded expression parser, not by executing model
 code. Model numbers are checked against tool citations, including numbers from
 compute agents, which are checked against the exact result that computed them
 and in the unit that result gives (a fraction cannot be quoted as a percentage).
+A reply the guard refuses is handed back to the model, with what was wrong, before
+the run gives up: see [How a number is checked](#how-a-number-is-checked-and-what-happens-when-it-is-refused).
 This mode supports reference queries, arithmetic, 3D structure views and the
 compute agents; sequence search, structure prediction, docking, the full pipeline and
 experimental approvals remain in the CLI. The page shows which of the pipeline's
@@ -171,7 +173,9 @@ What happens, and what is promised:
 - **Every number is citable and checked.** A model cites a value from the view
   as `[cite artifact=browser_structure sha256=… row=… field=… method=read]`. The
   numeric guard checks the number against that exact result and in its unit:
-  an `_angstrom` field backs Å, a `_degrees` field backs °. The reader is a port
+  an `_angstrom` field backs Å, a `_degrees` field backs °. The `field` is the path
+  to the value in the result, written with dots and a list item by its number
+  (`ligands.0.residue`), never in brackets. The reader is a port
   of `structure_io.py`, and tests compare the two atom by atom and measurement by
   measurement.
 
@@ -338,7 +342,9 @@ So the page bounds **silence, not duration**:
   chunk that arrives, so a model that keeps writing is never ended for being
   slow. The notice says exactly that: *The model API stopped sending data for
   120 s and the request was ended; no completion was verified.* Whatever had
-  arrived is discarded rather than shown as if it were a complete answer.
+  arrived is discarded rather than shown as if it were a complete answer. For a
+  MiniMax model whose thinking can be shortened, the notice ends with a sentence
+  naming [Reasoning effort](#reasoning-effort-for-minimax-models).
 - **900 s for a whole run** of up to six turns. This is a bound on a runaway
   loop, not on a model that takes its time.
 
@@ -366,6 +372,67 @@ the backend tool loop allows a whole run of 900 s
 > *The model API request timed out; no completion was verified* with an empty
 > answer and no tool calls. A reasoning model answering an open-ended design
 > question exceeds 60 s routinely, so that ceiling ended runs that were working.
+
+## Reasoning effort for MiniMax models
+
+MiniMax's models decide for themselves how long to think before they answer, and
+on their default they think the longest. **Reasoning effort** under Model
+settings lets you ask for less. It appears for **MiniMax · Global** and
+**MiniMax · China** and for no other provider, and has six choices:
+
+| Choice | What is sent |
+| --- | --- |
+| Provider default | nothing — the model thinks at its own default, `max` for MiniMax-M4 |
+| Low · Medium · High · Extra high · Max | `reasoning_effort` with `low`, `medium`, `high`, `xhigh` or `max` |
+
+Thinking cannot be turned off on these models, so there is no *off* choice and
+**Low** is the shortest. A lower level answers sooner, which is the way
+through when a request goes quiet for 120 s and is ended
+([above](#how-long-a-request-may-take)): the notice then ends with one sentence
+that names this setting, the level now in force and where to change it, for the
+models MiniMax documents it for (`MiniMax-M4`, `MiniMax-M4-Highspeed`,
+`MiniMax-M3.1-Flash`) and not once the level is already **Low**. The same
+sentence closes a reply that stopped on a long think (*the stream ended before
+the model finished*, *finished without writing an answer*, *never closed its
+`<think>` block*). Send the question again at a lower level; the setting is
+yours, so nothing changes it for you.
+
+- **A level is not a different model.** Changing it keeps the conversation, and
+  asks the next reply to verify the setting again. Changing the model, the URL
+  or the format still starts a new conversation.
+- **The two MiniMax hosts are one API**, so a level chosen for one carries to
+  the other. Switching to any other provider, or changing the run mode, starts
+  again from Provider default, and a level never travels with a provider that
+  has none.
+- **A model MiniMax does not document it for** (say, `MiniMax-M3` or a name you
+  typed) still gets what you chose — the page does not take a choice away — and
+  says under the field that the setting may be ignored or refused. A refusal is
+  reported in the trace like any other adaptation: a gateway that does not know
+  the field has it dropped and the run says so, and a refusal about the value
+  itself is shown as it stands. A dropped level is not remembered, so the next
+  run asks again and says again.
+- **It is recorded.** The reply's model line reads *minimax · MiniMax-M4 ·
+  effort low*, and the downloaded transcript carries `reasoning_effort` beside
+  `provider`; with Provider default neither appears. It is not a secret and is
+  part of what answered.
+- **Templates** save and export it as `reasoning_effort` only when you chose
+  one, and stay version 2, so a template that sets none reads exactly as before
+  and an older copy of the page can still import it. Import refuses a level the
+  page does not offer, and a level for a provider that has none.
+- **Python backend.** The level goes in the request's `model_config`, but only
+  once the backend says it takes one: `/api/health` lists
+  `reasoning_effort_levels`, and a backend that predates the setting would
+  refuse a field it does not know. Until then the field is disabled, with the
+  reason beside it, and nothing is sent. The backend's own default model takes
+  its level from `EAGENT_REASONING_EFFORT`, and the command line from
+  `model ask --reasoning-effort`.
+
+Documented from MiniMax's model-comparison and text-generation guides, read on
+2026-12-19. No request carrying the setting has been made to the real service
+from this project's environment, so what is verified here is that the field is
+sent as documented, only when chosen, and that each refusal is handled as
+described; that a lower level resolves a particular silence is MiniMax's
+documented behaviour, not something observed here.
 
 ## When a reply holds no answer
 
@@ -425,9 +492,10 @@ about what had arrived before it was ended.
 The page does **not** retry an empty reply on its own: the contract for every
 provider client is that nothing is sent again silently, and a second
 multi-minute request is the user's decision. Send the question again, or choose
-a model or a setting that thinks for less time. MiniMax documents M4 as a
-model that always thinks, with a default reasoning effort of `max`, so it is the
-case this matters most for.
+a model or a setting that thinks for less time. For MiniMax that setting is
+[Reasoning effort](#reasoning-effort-for-minimax-models): MiniMax documents M4
+as a model that always thinks, with a default reasoning effort of `max`, so it
+is the case this matters most for.
 
 **A model that calls a tool the provider's way.** The agent describes its tools
 in the system prompt as `name`, `description` and `parameters` — which is
@@ -453,6 +521,78 @@ index, or whole in a JSON body) and Anthropic `tool_use` blocks.
 service sends no trailing newline; it does not count a closing whole-message
 summary on top of the deltas it repeats; and it reads `content` given as an
 array of typed parts (`thinking` parts are reasoning, not answer).
+
+## How a number is checked, and what happens when it is refused
+
+A number with a unit in the model's answer is accepted only when a citation
+copied from the `cite` of a tool result follows it, and only when the number is
+what that result holds at the citation's `field`. The guard refuses the whole
+reply otherwise, and it says which citation and which number failed.
+
+**A field is a path, and it is written one way.** The keys from the top of the
+result joined by dots, and a list item by its number: `cofactor_rscc`,
+`entries.2.pdb_id`, `ligand_rscc.0`. A citation ends at the first `]`, so an
+item written `entries[2]` could never be carried inside one. The stored
+results and every result computed in the browser are named with dots only, and
+a bracket in a citation is told so in the message. Nothing goes in front of the
+path: `model.ligands.0.residue` is not `ligands.0.residue`.
+
+**A part of a result can be cited whole.** `field=ligands` points at the
+list, which is right for a claim that is not a number. A number cited to a part
+is accepted only when that part holds a single number; when it holds several,
+the message counts them and asks for the one the number came from.
+
+**A number written in a sentence is checked as a quotation.** A few results carry
+a sentence with a number in it (why a structure was selected, what an angle
+means). Citing that sentence's field backs a number only when the sentence
+writes it: the same value, to no more decimal places than the sentence gives,
+with the unit it was written with, and never as a zero (a zero concentration is
+a detection limit, and no sentence about one is a measurement). Digits inside a name
+(`Ser148`, `6ZZO`, `2a`) are not numbers, a hyphen is a minus only when it stands
+alone before the digits, and a range writes its unit once (`105-107 degrees`).
+
+**A value the reference withholds backs nothing.** A field that is null in the
+reference is "withheld", and no number can be cited to it.
+
+**A refusal says what to write instead.** Each problem names the citation it is
+about (artifact, row, field) and what to do: the nearest field names the row
+has (*did you mean “ligands.0.residue”?*), the digest that belongs to the row, or
+the rows an artifact has. A suggestion is only ever words in a message. The
+agent never rewrites an answer on a guess about what was meant.
+
+**A refused reply is handed back, twice at most.** While a turn is left, the
+agent does not stop at a refusal. It discards the reply (a tool call in it is
+not run, and nothing in it is shown or kept as the answer), sends the model the
+guard's own findings (at most twelve, each at most 400 characters, with a count
+of the rest) and asks it to answer again. The new reply is checked from
+scratch. A correction uses one of the run's six turns, so it never lengthens the
+run, and there are at most two. A model still refused after that ends the run
+with the guard's findings and the number of corrections made; the refused
+reply is never served as the answer. Your API key is never part of what is
+sent back.
+
+What you see and what is recorded:
+
+- The progress line says so while it happens: *… agent turn 2 · correcting the
+  refused reply, 1 of 2*, on every line of that request.
+- The trace shows each refused turn with the guard's findings and a notice,
+  *The agent discarded that reply, sent the model these findings and asked it to
+  answer again (correction 1 of 2).* A turn refused for the same findings as the
+  one before says so (*The same findings as on turn 1*) instead of listing them
+  again; the transcript keeps every list.
+- A run that ends because the reply was never accepted is reported as *Reply
+  not accepted*, not as a failed model request: the model did answer, so the
+  connection and the settings are not what to check. The message lists what
+  failed, and the question stays in the box to be sent again.
+- The transcript keeps every refused reply (`turns[].guard.refused`) and what
+  was sent back (`turns[].correction`), counts them in `guard_corrections`
+  (present only when there was one), and records the limit in
+  `limits.max_corrections`.
+- The caveat under a corrected answer says that the guard refused an earlier
+  reply, so a corrected answer never reads as if it had been right the first
+  time. The answer shown passed the same guard, unchanged.
+- The Python backend does the same (`LoopLimits.max_corrections`, default 2;
+  0 stops at the first refusal), with the same wording.
 
 ## Ask without evidence: a labelled open answer
 
@@ -650,7 +790,9 @@ backend running on your own computer can also call a loopback local API.
 
 **Reusable templates** can be saved in your browser, exported as JSON, and
 imported later. They contain the execution mode, provider, API format, model name
-and API URL. Version-one templates remain importable in Python backend mode.
+and API URL, and, for MiniMax, the reasoning effort if you chose one
+([above](#reasoning-effort-for-minimax-models)). Version-one templates remain
+importable in Python backend mode.
 API keys and backend tokens are excluded; enter the API key again after loading
 a template or reloading the page. Imported files containing secret fields are
 rejected.
@@ -709,6 +851,14 @@ backend. Set `EAGENT_PROVIDER`, `EAGENT_MODEL`, and the matching environment
 variable (`MINIMAX_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`); provider
 base URL overrides are described in [MODELS.md](MODELS.md). Request settings
 never replace these server defaults or borrow their keys.
+
+For a MiniMax server default, `EAGENT_REASONING_EFFORT` (`low`, `medium`,
+`high`, `xhigh` or `max`) sets how long the model thinks; left out, nothing is
+sent and the model thinks at its own default
+([above](#reasoning-effort-for-minimax-models)). A value outside the five, or a
+level for a provider that is not MiniMax, is reported by `/api/health` as the
+reason the server's own model is not ready, and does not affect a chat that
+brings its own model settings.
 
 ## Host it on your own domain
 

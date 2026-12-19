@@ -34,6 +34,16 @@ class Element {
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+// What the shipped runtime says the setting offers, read from the real file so
+// that the page tests cannot drift from it: the levels, the default, and the
+// models MiniMax documents it for.
+const effortSettings = (() => {
+  const context = vm.createContext({ window: {}, URL, TextEncoder, TextDecoder, AbortController, Response, Headers, Uint8Array, performance, crypto: webcrypto, console, setTimeout, clearTimeout,
+    fetch: async () => { throw new Error("No request should occur."); } });
+  context.window = context;
+  for (const filename of ["endpoint.js", "reference-tools.js", "browser-agent.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web", filename), "utf8"), context);
+  return context.window.EAgentBrowserRuntime.reasoningEffort;
+})();
 const event = { preventDefault() {} };
 
 // What the compute engine reports when it is up, and the worker that reports it.
@@ -68,6 +78,7 @@ async function harness(options = {}) {
   };
   ui("model-provider").options = ["minimax", "minimax_cn", "openai", "anthropic", "custom", "server_default"].map((value) => ({ value, text: value }));
   ui("model-provider").value = "minimax";
+  ui("reasoning-effort").options = ["", ...effortSettings.levels].map((value) => ({ value, text: value || "Provider default" }));
   const storage = new Map(options.seed || []);
   const exports = [];
   const browserCalls = [];
@@ -89,6 +100,7 @@ async function harness(options = {}) {
     },
     prepare: options.prepare || (async () => ({ runtime_ready: true, tools: ["calculate", "inspect_structure"], execution: "browser" })),
     OPEN_HISTORY_MARK: "[open answer — the model’s own knowledge, not E-Agent evidence]\n",
+    reasoningEffort: effortSettings,
     openChat: async (args) => {
       openCalls.push(args);
       if (options.openChat) return options.openChat(args);
@@ -131,7 +143,7 @@ async function harness(options = {}) {
       } else turn = { reasoning: "I will use the local calculator.", tool_calls: [{ interface: "calculate", arguments: { expression: "2 * 3 + 4" }, rationale: "Compute locally." }] };
       return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(turn) }, finish_reason: "stop" }] }), { status: 200 });
     }
-    if (url === backend + "/api/health") return { ok: true, json: async () => ({ service: "eagent", runtime_ready: true, ready: true, authentication_required: true, provider: "minimax", model: "server-model", tools: ["python_tool"] }) };
+    if (url === backend + "/api/health") return { ok: true, json: async () => ({ service: "eagent", runtime_ready: true, ready: true, authentication_required: true, provider: "minimax", model: "server-model", tools: ["python_tool"], ...(options.health || {}) }) };
     if (url === backend + "/api/chat") return { ok: true, json: async () => ({ answer: "Python backend response", completion_verified: true, transcript: { turns: [], tool_calls_made: 0 } }) };
     throw new Error("Unexpected network request: " + url);
   };
@@ -815,6 +827,82 @@ test("the trace says where each result ran and which project function produced i
   assert.equal((shown.match(/Runs eagent/g) || []).length, 1, "a result without provenance claims none");
 });
 
+const refusedGuard = (broken) => ({ clean: false, refused: true, fully_verified: false, summary: `1 verified, 0 declared but unchecked, 0 uncited, ${broken.length} broken citation(s)`,
+  uncited_quantities: [], broken_citations: broken, declared_quantities: [] });
+const refusal = (turns, message = "The numeric guard refused the model’s output: 1 verified, 0 declared but unchecked, 0 uncited, 2 broken citation(s); it was still refused after 2 corrections") =>
+  Object.assign(new Error(message), { data: { completion_verified: false, transcript: { limits: { max_corrections: 2 }, guard_corrections: 2, turns, tool_calls_made: 1 } } });
+
+test("a reply the guard would not accept is not reported as a failed model request, and does not send anyone to their settings", async () => {
+  const guard = refusedGuard(["a: there is no field “x”", "b: there is no field “y”"]);
+  const h = await harness({ chat: async () => { throw refusal([{ turn: 1, guard }]); } });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Ligand?");
+  assert.equal(h.ui("status-label").textContent, "Reply not accepted");
+  const detail = h.ui("status-detail").textContent;
+  assert.match(detail, /The numeric guard refused the model’s output/);
+  assert.match(detail, /The model answered, so the connection and settings work/);
+  assert.doesNotMatch(detail, /Check Model settings|Check your settings/);
+  assert.equal(h.ui("send-button").disabled, false, "the question can be sent again");
+  assert.equal(h.ui("message").value, "Ligand?", "and it is still in the box");
+  assert.match(visibleText(h.ui("messages")), /Your question was not added to the model’s conversation history/);
+  // A run that failed for another reason is still a failed request.
+  const other = await harness({ chat: async () => { throw Object.assign(new Error("Model API rejected the API key."), { status: 401, data: { transcript: { turns: [{ turn: 1, guard: { clean: true } }] } } }); } });
+  other.input("provider-key", "invalid-test-key");
+  await other.send("Anything");
+  assert.equal(other.ui("status-label").textContent, "Model request failed");
+  assert.match(other.ui("status-detail").textContent, /Check Model settings/);
+});
+
+test("a model refused for the same findings again is shown the findings once, and the later turns say they repeat them", async () => {
+  const same = refusedGuard(["a: there is no field “x”", "b: there is no field “y”"]);
+  const other = refusedGuard(["c: there is no such row"]);
+  const h = await harness({ chat: async () => { throw refusal([
+    { turn: 1, guard: same, correction: { attempt: 1, sent: "…" } },
+    { turn: 2, guard: { ...same }, correction: { attempt: 2, sent: "…" } },
+    { turn: 3, guard: other },
+    { turn: 4, guard: { ...other } }]); } });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Ligand?");
+  const notices = withClass(h.ui("messages"), "run-notice").map((node) => node.textContent).join("\n");
+  assert.equal((notices.match(/there is no field “x”/g) || []).length, 1, "a list that repeats is shown once");
+  assert.match(notices, /Citation guard on turn 2: 1 verified, 0 declared but unchecked, 0 uncited, 2 broken citation\(s\)\. The same findings as on turn 1\./);
+  assert.match(notices, /Citation guard on turn 3: [^\n]*1 broken citation\(s\)\n/, "different findings are shown in full");
+  assert.equal((notices.match(/there is no such row/g) || []).length, 1);
+  assert.match(notices, /Citation guard on turn 4: [^\n]*\. The same findings as on turn 3\./);
+  assert.match(notices, /correction 1 of 2/);
+  assert.match(notices, /correction 2 of 2/, "each correction is still said");
+  // Two turns that are refused with no findings listed at all are not said to repeat anything.
+  const empty = { clean: false, refused: true, summary: "0 verified, 0 declared but unchecked, 0 uncited, 0 broken citation(s)", uncited_quantities: [], broken_citations: [] };
+  const bare = await harness({ chat: async () => { throw refusal([{ turn: 1, guard: empty }, { turn: 2, guard: { ...empty } }]); } });
+  bare.input("provider-key", "test-provider-key");
+  await bare.send("x");
+  assert.doesNotMatch(withClass(bare.ui("messages"), "run-notice").map((node) => node.textContent).join("\n"), /The same findings/);
+});
+
+test("a reply the guard refused and the agent handed back is shown as refused, with how often it may be, above the answer that followed", async () => {
+  const refused = { clean: false, refused: true, fully_verified: false, summary: "4 verified, 0 declared but unchecked, 0 uncited, 1 broken citation(s)", uncited_quantities: [],
+    broken_citations: ["browser_structure row r: there is no field “model.ligands”; did you mean “ligands”?"], declared_quantities: [] };
+  const accepted = { clean: true, fully_verified: true, summary: "5 verified, 0 declared but unchecked, 0 uncited, 0 broken citation(s)", uncited_quantities: [], broken_citations: [], declared_quantities: [] };
+  const caveat = "Review the evidence. The numeric guard refused the model’s reply once: the agent told the model which citations or numbers failed and asked it to answer again, and the refused reply was discarded.";
+  const h = await harness({ chat: async () => ({ answer: "The ligand is NAD.", completion_verified: true, transcript: {
+    limits: { max_corrections: 2 }, guard_corrections: 1, caveat,
+    turns: [{ turn: 1, guard: refused, correction: { attempt: 1, sent: "…" }, results: [] }, { turn: 2, guard: accepted }], tool_calls_made: 1 } }) });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Ligand?");
+  const notices = withClass(h.ui("messages"), "run-notice").map((node) => node.textContent).join("\n");
+  assert.match(notices, /Citation guard on turn 1: 4 verified, 0 declared but unchecked, 0 uncited, 1 broken citation\(s\)/);
+  assert.match(notices, /did you mean “ligands”\?/, "the page shows the finding the model was sent");
+  assert.match(notices, /The agent discarded that reply, sent the model these findings and asked it to answer again \(correction 1 of 2\)\./);
+  assert.doesNotMatch(notices, /Citation guard on turn 2/, "the answer that followed was clean");
+  assert.match(notices, /The numeric guard refused the model’s reply once/, "and the caveat says the answer was corrected");
+  assert.match(visibleText(h.ui("messages")), /The ligand is NAD\./);
+  // A transcript from before corrections existed shows no such line.
+  const old = await harness({ chat: async () => ({ answer: "x", completion_verified: true, transcript: { turns: [{ turn: 1, guard: refused }], tool_calls_made: 0 } }) });
+  old.input("provider-key", "test-provider-key");
+  await old.send("x");
+  assert.doesNotMatch(withClass(old.ui("messages"), "run-notice").map((node) => node.textContent).join("\n"), /asked it to answer again/);
+});
+
 test("a number cited only to a calculation of itself is shown as not independently verified", async () => {
   const guard = { clean: true, fully_verified: false, summary: "0 verified, 1 declared but unchecked, 0 uncited, 0 broken citation(s)", uncited_quantities: [], broken_citations: [], declared_quantities: ["87.5 %"] };
   const h = await harness({ chat: async () => ({ answer: "Identity is 87.5 %.", completion_verified: true, transcript: { turns: [{ turn: 1, guard, results: [] }], tool_calls_made: 1 } }) });
@@ -934,4 +1022,288 @@ test("a pending open answer shows Cancel, aborts on cancel, and is dropped on a 
   resolveOpen({ answer: "Stale open answer", completion_verified: true, evidence_backed: false, transcript: { turns: [], tool_calls_made: 0 } });
   await running;
   assert.equal(switched.ui("messages").childElementCount, 0, "nothing was added to the cleared conversation");
+});
+
+// ---- reasoning effort, as the page wires it -------------------------------------
+// MiniMax's models tune how long they think through one setting. The page offers
+// it for MiniMax and for no one else, sends it only once chosen, and never lets
+// a stale value follow the user to a provider that has no such thing.
+const effortField = (h) => h.ui("reasoning-effort");
+const effortNote = (h) => h.ui("reasoning-effort-note");
+const chooseEffort = (h, level) => { effortField(h).value = level; return effortField(h).listeners.change(event); };
+const chooseProvider = (h, provider) => { h.ui("model-provider").value = provider; h.ui("model-provider").listeners.change(event); };
+const importFile = async (h, value) => { h.ui("template-file").files = [{ size: 500, text: async () => JSON.stringify(value) }]; await h.ui("template-file").listeners.change(event); };
+const chatEcho = async (args) => ({ answer: "2 * 3 + 4 = 10", completion_verified: true, model_config: { provider: args.model_config.provider, model: args.model_config.model, ...(args.model_config.reasoning_effort ? { reasoning_effort: args.model_config.reasoning_effort } : {}) }, transcript: { turns: [], tool_calls_made: 0 } });
+
+test("the setting is offered for both MiniMax hosts and for no other provider", async () => {
+  const h = await harness();
+  assert.equal(h.ui("reasoning-effort-field").hidden, false, "the default provider is MiniMax");
+  for (const [provider, shown] of [["minimax_cn", true], ["openai", false], ["anthropic", false], ["custom", false], ["minimax", true]]) {
+    chooseProvider(h, provider);
+    assert.equal(h.ui("reasoning-effort-field").hidden, !shown, provider);
+  }
+  await h.chooseMode("backend");
+  chooseProvider(h, "server_default");
+  assert.equal(h.ui("reasoning-effort-field").hidden, true, "the server's own model has none to choose");
+});
+
+test("nothing is sent for it by default, and every level reaches the runtime on both hosts once chosen", async () => {
+  for (const provider of ["minimax", "minimax_cn"]) {
+    const h = await harness();
+    chooseProvider(h, provider);
+    h.input("provider-key", "test-provider-key");
+    await h.send("Calculate 2 * 3 + 4");
+    assert.equal(Object.hasOwn(h.browserCalls[0].model_config, "reasoning_effort"), false, provider + ": the provider's own default sends nothing");
+    for (const level of effortSettings.levels) {
+      chooseEffort(h, level);
+      await h.send("Calculate 2 * 3 + 4 again");
+      assert.equal(h.browserCalls.at(-1).model_config.reasoning_effort, level, provider + " " + level);
+    }
+    chooseEffort(h, "");
+    await h.send("Calculate once more");
+    assert.equal(Object.hasOwn(h.browserCalls.at(-1).model_config, "reasoning_effort"), false, provider + ": choosing the default again sends nothing again");
+  }
+});
+
+test("choosing a level keeps the conversation and asks the next reply to verify it", async () => {
+  const h = await harness();
+  h.input("provider-key", "test-provider-key");
+  await h.send("Calculate 2 * 3 + 4");
+  assert.equal(h.ui("status-label").textContent, "Chat ready");
+  const shown = h.ui("messages").childElementCount;
+  assert.ok(shown > 0);
+  chooseEffort(h, "medium");
+  assert.equal(h.ui("messages").childElementCount, shown, "a level is not a different model, so the conversation stays");
+  assert.equal(h.ui("status-label").textContent, "Ready to verify", "but the setting is verified by the next reply, not assumed");
+  await h.send("And once more");
+  assert.ok(h.browserCalls[1].history.length > 0, "the earlier turns still go with the question");
+  assert.equal(h.browserCalls[1].model_config.reasoning_effort, "medium");
+  h.input("model-name", "MiniMax-M4-Highspeed");
+  assert.equal(h.ui("messages").childElementCount, 0, "a different model is a different conversation");
+});
+
+test("a level carries from one MiniMax host to the other, and never to a provider that has none", async () => {
+  const h = await harness();
+  chooseEffort(h, "high");
+  chooseProvider(h, "minimax_cn");
+  assert.equal(effortField(h).value, "high", "the two hosts are one API");
+  chooseProvider(h, "openai");
+  assert.equal(effortField(h).value, "", "a provider with no such setting starts clean");
+  chooseProvider(h, "minimax");
+  assert.equal(effortField(h).value, "", "and the level does not come back by itself");
+  // Even a value left behind by anything else is not sent where it means nothing.
+  chooseProvider(h, "openai");
+  h.input("model-name", "gpt-test-model");
+  h.input("provider-key", "test-provider-key");
+  effortField(h).value = "high";
+  await h.send("Calculate 2 * 3 + 4");
+  assert.equal(Object.hasOwn(h.browserCalls[0].model_config, "reasoning_effort"), false);
+});
+
+test("a change of run mode starts again from the provider's default", async () => {
+  const h = await harness();
+  chooseEffort(h, "xhigh");
+  await h.chooseMode("backend");
+  assert.equal(effortField(h).value, "");
+  chooseEffort(h, "low");
+  await h.chooseMode("browser");
+  assert.equal(effortField(h).value, "");
+});
+
+test("a backend is sent the setting only if it reports that it takes it", async (parent) => {
+  const connect = async (h) => { h.input("access-token", "test-backend-token"); await h.ui("connection-settings").listeners.submit(event); };
+  const questionBody = (h) => JSON.parse(h.requests.find((entry) => entry.url.endsWith("/api/chat")).body);
+  await parent.test("before a connection it says so, and nothing is sent", async () => {
+    const h = await harness();
+    await h.chooseMode("backend");
+    assert.equal(effortField(h).disabled, true);
+    assert.match(effortNote(h).textContent, /A backend says whether it takes this setting when it is connected/);
+    assert.equal(effortNote(h).hidden, false);
+  });
+  await parent.test("a backend that does not report support is told nothing, however the select is set", async () => {
+    const h = await harness();
+    await h.chooseMode("backend");
+    await connect(h);
+    assert.equal(effortField(h).disabled, true);
+    assert.match(effortNote(h).textContent, /This backend does not report support for this setting, so nothing is sent for it\. Update the backend to use it\./);
+    effortField(h).value = "low";
+    h.input("provider-key", "test-provider-key");
+    await h.send("Ask the Python agent");
+    assert.equal(Object.hasOwn(questionBody(h).model_config, "reasoning_effort"), false);
+    assert.doesNotMatch(h.ui("backend-meta").textContent, /effort/);
+  });
+  await parent.test("a backend that lists its levels takes the chosen one in model_config, with the key it always took", async () => {
+    const h = await harness({ health: { reasoning_effort_levels: [...effortSettings.levels] } });
+    await h.chooseMode("backend");
+    await connect(h);
+    assert.equal(effortField(h).disabled, false);
+    assert.equal(effortNote(h).hidden, true);
+    chooseEffort(h, "medium");
+    h.input("provider-key", "test-provider-key");
+    await h.send("Ask the Python agent");
+    const config = questionBody(h).model_config;
+    assert.equal(config.reasoning_effort, "medium");
+    assert.equal(config.api_key, "test-provider-key");
+    assert.deepEqual(Object.keys(config).sort(), ["api_key", "api_url", "model", "protocol", "provider", "reasoning_effort"]);
+  });
+  await parent.test("and when none is chosen the payload is exactly what it was", async () => {
+    const h = await harness({ health: { reasoning_effort_levels: [...effortSettings.levels] } });
+    await h.chooseMode("backend");
+    await connect(h);
+    h.input("provider-key", "test-provider-key");
+    await h.send("Ask the Python agent");
+    assert.deepEqual(Object.keys(questionBody(h).model_config).sort(), ["api_key", "api_url", "model", "protocol", "provider"]);
+  });
+});
+
+test("the select is locked while a request runs and free again afterwards", async () => {
+  let finish;
+  const h = await harness({ chat: () => new Promise((resolve) => { finish = resolve; }) });
+  h.input("provider-key", "test-provider-key");
+  const pending = h.send("Calculate 2 * 3 + 4");
+  assert.equal(effortField(h).disabled, true);
+  finish({ answer: "10", completion_verified: true, transcript: { turns: [], tool_calls_made: 0 } });
+  await pending;
+  assert.equal(effortField(h).disabled, false);
+});
+
+test("for a model MiniMax does not document it for, the page says so and still sends what was chosen", async () => {
+  const h = await harness();
+  chooseProvider(h, "minimax_cn");
+  assert.equal(h.ui("model-name").value, "MiniMax-M4");
+  assert.equal(effortNote(h).hidden, true, "nothing chosen, nothing to say");
+  chooseEffort(h, "low");
+  assert.equal(effortNote(h).hidden, true, "MiniMax-M4 is one the setting is documented for");
+  h.input("model-name", "model-example");
+  assert.equal(effortNote(h).hidden, false);
+  assert.equal(effortNote(h).textContent, "MiniMax documents this setting for MiniMax-M4, MiniMax-M4-Highspeed, MiniMax-M3.1-Flash. “model-example” is not one of them, so it may ignore the setting or refuse it; a refusal is reported in the trace.");
+  h.input("provider-key", "test-provider-key");
+  await h.send("Calculate 2 * 3 + 4");
+  assert.equal(h.browserCalls[0].model_config.reasoning_effort, "low", "a choice is not taken away");
+  chooseEffort(h, "");
+  assert.equal(effortNote(h).hidden, true);
+  chooseEffort(h, "high");
+  h.input("model-name", "MiniMax-M4-Highspeed");
+  assert.equal(effortNote(h).hidden, true);
+});
+
+test("the model line names the level in force, and only when one was chosen", async () => {
+  const h = await harness({ chat: chatEcho });
+  chooseProvider(h, "minimax_cn");
+  assert.doesNotMatch(h.ui("backend-meta").textContent, /effort/);
+  chooseEffort(h, "low");
+  assert.equal(h.ui("backend-meta").textContent, "minimax_cn · MiniMax-M4 · effort low");
+  h.input("provider-key", "test-provider-key");
+  await h.send("Calculate 2 * 3 + 4");
+  assert.equal(h.ui("backend-meta").textContent, "minimax_cn · MiniMax-M4 · effort low", "the reply says the level it was asked at");
+  chooseEffort(h, "");
+  await h.send("Again");
+  assert.equal(h.ui("backend-meta").textContent, "minimax_cn · MiniMax-M4");
+});
+
+test("a template carries the level only when one was chosen, keeps its version, and imports back", async () => {
+  const h = await harness();
+  chooseProvider(h, "minimax_cn");
+  h.ui("template-name").value = "No effort";
+  h.ui("save-template").click();
+  chooseEffort(h, "low");
+  h.ui("template-name").value = "Low effort";
+  h.ui("save-template").click();
+  const [none, low] = JSON.parse(h.storage.get("eagent.model_templates.v1"));
+  assert.equal(Object.hasOwn(none, "reasoning_effort"), false, "a template that sets none reads exactly as it always did");
+  assert.equal(none.version, 2);
+  assert.equal(low.reasoning_effort, "low");
+  assert.equal(low.version, 2, "the version is unchanged, so an older copy of the page still reads the rest");
+  assert.equal(JSON.stringify(low).includes("test-provider-key"), false);
+  h.ui("export-template").click();
+  assert.deepEqual(JSON.parse(await h.exports.at(-1).text()), low);
+  const fresh = await harness();
+  await importFile(fresh, low);
+  assert.equal(fresh.ui("model-provider").value, "minimax_cn");
+  assert.equal(effortField(fresh).value, "low");
+  assert.equal(fresh.ui("reasoning-effort-field").hidden, false);
+  await importFile(fresh, none);
+  assert.equal(effortField(fresh).value, "", "a template that sets none starts at the provider's default");
+  fresh.ui("template-name").value = "Saved again";
+  fresh.ui("save-template").click();
+  assert.equal(Object.hasOwn(JSON.parse(fresh.storage.get("eagent.model_templates.v1")).at(-1), "reasoning_effort"), false);
+});
+
+test("a template that sets the level wrongly is refused with a reason, and changes nothing", async (parent) => {
+  const h = await harness();
+  chooseProvider(h, "minimax_cn");
+  h.ui("template-name").value = "Base";
+  h.ui("save-template").click();
+  const base = JSON.parse(h.storage.get("eagent.model_templates.v1"))[0];
+  const { execution_mode, version, ...v1 } = base;
+  for (const [name, template, message] of [
+    ["none", { ...base, reasoning_effort: "none" }, /not one of the levels this page offers/],
+    ["an unknown level", { ...base, reasoning_effort: "ultra" }, /not one of the levels this page offers/],
+    ["upper case", { ...base, reasoning_effort: "HIGH" }, /not one of the levels this page offers/],
+    ["not text", { ...base, reasoning_effort: 3 }, /not one of the levels this page offers/],
+    ["null", { ...base, reasoning_effort: null }, /not one of the levels this page offers/],
+    ["a provider that has none", { ...base, provider: "openai", protocol: "openai_chat", model: "gpt-test-model", api_url: "https://api.openai.com/v1/chat/completions", reasoning_effort: "low" }, /for a provider that has none\. Reasoning effort is a MiniMax setting/],
+    ["an old version", { ...v1, version: 1, reasoning_effort: "low" }, /unrecognized or missing fields/],
+    ["a field that is not the setting", { ...base, effort: "low" }, /unrecognized or missing fields/],
+  ]) {
+    await parent.test(name, async () => {
+      const other = await harness();
+      other.ui("model-name").value = "kept-model";
+      effortField(other).value = "high";
+      await importFile(other, template);
+      assert.match(other.ui("model-feedback").textContent, message);
+      assert.equal(other.ui("model-name").value, "kept-model", "nothing was applied");
+      assert.equal(effortField(other).value, "high");
+    });
+  }
+  await parent.test("an empty level is the provider's default, and is accepted", async () => {
+    const other = await harness();
+    effortField(other).value = "high";
+    await importFile(other, { ...base, reasoning_effort: "" });
+    assert.equal(effortField(other).value, "");
+    assert.equal(other.ui("model-provider").value, "minimax_cn");
+  });
+});
+
+test("the shipped page and runtime send the chosen level to the provider's own URL, and nothing when none is chosen", async () => {
+  for (const level of ["", "low", "xhigh"]) {
+    const h = await harness({ realRuntime: true });
+    if (level) chooseEffort(h, level);
+    h.input("provider-key", "deliberately-invalid-test-key");
+    await h.send("Calculate 2 * 3 + 4 using the local calculator");
+    const wire = h.requests.filter((request) => request.url === "https://api.minimax.io/v1/chat/completions").map((request) => JSON.parse(request.body));
+    assert.equal(wire.length, 2, "the model is called twice: once for the tool, once for the answer");
+    for (const body of wire) {
+      assert.equal(body.reasoning_effort, level || undefined, "every request carries it, or none does");
+      for (const other of ["thinking", "effort", "output_config"]) assert.equal(Object.hasOwn(body, other), false);
+    }
+    assert.equal(h.ui("status-label").textContent, "Chat ready");
+    assert.equal(/effort/.test(h.ui("backend-meta").textContent), Boolean(level));
+  }
+});
+
+test("the page's own select offers exactly the levels the runtime accepts, led by the provider's default", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const select = html.match(/<select id="reasoning-effort"[^>]*>([\s\S]*?)<\/select>/);
+  assert.ok(select, "the select is on the page");
+  const options = [...select[1].matchAll(/<option value="([^"]*)"([^>]*)>([^<]*)<\/option>/g)].map((match) => ({ value: match[1], attributes: match[2], label: match[3] }));
+  assert.deepEqual(options.map((option) => option.value), ["", ...effortSettings.levels]);
+  assert.equal(options[0].label, "Provider default");
+  assert.match(options[0].attributes, /\bselected\b/, "what the page starts with is the provider's own default");
+  assert.equal(options.filter((option) => /\bselected\b/.test(option.attributes)).length, 1);
+  assert.ok(!options.some((option) => /^(none|off|disabled?)$/i.test(option.value)), "no spelling of turning thinking off is offered");
+  // The field starts hidden and is shown by the page for MiniMax only; the
+  // note is announced politely and the help is tied to the select.
+  assert.match(html, /<div id="reasoning-effort-field" class="field" hidden>/);
+  assert.match(html, /<select id="reasoning-effort" aria-describedby="reasoning-effort-help reasoning-effort-note">/);
+  assert.match(html, /<p id="reasoning-effort-note"[^>]*role="status"[^>]*aria-live="polite"[^>]*hidden/);
+  // What the help says about the default is what the runtime applies.
+  assert.match(html, new RegExp("MiniMax-M4 then thinks at " + effortSettings.defaultLevel + ","));
+});
+
+test("every script and stylesheet shares one cache-buster, so a new build is fetched whole", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const versions = [...html.matchAll(/(?:src|href)="[^"]+\?v=([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(versions.length >= 10, "the page's own files are versioned");
+  assert.equal(new Set(versions).size, 1, "one value on every tag");
 });

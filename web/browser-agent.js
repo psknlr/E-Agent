@@ -8,7 +8,12 @@
   // end runs that were working; the request is streamed now, so a long wait is
   // visible and cancellable rather than a frozen spinner, and this is a bound
   // on a runaway loop rather than on a model that takes its time.
-  const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900 });
+  //
+  // max_corrections is how many times a reply the numeric guard refused may be
+  // handed back to the model with what was wrong. Each one is a turn of the run,
+  // so it never lengthens it; the Python backend holds the same number
+  // (toolloop.LoopLimits.max_corrections).
+  const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900, max_corrections: 2 });
   // How long one provider request may stay SILENT, not how long it may take.
   // A stalled connection and a thinking model both take a long time; only the
   // stalled one stops sending bytes, so silence is what is bounded, and the
@@ -29,6 +34,20 @@
   // MiniMax's global and China platforms are one API on two hosts, so they
   // share every request and reply quirk below.
   const isMiniMax = (provider) => provider === "minimax" || provider === "minimax_cn";
+  // How long a MiniMax model may think before it answers. Its chat completions
+  // take that as `reasoning_effort` and document five levels for the models
+  // that tune it -- MiniMax-M4, MiniMax-M4-Highspeed and MiniMax-M3.1-Flash --
+  // read from its model-comparison and text-generation guides on 2026-12-19.
+  // Left out, the model thinks at `max`, the slowest. `none` is not offered:
+  // thinking cannot be turned off on these models, asking for it is a 400, and
+  // a shorter think means a lower level. MiniMax-M3 has no depth tuning. The
+  // names below only decide when this page says so; a model they do not list
+  // still gets the setting if it was asked for, and a refusal is handled and
+  // reported like any other (see DROPPABLE).
+  const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
+  const EFFORT_DEFAULT = "max";
+  const EFFORT_MODELS = Object.freeze(["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"]);
+  const tunable = (model) => EFFORT_MODELS.some((name) => name.toLowerCase() === String(model).trim().toLowerCase());
   let referenceBundle = null;
 
   const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -72,9 +91,21 @@
     return value;
   }
 
+  // The one setting that may accompany the five required fields. "" is the
+  // provider's own default and sends nothing; anything else must be a level
+  // MiniMax documents, and only MiniMax's models have one.
+  function reasoningEffort(value, provider) {
+    if (!Object.hasOwn(value, "reasoning_effort")) return "";
+    const asked = value.reasoning_effort;
+    if (typeof asked !== "string" || (asked !== "" && !REASONING_EFFORTS.includes(asked))) throw new Error("Reasoning effort must be one of " + REASONING_EFFORTS.join(", ") + ", or empty for the provider’s own default.");
+    if (asked && !isMiniMax(provider)) throw new Error("Reasoning effort is a setting for MiniMax models. Leave it empty for " + provider + ".");
+    return asked;
+  }
+
   function modelConfiguration(value) {
     const fields = ["provider", "protocol", "api_key", "model", "api_url"];
-    if (!object(value) || Object.keys(value).length !== fields.length || fields.some((name) => !Object.hasOwn(value, name) || typeof value[name] !== "string" || !value[name].trim())) throw new Error("Model settings require provider, API format, API key, model name and full API URL.");
+    const extra = object(value) ? Object.keys(value).filter((name) => !fields.includes(name)) : [];
+    if (!object(value) || extra.some((name) => name !== "reasoning_effort") || fields.some((name) => !Object.hasOwn(value, name) || typeof value[name] !== "string" || !value[name].trim())) throw new Error("Model settings require provider, API format, API key, model name and full API URL.");
     const config = Object.fromEntries(fields.map((name) => [name, value[name].trim()]));
     if (!Object.hasOwn(protocols, config.provider) || !["openai_chat", "anthropic_messages"].includes(config.protocol) || (protocols[config.provider] && protocols[config.provider] !== config.protocol)) throw new Error("The model provider and API format do not match.");
     if (config.api_key.length > 8192 || /[^\x20-\x7e]/.test(config.api_key)) throw new Error("Enter a bounded printable API key without line breaks.");
@@ -84,6 +115,7 @@
     try { decoded = decodeURIComponent(config.api_url); } catch (_) { throw new Error("The API URL contains invalid percent encoding."); }
     if (redactString(config.api_url, config.api_key) !== config.api_url || decoded.includes(config.api_key)) throw new Error("Put the API key in its password field, never in the API URL.");
     config.api_url = resolveEndpoint(url.href, config.protocol);
+    config.reasoning_effort = reasoningEffort(value, config.provider);
     return config;
   }
 
@@ -117,8 +149,10 @@
     return message.trim();
   }
 
+  // The setting is named only when one was chosen, so a run at the provider's
+  // own default reads exactly as it always did.
   function publicMetadata(config) {
-    return { provider: config.provider, protocol: config.protocol, model: config.model, api_url: config.api_url };
+    return { provider: config.provider, protocol: config.protocol, model: config.model, api_url: config.api_url, ...(config.reasoning_effort ? { reasoning_effort: config.reasoning_effort } : {}) };
   }
 
   // `kind` lets a caller that knows what had arrived say so; see complete().
@@ -538,12 +572,22 @@
   // Only fields this page adds may be dropped, never model or messages.
   // `stream` is among them: a gateway that cannot stream says so in a 400, and
   // the request is then sent unstreamed rather than failing.
-  const DROPPABLE = ["reasoning_split", "stream"];
+  // A level the user chose is dropped only when the model refuses the field
+  // itself. A complaint about the value -- "must be one of ...", "invalid
+  // value" -- is the model saying which levels it takes, not that it takes
+  // none, so it is raised as it stands rather than answered by silently
+  // thinking at the default. The drop is also never remembered (see adapt()):
+  // the setting on the page still says what it said, so every run that is
+  // made without it has to say so itself, and a run that remembered the
+  // refusal could not.
+  const DROPPABLE = ["reasoning_split", "reasoning_effort", "stream"];
+  const EFFORT_DROPPED = "dropped reasoning_effort, which this model does not accept (it thinks at its own default depth)";
+  const ABOUT_A_VALUE = /\b(?:values?|one of|expected|allowed|enum|choices?)\b/i;
   function dropUnknown(body, text) {
-    const field = DROPPABLE.find((name) => Object.prototype.hasOwnProperty.call(body, name) && new RegExp("\\b" + name + "\\b", "i").test(text));
+    const field = DROPPABLE.find((name) => Object.prototype.hasOwnProperty.call(body, name) && new RegExp("\\b" + name + "\\b", "i").test(text) && (name !== "reasoning_effort" || !ABOUT_A_VALUE.test(text)));
     if (!field) return "";
     delete body[field];
-    return "dropped " + field + ", which this model does not accept";
+    return field === "reasoning_effort" ? EFFORT_DROPPED : "dropped " + field + ", which this model does not accept";
   }
 
   // What this model has already asked for, so a six-turn conversation pays the
@@ -593,7 +637,7 @@
     if (unsupported) {
       const before = Object.keys(body);
       const dropped = dropUnknown(body, text);
-      if (dropped) { memo.dropped.push(...before.filter((name) => !(name in body))); return dropped; }
+      if (dropped) { memo.dropped.push(...before.filter((name) => !(name in body) && name !== "reasoning_effort")); return dropped; }
     }
     // Some gateways require the limit the chat-completions format makes
     // optional. Supply one, in whichever field the complaint names.
@@ -615,6 +659,17 @@
   // goes into the message, and into the transcript beside it.
   const EXCERPT_CHARS = 400;
   const count = (value) => Number(value).toLocaleString("en-US");
+
+  // What to change when a long think is the likely reason a reply never came:
+  // the model went quiet while it reasoned, or the connection was closed on it.
+  // Said only for a model MiniMax documents the setting for, and not once the
+  // level is already as low as it goes. It names the setting and the level now
+  // in force rather than promising a result.
+  function effortNote(config) {
+    if (!isMiniMax(config.provider) || !tunable(config.model) || config.reasoning_effort === "low") return "";
+    const now = config.reasoning_effort ? "is set to " + config.reasoning_effort : "is at the provider’s default (" + EFFORT_DEFAULT + " for " + config.model + ")";
+    return " Reasoning effort " + now + "; a lower level thinks for less time, and can be chosen under Model settings, Reasoning effort. Send the question again.";
+  }
 
   // The same counts for a reply that arrived as one JSON body.
   function bodyFacts(protocol, payload) {
@@ -641,17 +696,19 @@
     const reasoned = facts.thinking_chars > 0;
     const spent = count(facts.thinking_chars) + " characters of reasoning";
     const took = typeof facts.elapsed_ms === "number" ? " in " + (facts.elapsed_ms / 1000).toFixed(1) + " s" : "";
-    if (unclosed) return head + ": the reply opened a <think> block and never closed it, so everything the model wrote is reasoning, which is never used as the answer. Send the question again; if it repeats, choose a model or a setting that thinks for less time.";
+    // The generic advice, unless the model has a setting that says it better.
+    const note = effortNote(config);
+    if (unclosed) return head + ": the reply opened a <think> block and never closed it, so everything the model wrote is reasoning, which is never used as the answer." + (note || " Send the question again; if it repeats, choose a model or a setting that thinks for less time.");
     if (facts.tool_calls > 0 && !tools) return head + ": the model called a tool through the provider’s own channel, and this request offered none.";
     // No finish reason and no end-of-stream marker: nobody ended this reply on
     // purpose. The connection was closed on it.
     if (facts.streamed && !facts.finish_reason && !facts.end_marker) {
       const sent = reasoned ? spent + " and no answer" : "no text (" + count(facts.events) + " events)";
       const garbled = facts.unreadable_events ? " " + count(facts.unreadable_events) + " of its events could not be read as JSON, which is what a connection cut in the middle of an event leaves." : "";
-      return head + ": the stream ended before the model finished. It sent " + sent + took + ", with no finish reason and no end-of-stream marker, so a gateway, a proxy or the provider closed the connection on a long reply." + garbled + " Send the question again; if it repeats, a model or a setting that thinks for less time is the likelier way through.";
+      return head + ": the stream ended before the model finished. It sent " + sent + took + ", with no finish reason and no end-of-stream marker, so a gateway, a proxy or the provider closed the connection on a long reply." + garbled + (note || " Send the question again; if it repeats, a model or a setting that thinks for less time is the likelier way through.");
     }
     if (facts.finish_reason === "content_filter") return head + ": the provider stopped the reply with its content filter (finish reason content_filter).";
-    if (reasoned) return head + ": the model finished (finish reason " + (facts.finish_reason || "not given") + ") without writing an answer. It sent " + spent + took + ", and reasoning is never used as the answer. Send the question again; if it repeats, choose a model or a setting that thinks for less time.";
+    if (reasoned) return head + ": the model finished (finish reason " + (facts.finish_reason || "not given") + ") without writing an answer. It sent " + spent + took + ", and reasoning is never used as the answer." + (note || " Send the question again; if it repeats, choose a model or a setting that thinks for less time.");
     return head + (facts.finish_reason ? " (finish reason " + facts.finish_reason + ")" : "") + (facts.streamed ? ": the stream carried " + count(facts.events) + " events and no text" : "") + ".";
   }
 
@@ -719,13 +776,18 @@
   // A request that was ended after it had begun to answer is told what had
   // arrived: "stopped sending" means one thing after forty thousand characters
   // of reasoning and another after none.
-  function arrived(error, stream, started) {
-    if (!stream || !(error instanceof Error) || !["silence", "size", "lost"].includes(error.kind)) return error;
-    const seen = stream.summary();
-    error.reply = { streamed: true, elapsed_ms: Date.now() - started, ...seen };
-    error.message += seen.events
-      ? " Before that it had sent " + count(seen.events) + " events: " + count(seen.thinking_chars) + " characters of reasoning and " + count(seen.answer_chars) + " of the answer."
-      : " Nothing at all had arrived before that.";
+  function arrived(error, stream, started, config) {
+    if (!(error instanceof Error)) return error;
+    if (stream && ["silence", "size", "lost"].includes(error.kind)) {
+      const seen = stream.summary();
+      error.reply = { streamed: true, elapsed_ms: Date.now() - started, ...seen };
+      error.message += seen.events
+        ? " Before that it had sent " + count(seen.events) + " events: " + count(seen.thinking_chars) + " characters of reasoning and " + count(seen.answer_chars) + " of the answer."
+        : " Nothing at all had arrived before that.";
+    }
+    // Silence is the one ending that a long think explains, so it is the one
+    // that names the setting that shortens it -- whether or not it was streamed.
+    if (error.kind === "silence") error.message += effortNote(config);
     return error;
   }
 
@@ -757,6 +819,10 @@
       // an argument this page need not join. A service that insists on a
       // limit says so, and adapt() then supplies one.
       if (isMiniMax(config.provider)) body.reasoning_split = true;
+      // Only a level that was chosen is sent. The provider's own default sends
+      // nothing, and neither `thinking` nor `none` is ever sent: MiniMax answers
+      // both with a 400 on these models.
+      if (config.reasoning_effort) body.reasoning_effort = config.reasoning_effort;
       body.stream = true;
     }
     // Streaming is what makes an uncapped answer safe to ask for: the reply
@@ -780,7 +846,7 @@
       try {
         ({ response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized },
           { signal, limit: body.stream ? MAX_STREAM_BYTES : MAX_RESPONSE_BYTES, onStream: stream ? (piece) => stream.push(piece) : undefined }));
-      } catch (error) { throw arrived(error, stream, started); }
+      } catch (error) { throw arrived(error, stream, started, config); }
       if (response.ok) break;
       stream = null;
       // Only a 400 is a request this provider could accept if it were written
@@ -967,6 +1033,33 @@
   const adaptationNote = (changes, tail) => (changes.length
     ? " The provider refused the first request and named what to change, so the agent " + changes.join(", then ") + "; " + tail
     : "");
+  // What the model is told when the numeric guard refuses its reply. The reply is
+  // discarded, not repaired: nothing in it was run or shown, the model answers again
+  // and the new answer is checked from scratch. The problems are the guard's own
+  // words, so what the model reads is what the transcript records, and none of them
+  // is a guess at what the model meant. The wording is the same in the Python
+  // backend (toolloop.correction_notice).
+  const MAX_NOTICE_PROBLEMS = 12;
+  const MAX_NOTICE_PROBLEM_CHARS = 400;
+  function correctionNotice(guard) {
+    const problems = [
+      ...guard.broken_citations,
+      ...[...new Set(guard.uncited_quantities)].map((token) => token + ": a number with no citation after it; cite the tool result it came from, or leave it out"),
+    ];
+    const lines = problems.slice(0, MAX_NOTICE_PROBLEMS).map((problem) => "- " + (problem.length > MAX_NOTICE_PROBLEM_CHARS ? problem.slice(0, MAX_NOTICE_PROBLEM_CHARS - 1) + "…" : problem));
+    if (problems.length > lines.length) lines.push("- …and " + (problems.length - lines.length) + " more like these.");
+    return [
+      "The numeric guard did not accept your last reply (" + guard.summary + "). It was discarded: nothing in it was run, shown or kept as an answer.",
+      "Answer again in the same JSON format and fix every problem below. A number with a unit is accepted only when a citation copied from the \"cite\" of a tool result follows it. The citation's field is the path to that value in the result: its keys from the top joined by dots, a list item by its number (ligand_rscc.0), and nothing added in front of it. A number that no tool result holds must not be written.",
+      "",
+      ...lines,
+    ].join("\n");
+  }
+  // Said whenever a reply was refused and handed back, so a corrected answer never
+  // reads as if it had been right the first time.
+  const correctionNote = (count) => (count > 0
+    ? " The numeric guard refused the model’s reply " + (count === 1 ? "once" : count + " times") + ": the agent told the model which citations or numbers failed and asked it to answer again, and the refused " + (count === 1 ? "reply was" : "replies were") + " discarded. The answer shown is the last reply, and it passed the same numeric guard unchanged; the refused " + (count === 1 ? "reply is" : "replies are") + " in the transcript."
+    : "");
   // Said whenever the model chose a tool through the provider's own channel
   // rather than the agent's JSON reply, because the run then rests on a reading
   // of the reply that the model did not write in so many words.
@@ -1020,7 +1113,7 @@
     // A request this provider refused and then accepted is said out loud, with
     // the change it asked for, so a reply never rests on an unexplained retry.
     const adaptationCaveat = () => adaptationNote(transcript.provider_adaptations, "the question and the tools were not changed.");
-    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns); };
+    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns) + correctionNote(transcript.guard_corrections || 0); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
@@ -1041,6 +1134,9 @@
       const question = history.length ? "Previous conversation (context only; tool results must still support factual answers, and a message marked " + OPEN_HISTORY_MARK.trim() + " was written with no tool and no evidence, so nothing in it may be cited or treated as established):\n" + JSON.stringify(history) + "\nCurrent user message:\n" + message : message;
       transcript.question = question;
       transcript.provider = config.provider + ":" + config.model;
+      // The depth the model was asked to think at is part of what answered, as
+      // the model is. Named only when one was chosen.
+      if (config.reasoning_effort) transcript.reasoning_effort = config.reasoning_effort;
       checkSignal(signal);
       timer = setTimeout(() => controller.abort(new Error("The agent’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
       progress("Reading the published reference bundle…");
@@ -1049,12 +1145,18 @@
       transcript.tools_offered = tools.toolNames();
       const system = tools.systemPrompt + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas());
       const messages = [{ role: "user", content: question }];
+      let corrections = 0;
+      // What the page says while a refused reply is being corrected, so that the next
+      // request is not mistaken for the first one over again. The line that names the
+      // refusal is replaced by that request's own line in the same instant, so every
+      // line of the request carries this.
+      const retried = () => (corrections ? " · correcting the refused reply, " + corrections + " of " + LIMITS.max_corrections : "");
       for (let index = 0; index < LIMITS.max_turns; index++) {
         checkSignal(controller.signal);
         let turn;
         let reply;
         try {
-          progress("Calling " + config.provider + " · agent turn " + (index + 1) + "…");
+          progress("Calling " + config.provider + " · agent turn " + (index + 1) + retried() + "…");
           const raw = await complete(config, system, messages, controller.signal, {
             tools: true,
             onAdapt: (change) => {
@@ -1068,8 +1170,8 @@
             onStream: ({ answer, thinking }) => {
               if (!answer.length && !thinking.length) return;
               progress(answer.length
-                ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters"
-                : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
+                ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters" + retried()
+                : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far" + retried());
             },
             onReply: (facts) => { reply = facts; },
           });
@@ -1089,7 +1191,23 @@
         transcript.turns.push(entry);
         if (guard.clean !== true) {
           entry.guard = { ...guard, refused: true };
-          transcript.stopped_because = "The numeric guard refused the model’s output: " + guard.summary;
+          // A refusal is not the end while the model can still be told what was
+          // wrong and a turn is left to do it in. The refused reply is discarded
+          // (its tool calls are not run) but stays in the transcript, the model
+          // is sent the guard's own findings, and whatever it answers is checked
+          // from scratch. Every correction is counted and the caveat says so.
+          if (corrections < LIMITS.max_corrections && index + 1 < LIMITS.max_turns) {
+            corrections++;
+            transcript.guard_corrections = corrections;
+            const feedback = redactString(correctionNotice(guard), config.api_key);
+            entry.correction = { attempt: corrections, sent: feedback };
+            messages.push({ role: "assistant", content: JSON.stringify(redact(turn, config.api_key)) }, { role: "user", content: feedback });
+            progress("The numeric guard refused that reply (" + guard.summary + "); asking " + config.provider + " to correct it, " + corrections + " of " + LIMITS.max_corrections + "…");
+            continue;
+          }
+          transcript.stopped_because = "The numeric guard refused the model’s output: " + guard.summary
+            + (corrections ? "; it was still refused after " + corrections + (corrections === 1 ? " correction" : " corrections")
+              : index + 1 >= LIMITS.max_turns ? "; no turn was left to ask for a correction" : "");
           throw new Error(transcript.stopped_because);
         }
         if (!turn.tool_calls.length) {
@@ -1161,6 +1279,7 @@
       message = chatInput(message, history, config);
       transcript.question = message;
       transcript.provider = config.provider + ":" + config.model;
+      if (config.reasoning_effort) transcript.reasoning_effort = config.reasoning_effort;
       checkSignal(signal);
       timer = setTimeout(() => controller.abort(new Error("The open answer’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
       const messages = [...history.map((entry) => ({ role: entry.role, content: entry.content })), { role: "user", content: message }];
@@ -1196,5 +1315,16 @@
     }
   }
 
-  root.EAgentBrowserRuntime = Object.freeze({ prepare, chat, openChat, testConnection, local, OPEN_HISTORY_MARK });
+  // What the page needs to offer the setting: the levels MiniMax documents, the
+  // level a model thinks at when none is sent, and whether MiniMax documents the
+  // setting for a model name. One list, so the page cannot offer a level this
+  // runtime would refuse.
+  const effortSettings = Object.freeze({
+    levels: REASONING_EFFORTS,
+    defaultLevel: EFFORT_DEFAULT,
+    models: EFFORT_MODELS,
+    documented: tunable,
+  });
+
+  root.EAgentBrowserRuntime = Object.freeze({ prepare, chat, openChat, testConnection, local, OPEN_HISTORY_MARK, reasoningEffort: effortSettings });
 })();

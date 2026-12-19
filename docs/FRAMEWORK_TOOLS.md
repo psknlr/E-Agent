@@ -101,7 +101,10 @@ where the field path is the number's path in the result —
 `entry.length`, `confidence.mean_plddt`, `structures.0.resolution_angstrom`,
 `profile.0.identity_percent`. The citation guard checks the number the model
 wrote against the number in the row, so a figure that contradicts the record is
-caught before you read it.
+caught before you read it. A list item is written by its number
+(`structures.0.resolution_angstrom`), never in brackets, because a citation ends
+at the first `]`; a citation to a field the record does not have is refused with
+the nearest names it does have.
 
 ## What you see
 

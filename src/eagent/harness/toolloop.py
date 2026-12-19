@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 from ..errors import EAgentError
-from .llm import LLMClient, ModelTurn, NumericGuard, ToolCall
+from .llm import GuardReport, LLMClient, ModelTurn, NumericGuard, ToolCall
 
 __all__ = [
     "ToolLoopError",
@@ -66,6 +66,7 @@ __all__ = [
     "ToolResult",
     "LoopLimits",
     "ToolLoop",
+    "correction_notice",
     "reference_tools",
     "SYSTEM_PROMPT",
 ]
@@ -133,6 +134,12 @@ class LoopLimits:
     #: takes its time. The browser port uses the same number
     #: (``web/browser-agent.js``, ``LIMITS.max_wall_seconds``).
     max_wall_seconds: float = 900.0
+    #: How many times a reply the numeric guard refused may be handed back to
+    #: the model with what was wrong. Each is a turn of the run, so it never
+    #: lengthens it; 0 stops a refused run at the first refusal. The browser
+    #: port holds the same number (``web/browser-agent.js``,
+    #: ``LIMITS.max_corrections``).
+    max_corrections: int = 2
 
     def __post_init__(self) -> None:
         for name, value in (("max_turns", self.max_turns),
@@ -143,6 +150,65 @@ class LoopLimits:
                 raise ToolLoopError(f"{name} must be at least 1, got {value}")
         if self.max_wall_seconds <= 0:
             raise ToolLoopError("max_wall_seconds must be positive")
+        if self.max_corrections < 0:
+            raise ToolLoopError(f"max_corrections must be at least 0, got {self.max_corrections}")
+
+
+#: What the model is told when the guard refuses its reply is capped, so a
+#: reply with a hundred broken citations does not become a hundred-line request.
+MAX_NOTICE_PROBLEMS = 12
+MAX_NOTICE_PROBLEM_CHARS = 400
+
+
+def correction_notice(report: GuardReport) -> str:
+    """What the model is told when the numeric guard refuses its reply.
+
+    The reply is discarded, not repaired: nothing in it was run or shown, the
+    model answers again and the new answer is checked from scratch. The
+    problems are the guard's own words, so what the model reads is what the
+    transcript records, and none of them is a guess at what the model meant.
+    The wording is the same in the browser (``web/browser-agent.js``,
+    ``correctionNotice``).
+    """
+    problems = [
+        *report.broken_citations,
+        *(f"{token}: a number with no citation after it; cite the tool result "
+          f"it came from, or leave it out"
+          for token in dict.fromkeys(report.uncited_quantities)),
+    ]
+    lines = ["- " + (problem if len(problem) <= MAX_NOTICE_PROBLEM_CHARS
+                     else problem[:MAX_NOTICE_PROBLEM_CHARS - 1] + "…")
+             for problem in problems[:MAX_NOTICE_PROBLEMS]]
+    if len(problems) > len(lines):
+        lines.append(f"- …and {len(problems) - len(lines)} more like these.")
+    return "\n".join([
+        f"The numeric guard did not accept your last reply ({report.summary()}). "
+        "It was discarded: nothing in it was run, shown or kept as an answer.",
+        "Answer again in the same JSON format and fix every problem below. A "
+        "number with a unit is accepted only when a citation copied from the "
+        "\"cite\" of a tool result follows it. The citation's field is the path "
+        "to that value in the result: its keys from the top joined by dots, a "
+        "list item by its number (ligand_rscc.0), and nothing added in front of "
+        "it. A number that no tool result holds must not be written.",
+        "",
+        *lines,
+    ])
+
+
+def _correction_note(count: int) -> str:
+    """Said whenever a reply was refused and handed back, so a corrected answer
+    never reads as if it had been right the first time."""
+    if count <= 0:
+        return ""
+    once = count == 1
+    return ("; the numeric guard refused the model's reply "
+            + ("once" if once else f"{count} times")
+            + ": the agent told the model which citations or numbers failed and "
+              "asked it to answer again, and the refused "
+            + ("reply was" if once else "replies were")
+            + " discarded. The answer shown is the last reply, and it passed the "
+              "same numeric guard unchanged; the refused "
+            + ("reply is" if once else "replies are") + " in the transcript")
 
 
 SYSTEM_PROMPT = """\
@@ -171,9 +237,14 @@ Rules that the data itself enforces, so do not try to work around them:
 
 When you quote a number, put a citation straight after it naming where it can
 be found again:
-  [cite artifact=<key> sha256=<digest> row=<id> field=<column> method=read]
+  [cite artifact=<key> sha256=<digest> row=<id> field=<path> method=read]
 Every tool result carries the artifact key, digest and row for its own values,
-so use those. One citation backs one number.
+so use those. field is where the value sits in that result: its keys from the
+top, joined by dots, with a list item by its number (cofactor_rscc,
+ligand_rscc.0, entries.2.pdb_id). Copy the path from the result and add nothing
+in front of it. Never write a list item as [0]: a citation ends at the first
+"]". A number that appears only inside a text field, such as a note, is cited
+to that field. One citation backs one number.
 
 Respond with a single JSON object containing any of:
   "reasoning":   what you concluded and why
@@ -290,6 +361,7 @@ class ToolLoop:
         stopped = "the model answered without asking for another tool"
         started = time.monotonic()
         answer = ""
+        corrections = 0
 
         for turn_index in range(self.limits.max_turns):
             if time.monotonic() - started > self.limits.max_wall_seconds:
@@ -330,14 +402,31 @@ class ToolLoop:
             messages.append({"role": "assistant", "content": raw})
 
             if self.guard.strict and not report.clean:
-                # The guard raises in strict mode. Here that is recorded and the
-                # loop stops rather than propagating: the transcript is the
-                # output, and a refused answer is a result worth reading.
+                # The guard raises in strict mode. Here that is recorded rather
+                # than propagated: the transcript is the output, and a refused
+                # answer is a result worth reading.
                 entry["guard"]["refused"] = True
                 transcript.append(entry)
-                stopped = ("the numeric guard refused the model's output: "
-                           + report.summary())
                 answer = ""
+                # A refusal is not the end while the model can still be told what
+                # was wrong and a turn is left to do it in. The refused reply is
+                # discarded (its tool calls are not run) but stays in the
+                # transcript, the model is sent the guard's own findings, and
+                # whatever it answers is checked from scratch.
+                if (corrections < self.limits.max_corrections
+                        and turn_index + 1 < self.limits.max_turns):
+                    corrections += 1
+                    feedback = correction_notice(report)
+                    entry["correction"] = {"attempt": corrections, "sent": feedback}
+                    messages.append({"role": "user", "content": feedback})
+                    continue
+                stopped = ("the numeric guard refused the model's output: "
+                           + report.summary()
+                           + (f"; it was still refused after {corrections} "
+                              f"correction{'' if corrections == 1 else 's'}"
+                              if corrections else
+                              "; no turn was left to ask for a correction"
+                              if turn_index + 1 >= self.limits.max_turns else ""))
                 break
 
             if not turn.tool_calls:
@@ -370,28 +459,36 @@ class ToolLoop:
         else:
             stopped = f"the turn limit of {self.limits.max_turns} was reached"
 
+        # The depth the model was asked to think at is part of what answered, as
+        # the model is. Named only when one was chosen, so a run at the
+        # provider's own default reads as it always did.
+        effort = getattr(self.client, "reasoning_effort", "") or ""
         return {
             "question": question,
             "provider": getattr(self.client, "name", "unknown"),
+            **({"reasoning_effort": effort} if effort else {}),
             "runs_remotely": getattr(self.client, "runs_remotely", True),
             "limits": {"max_turns": self.limits.max_turns,
                        "max_calls_per_turn": self.limits.max_calls_per_turn,
                        "max_calls_total": self.limits.max_calls_total,
                        "max_result_bytes": self.limits.max_result_bytes,
-                       "max_wall_seconds": self.limits.max_wall_seconds},
+                       "max_wall_seconds": self.limits.max_wall_seconds,
+                       "max_corrections": self.limits.max_corrections},
             "tools_offered": self.tool_names,
             "turns": transcript,
             "tool_calls_made": calls_made,
             "stopped_because": stopped,
             "answer": answer,
             "provider_adaptations": list(adapted),
+            **({"guard_corrections": corrections} if corrections else {}),
             "caveat": ("the model read the project's loaders and said this; "
                        "nothing here was measured by the model, nothing was "
                        "written, and a quantity without a citation naming its "
                        "row is not sourced"
                        + ("; the provider refused a request and named what to "
                           "change, so the agent " + ", then ".join(adapted)
-                          + ", and sent it again" if adapted else "")),
+                          + ", and sent it again" if adapted else "")
+                       + _correction_note(corrections)),
         }
 
 

@@ -70,10 +70,12 @@ def _readable(text: str) -> str:
     Full-width digits and signs, the angstrom and micro signs and superscript
     forms are folded to the characters the patterns know (NFKC), and the digits
     of other scripts become ASCII digits. Without it ``９９．９％`` and
-    ``٩٩ %`` are the same claim as ``99.9 %`` that no pattern sees.
+    ``٩٩ %`` are the same claim as ``99.9 %`` that no pattern sees. The minus
+    sign (U+2212) that typesetting puts before a negative number is a minus:
+    read as no sign at all, ``−3.2`` would be the claim ``3.2``.
     """
     return re.sub(r"\d", lambda digit: str(int(digit.group())),
-                  unicodedata.normalize("NFKC", text))
+                  unicodedata.normalize("NFKC", text).replace("\u2212", "-"))
 
 #: The old citation form: a bracketed file name and nothing else. Recognised
 #: only so the guard can say what is wrong with it. It names no row, no field,
@@ -277,6 +279,59 @@ MAX_ADAPTED_ATTEMPTS = 3
 #: The browser port bounds the same thing at the same number
 #: (``web/browser-agent.js``, ``SILENCE_MS``).
 PROVIDER_SILENCE_SECONDS = 120.0
+#: How long a MiniMax model may think before it answers. Its chat completions
+#: take that as ``reasoning_effort`` and document five levels for the models
+#: that tune it -- MiniMax-M4, MiniMax-M4-Highspeed and MiniMax-M3.1-Flash --
+#: read from its model-comparison and text-generation guides on 2026-12-19.
+#: Left out, the model thinks at ``max``, the slowest. ``none`` is not a level
+#: here: thinking cannot be turned off on these models and asking for it is a
+#: 400, so a shorter think means a lower level. MiniMax-M3 has no depth tuning.
+#: The model names below only decide when a message says so; a model they do
+#: not list still gets the setting if it was asked for, and a refusal is handled
+#: and reported like any other (see :func:`adapt_request`). The browser port
+#: keeps the same three constants (``web/browser-agent.js``,
+#: ``REASONING_EFFORTS``, ``EFFORT_DEFAULT``, ``EFFORT_MODELS``).
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORT_DEFAULT = "max"
+EFFORT_MODELS = ("MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash")
+
+
+def check_reasoning_effort(effort: Any, *, minimax: bool, provider: str = "") -> str:
+    """The level to send, ``""`` for the provider's own default, or a refusal.
+
+    ``None`` and ``""`` both mean the default and send nothing. Anything else
+    must be one of :data:`REASONING_EFFORTS`, exactly, and only a MiniMax model
+    has a level to set: the other providers are refused rather than sent a field
+    they were never documented to take. Raises :class:`ValueError`; callers that
+    speak in :class:`LLMError` convert it.
+    """
+    if effort is None or effort == "":
+        return ""
+    if not isinstance(effort, str) or effort not in REASONING_EFFORTS:
+        raise ValueError("reasoning_effort must be one of "
+                         + ", ".join(REASONING_EFFORTS)
+                         + ", or empty for the provider's own default.")
+    if not minimax:
+        raise ValueError("reasoning_effort is a setting for MiniMax models. "
+                         f"Leave it empty for {provider or 'this provider'}.")
+    return effort
+
+
+def effort_note(model: str, effort: str, *, minimax: bool, where: str) -> str:
+    """What to change when a long think is the likely reason a reply never came.
+
+    Said only for a model MiniMax documents the setting for, and not once the
+    level is already as low as it goes. It names the setting and the level now
+    in force rather than promising a result. ``where`` says how this caller
+    sets it: a page's field, a server's variable, a command's flag.
+    """
+    if (not minimax or effort == "low"
+            or model.strip().lower() not in {name.lower() for name in EFFORT_MODELS}):
+        return ""
+    now = (f"is set to {effort}" if effort
+           else f"is at the provider's default ({EFFORT_DEFAULT} for {model})")
+    return (f" Reasoning effort {now}; a lower level thinks for less time, "
+            f"and can be chosen {where}. Send the question again.")
 #: The output limit to ask for where a limit is *required* -- the Anthropic
 #: Messages API, and any gateway that insists on one. It is an opening ask and
 #: nothing more: where the wire format makes the field optional it is left out
@@ -296,7 +351,15 @@ _CEILING_PAIR = re.compile(
 _CEILING_WORDS = re.compile(
     r"maximum[^.]{0,40}?(?:output |completion )tokens[^.]{0,40}?\b(\d{2,7})\b", re.I)
 #: Only fields this code adds may be dropped; never ``model`` or ``messages``.
-_DROPPABLE = ("reasoning_split", "stream", "temperature", "top_p", "seed")
+#: A level the user chose is dropped only when the model refuses the field
+#: itself. A complaint about the value -- "must be one of ...", "invalid value"
+#: -- is the model saying which levels it takes, not that it takes none, so it
+#: is raised as it stands. The drop is also never remembered (see
+#: :func:`adapt_request`): the setting still says what it said, so every run
+#: made without it has to say so itself.
+_DROPPABLE = ("reasoning_split", "reasoning_effort", "stream", "temperature",
+              "top_p", "seed")
+_ABOUT_A_VALUE = re.compile(r"\b(?:values?|one of|expected|allowed|enum|choices?)\b", re.I)
 _SAMPLING = {"temperature", "top_p"}
 #: A refusal that asks for a field rather than objecting to one.
 _REQUIRES = re.compile(
@@ -382,6 +445,14 @@ def adapt_request(body: dict[str, Any], detail: str,
     if unsupported:
         for name in _DROPPABLE:
             if name in body and re.search(rf"\b{name}\b", detail, re.I):
+                if name == "reasoning_effort":
+                    # About the value, not the field: said as it stands. About
+                    # the field: dropped, reported, and not remembered.
+                    if _ABOUT_A_VALUE.search(detail):
+                        continue
+                    body.pop(name)
+                    return ("dropped reasoning_effort, which this model does not "
+                            "accept (it thinks at its own default depth)")
                 body.pop(name)
                 if memo is not None and name not in memo["dropped"]:
                     memo["dropped"].append(name)
@@ -708,7 +779,7 @@ def reply_facts(payload: Any, protocol: str) -> dict[str, Any]:
 
 
 def empty_reply_message(head: str, facts: Mapping[str, Any], *, unclosed: bool = False,
-                        tools: bool = True) -> str:
+                        tools: bool = True, advice: str = "") -> str:
     """Why a reply holds no answer, said from what it carried.
 
     An empty reply is not one failure. A model that wrote nothing, a model that
@@ -716,6 +787,9 @@ def empty_reply_message(head: str, facts: Mapping[str, Any], *, unclosed: bool =
     filter and a tool call nobody read all arrive as "no content", and which
     one it was decides what to do next. ``head`` is the caller's own opening
     ("the minimax reply holds no message content") and is always kept.
+    ``advice`` is :func:`effort_note`'s sentence for a model that has a setting
+    for how long it thinks; it replaces the generic suggestion, which is kept
+    for every model that has none.
     """
     reasoned = int(facts.get("thinking_chars") or 0) > 0
     spent = f"{int(facts.get('thinking_chars') or 0):,} characters of reasoning"
@@ -726,8 +800,8 @@ def empty_reply_message(head: str, facts: Mapping[str, Any], *, unclosed: bool =
     if unclosed:
         return (f"{head}: the reply opened a <think> block and never closed it, so "
                 "everything the model wrote is reasoning, which is never used as the "
-                "answer. Send the question again; if it repeats, choose a model or a "
-                "setting that thinks for less time.")
+                "answer." + (advice or " Send the question again; if it repeats, choose "
+                             "a model or a setting that thinks for less time."))
     if int(facts.get("tool_calls") or 0) > 0 and not tools:
         return (f"{head}: the model called a tool through the provider's own channel, "
                 "and this request offered none.")
@@ -740,23 +814,24 @@ def empty_reply_message(head: str, facts: Mapping[str, Any], *, unclosed: bool =
                "connection cut in the middle of an event leaves." if garbled else "")
         return (f"{head}: the stream ended before the model finished. It sent {sent}"
                 f"{took}, with no finish reason and no end-of-stream marker, so a "
-                f"gateway, a proxy or the provider closed the connection on a long reply.{cut} "
-                "Send the question again; if it repeats, a model or a setting "
-                "that thinks for less time is the likelier way through.")
+                f"gateway, a proxy or the provider closed the connection on a long reply.{cut}"
+                + (advice or " Send the question again; if it repeats, a model or a "
+                   "setting that thinks for less time is the likelier way through."))
     if finish == "content_filter":
         return f"{head}: the provider stopped the reply with its content filter (finish reason content_filter)."
     if reasoned:
         return (f"{head}: the model finished (finish reason {finish or 'not given'}) "
                 f"without writing an answer. It sent {spent}{took}, and reasoning is "
-                "never used as the answer. Send the question again; if it repeats, "
-                "choose a model or a setting that thinks for less time.")
+                "never used as the answer."
+                + (advice or " Send the question again; if it repeats, choose a model "
+                   "or a setting that thinks for less time."))
     return (head + (f" (finish reason {finish})" if finish else "")
             + (f": the stream carried {events:,} events and no text" if facts.get("streamed") and events else "")
             + ".")
 
 
 def openai_message_text(message: Mapping[str, Any], facts: dict[str, Any], *, head: str,
-                        final_head: str, minimax: bool) -> str:
+                        final_head: str, minimax: bool, advice: str = "") -> str:
     """The text of an OpenAI-format reply message, or the reason it holds none.
 
     Only final content belongs in the JSON protocol. A legacy or regional
@@ -782,7 +857,8 @@ def openai_message_text(message: Mapping[str, Any], facts: dict[str, Any], *, he
         turn = tool_turn(calls)
         facts["read_as_tool_calls"] = len(calls)
         return turn
-    raise LLMError(empty_reply_message(final_head if stripped else head, facts, unclosed=unclosed),
+    raise LLMError(empty_reply_message(final_head if stripped else head, facts,
+                                       unclosed=unclosed, advice=advice),
                    reply=facts)
 
 
@@ -816,6 +892,22 @@ def read_reply(raw: bytes | str, protocol: str) -> Any:
         text = raw
     payload = accumulate_stream(text, protocol)
     return json.loads(text) if payload is None else payload
+
+
+def silent(label: str, seconds: float, advice: str = "") -> LLMError:
+    """The error for a provider that stopped sending data and was ended.
+
+    ``urllib`` raises a bare timeout when the socket was silent for the whole
+    window -- while waiting for the reply to begin, or part-way through it --
+    and what had arrived is lost with it, because the stream is read whole.
+    The message says what is known: how long it was quiet, that nothing partial
+    is used, and, for a model with a setting for how long it thinks, which one.
+    The browser port says the same (``web/browser-agent.js``, ``readRequest``).
+    """
+    return LLMError(
+        f"{label}: the model API stopped sending data for {seconds:g} s and the request "
+        "was ended; no completion was verified. The answer so far was discarded, so "
+        f"nothing partial is shown as if it were complete.{advice}")
 
 
 def interrupted(label: str, exc: http.client.HTTPException, protocol: str,

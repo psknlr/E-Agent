@@ -20,9 +20,10 @@ import urllib.request
 
 from .llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT,
                   PROVIDER_SILENCE_SECONDS, LLMClient, LLMError, adapt_request,
-                  empty_reply_message, excerpt_of, interrupted, native_calls,
-                  openai_message_text, read_reply, reply_facts,
-                  replay_adaptations, new_memo, tool_turn)
+                  check_reasoning_effort, effort_note, empty_reply_message,
+                  excerpt_of, interrupted, native_calls, openai_message_text,
+                  read_reply, reply_facts, replay_adaptations, new_memo, silent,
+                  tool_turn)
 
 PROVIDER_PROTOCOLS = {
     "minimax": "openai_chat", "minimax_cn": "openai_chat", "openai": "openai_chat",
@@ -117,11 +118,16 @@ class RequestModelConfig:
     api_key: str = field(repr=False)
     model: str
     api_url: str
+    #: MiniMax's setting for how long a model thinks before it answers; ``""``
+    #: is the provider's own default and sends nothing. The one field a payload
+    #: may carry beyond the five it requires, and only when a level was chosen.
+    reasoning_effort: str = ""
 
     @classmethod
     def from_payload(cls, payload: Any, *, allow_local: bool = False) -> "RequestModelConfig":
         fields = {"provider", "protocol", "api_key", "model", "api_url"}
-        if not isinstance(payload, dict) or set(payload) != fields:
+        if (not isinstance(payload, dict) or not fields <= set(payload)
+                or set(payload) - fields - {"reasoning_effort"}):
             raise ValueError("model_config requires provider, protocol, api_key, model and api_url.")
         if any(not isinstance(payload[name], str) or not payload[name].strip() for name in fields):
             raise ValueError("All model_config fields must be nonempty strings.")
@@ -142,11 +148,22 @@ class RequestModelConfig:
         if values["api_key"] in values["api_url"]:
             raise ValueError("Put API credentials in api_key, not api_url.")
         validate_api_url(values["api_url"], allow_local=allow_local)
-        return cls(**values)
+        effort = ""
+        if "reasoning_effort" in payload:
+            if not isinstance(payload["reasoning_effort"], str):
+                raise ValueError("reasoning_effort must be text: a level, or empty for the "
+                                 "provider's own default.")
+            effort = check_reasoning_effort(payload["reasoning_effort"],
+                                            minimax=provider in MINIMAX_PROVIDERS,
+                                            provider=provider)
+        return cls(**values, reasoning_effort=effort)
 
     def public_metadata(self) -> dict[str, str]:
+        """What a reply may say about the model; the setting only when one was chosen."""
         return {"provider": self.provider, "protocol": self.protocol,
-                "model": self.model, "api_url": self.api_url}
+                "model": self.model, "api_url": self.api_url,
+                **({"reasoning_effort": self.reasoning_effort}
+                   if self.reasoning_effort else {})}
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -229,6 +246,16 @@ class RequestModelClient(LLMClient):
         self.timeout_s = timeout_s
         self._opener = opener
         self.name = f"{config.provider}:{config.model}"
+        #: Named in the run's transcript, because the depth the model was asked
+        #: to think at is part of what answered.
+        self.reasoning_effort = config.reasoning_effort
+
+    def _advice(self) -> str:
+        """What to change when a long think is the likely reason a reply never came."""
+        return effort_note(
+            self.config.model, self.config.reasoning_effort,
+            minimax=self.config.provider in MINIMAX_PROVIDERS,
+            where="under Model settings, Reasoning effort")
 
     def _redact(self, text: Any) -> str:
         serialized = json.dumps(text, ensure_ascii=False) if isinstance(text, (dict, list)) else str(text)
@@ -267,6 +294,10 @@ class RequestModelClient(LLMClient):
             # are omitted.
             if config.provider in MINIMAX_PROVIDERS:
                 body["reasoning_split"] = True
+                # Only a level that was chosen is sent; never ``thinking`` or
+                # ``none``, which MiniMax answers with a 400 on these models.
+                if config.reasoning_effort:
+                    body["reasoning_effort"] = config.reasoning_effort
         # Streamed in both formats, so the socket timeout bounds silence rather
         # than the length of the answer: urllib applies it to each read, and an
         # unstreamed reply that takes minutes to generate is minutes of silence.
@@ -316,6 +347,11 @@ class RequestModelClient(LLMClient):
             except http.client.HTTPException as exc:
                 raise interrupted(f"The {config.provider} call failed", exc, config.protocol,
                                   self._redact, started=started) from exc
+            except TimeoutError as exc:
+                # A timeout while connecting reaches here as a URLError, not as
+                # this: the socket was silent for the whole window.
+                raise silent(f"The {config.provider} call failed", self.timeout_s,
+                             self._advice()) from exc
             except Exception as exc:
                 raise LLMError(f"The {config.provider} call failed: {self._redact(exc)}") from exc
         if not isinstance(payload, dict):
@@ -357,7 +393,8 @@ class RequestModelClient(LLMClient):
             message = choices[0].get("message")
             return openai_message_text(
                 message if isinstance(message, dict) else {}, facts, head=head,
-                final_head=head, minimax=config.provider in MINIMAX_PROVIDERS)
+                final_head=head, minimax=config.provider in MINIMAX_PROVIDERS,
+                advice=self._advice())
         except LLMError as exc:
             text_seen = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
             exc.reply = {**facts, **({"excerpt": excerpt_of(text_seen, self._redact)} if raw else {})}

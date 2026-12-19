@@ -9,21 +9,21 @@
   <meta name="description" content="Chat with E-Agent using your own model API as the controller. The agents run on your device: evidence lookups in JavaScript, scientific computation as the project's own Python on your CPU, enzyme structures drawn and measured in 3D. Every tool call traceable, every missing measurement kept missing.">
   <title>E-Agent · Enzyme research instrument</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b1110'/%3E%3Cpath d='M20 44V20l12 7 12-7v24' fill='none' stroke='%2358d6a0' stroke-width='4.5' stroke-linejoin='round' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='27' r='3.4' fill='%23e7b45a'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="./styles.css?v=20261219-reply1">
-  <script src="./endpoint.js?v=20261219-reply1" defer></script>
-  <script src="./reference-tools.js?v=20261219-reply1" defer></script>
-  <script src="./engine-install.js?v=20261219-reply1" defer></script>
-  <script src="./engine-client.js?v=20261219-reply1" defer></script>
-  <script src="./agents.js?v=20261219-reply1" defer></script>
-  <script src="./structure.js?v=20261219-reply1" defer></script>
-  <script src="./structure-viewer.js?v=20261219-reply1" defer></script>
-  <script src="./structure-agent.js?v=20261219-reply1" defer></script>
-  <script src="./framework-tools.js?v=20261219-reply1" defer></script>
-  <script src="./browser-agent.js?v=20261219-reply1" defer></script>
-  <script src="./compute-ui.js?v=20261219-reply1" defer></script>
-  <script src="./framework-ui.js?v=20261219-reply1" defer></script>
-  <script src="./visuals.js?v=20261219-reply1" defer></script>
-  <script src="./app.js?v=20261219-reply1" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=20261219-guard1">
+  <script src="./endpoint.js?v=20261219-guard1" defer></script>
+  <script src="./reference-tools.js?v=20261219-guard1" defer></script>
+  <script src="./engine-install.js?v=20261219-guard1" defer></script>
+  <script src="./engine-client.js?v=20261219-guard1" defer></script>
+  <script src="./agents.js?v=20261219-guard1" defer></script>
+  <script src="./structure.js?v=20261219-guard1" defer></script>
+  <script src="./structure-viewer.js?v=20261219-guard1" defer></script>
+  <script src="./structure-agent.js?v=20261219-guard1" defer></script>
+  <script src="./framework-tools.js?v=20261219-guard1" defer></script>
+  <script src="./browser-agent.js?v=20261219-guard1" defer></script>
+  <script src="./compute-ui.js?v=20261219-guard1" defer></script>
+  <script src="./framework-ui.js?v=20261219-guard1" defer></script>
+  <script src="./visuals.js?v=20261219-guard1" defer></script>
+  <script src="./app.js?v=20261219-guard1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#message">Skip to chat</a>
@@ -124,6 +124,21 @@
                   <label for="model-name">Model name</label>
                   <input id="model-name" type="text" placeholder="Your exact model name" autocomplete="off" spellcheck="false" maxlength="200">
                 </div>
+                <div id="reasoning-effort-field" class="field" hidden>
+                  <label for="reasoning-effort">Reasoning effort</label>
+                  <div class="select-wrap">
+                    <select id="reasoning-effort" aria-describedby="reasoning-effort-help reasoning-effort-note">
+                      <option value="" selected>Provider default</option>
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="xhigh">Extra high</option>
+                      <option value="max">Max</option>
+                    </select>
+                  </div>
+                  <p id="reasoning-effort-help" class="field-help">How long a MiniMax model thinks before it answers. Thinking cannot be turned off, so Low is the shortest. A lower level answers sooner, which helps when a request goes quiet for 120 s and is ended. Provider default sends nothing, and MiniMax-M4 then thinks at max, its slowest level.</p>
+                  <p id="reasoning-effort-note" class="field-help" role="status" aria-live="polite" hidden></p>
+                </div>
                 <div class="field">
                   <label for="api-url">API URL · full endpoint</label>
                   <input id="api-url" type="url" inputmode="url" placeholder="https://provider.example/v1/chat/completions" autocomplete="off" spellcheck="false" maxlength="2048" aria-describedby="api-url-help">
@@ -158,7 +173,7 @@
                   </div>
                   <div class="template-actions"><button id="save-template" class="ghost-button" type="button">Save</button><button id="export-template" class="ghost-button" type="button">Export JSON</button><button id="import-template" class="ghost-button" type="button">Import JSON</button></div>
                   <input id="template-file" type="file" accept="application/json,.json" hidden>
-                  <p class="field-help">Templates save the run mode, provider, format, model and API URL. API keys and backend tokens are never saved or exported.</p>
+                  <p class="field-help">Templates save the run mode, provider, format, model, API URL and, if you chose one, the reasoning effort. API keys and backend tokens are never saved or exported.</p>
                 </div>
               </details>
               <p id="model-feedback" class="field-help" role="status" aria-live="polite"></p>

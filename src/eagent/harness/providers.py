@@ -73,8 +73,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .llm import (MAX_ADAPTED_ATTEMPTS, PROVIDER_SILENCE_SECONDS,
                   AnthropicMessagesClient, LLMClient, LLMError, adapt_request,
-                  excerpt_of, interrupted, new_memo, openai_message_text,
-                  read_reply, reply_facts, replay_adaptations)
+                  check_reasoning_effort, effort_note, excerpt_of, interrupted,
+                  new_memo, openai_message_text, read_reply, reply_facts,
+                  replay_adaptations, silent)
 
 __all__ = [
     "ProviderSpec",
@@ -281,6 +282,13 @@ class OpenAIChatClient(LLMClient):
     200 response as ``base_resp.status_code``, so a non-zero status there is
     raised rather than parsed as an empty completion.
 
+    ``reasoning_effort`` is MiniMax's setting for how long a model thinks
+    before it answers: one of :data:`~eagent.harness.llm.REASONING_EFFORTS`, or
+    unset to send nothing and leave the model at its own default (``max`` for
+    the models that have one). It is refused for any other provider rather than
+    sent to a service that was never documented to take it, and a MiniMax model
+    that refuses the field has it dropped and reported like any other extra.
+
     ``max_tokens`` defaults to None, and that is deliberate. In this wire
     format the field is optional, so leaving it out lets whichever model was
     selected answer up to its own maximum rather than a number written here
@@ -297,12 +305,17 @@ class OpenAIChatClient(LLMClient):
                  timeout_s: float = PROVIDER_SILENCE_SECONDS,
                  base_url: str | None = None, path: str | None = None,
                  api_key_env: str | None = None,
+                 reasoning_effort: str | None = None,
                  opener: Callable[..., Any] | None = None) -> None:
         if not model or not model.strip():
             raise ValueError("a model identifier is required; there is no default")
         spec = PROVIDERS.get(provider)
         self.provider = provider
         self.model = model
+        #: ``""`` is the provider's own default: nothing is sent, and the
+        #: transcript names no level.
+        self.reasoning_effort = check_reasoning_effort(
+            reasoning_effort, minimax=provider in MINIMAX_PROVIDERS, provider=provider)
         self.max_tokens = max_tokens
         self.timeout_s = timeout_s
         self.api_key_env = api_key_env or (spec.api_key_env if spec else "OPENAI_API_KEY")
@@ -319,6 +332,12 @@ class OpenAIChatClient(LLMClient):
     @property
     def endpoint(self) -> str:
         return self.base_url + self.path
+
+    def _advice(self) -> str:
+        """What to change when a long think is the likely reason a reply never came."""
+        return effort_note(
+            self.model, self.reasoning_effort, minimax=self.provider in MINIMAX_PROVIDERS,
+            where="by setting EAGENT_REASONING_EFFORT on the server, or --reasoning-effort on the command")
 
     def complete(self, system: str, messages: list[dict[str, str]],
                  tools: list[dict[str, Any]] | None = None,
@@ -345,6 +364,11 @@ class OpenAIChatClient(LLMClient):
             body[field] = self.max_tokens
         if self.provider in MINIMAX_PROVIDERS:
             body["reasoning_split"] = True
+            # Only a level that was chosen is sent. The provider's own default
+            # sends nothing, and neither ``thinking`` nor ``none`` is ever sent:
+            # MiniMax answers both with a 400 on these models.
+            if self.reasoning_effort:
+                body["reasoning_effort"] = self.reasoning_effort
         if seed is not None:
             body["seed"] = seed
         # Streamed, and the reason is the timeout, not the user experience:
@@ -392,6 +416,12 @@ class OpenAIChatClient(LLMClient):
             except http.client.HTTPException as exc:
                 raise interrupted(f"the {self.provider} call failed", exc, "openai_chat",
                                   redact, started=started) from exc
+            except TimeoutError as exc:
+                # A timeout while connecting is a URLError and falls through to
+                # the generic message below; this one is the socket having been
+                # silent for the whole window.
+                raise silent(f"the {self.provider} call failed", self.timeout_s,
+                             self._advice()) from exc
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 raise LLMError(f"the {self.provider} call failed: {redact(str(exc))}") from exc
 
@@ -423,7 +453,7 @@ class OpenAIChatClient(LLMClient):
             return openai_message_text(
                 message, facts, head=f"the {self.provider} reply holds no message content",
                 final_head=f"the {self.provider} reply holds no final message content",
-                minimax=self.provider in MINIMAX_PROVIDERS)
+                minimax=self.provider in MINIMAX_PROVIDERS, advice=self._advice())
         except LLMError as exc:
             exc.reply = {**facts, **({"excerpt": excerpt_of(
                 raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw),
@@ -444,9 +474,19 @@ def build_client(provider: str, model: str, **kwargs: Any) -> LLMClient:
             f"{', '.join(sorted(PROVIDERS))}. A provider needs an entry with "
             f"its wire format, key variable and documented base URL -- this "
             f"function does not guess a URL from a name.")
+    # A setting that only some providers have is refused for the others here, in
+    # the one place that turns a provider name into a client, in the boundary's
+    # own error type. It is a usage error, so it is said before a missing key
+    # is. What passes is a level for a MiniMax provider, or nothing.
+    try:
+        check_reasoning_effort(kwargs.get("reasoning_effort"),
+                               minimax=spec.key in MINIMAX_PROVIDERS, provider=spec.key)
+    except ValueError as exc:
+        raise LLMError(str(exc)) from exc
     if not spec.has_key():
         raise ProviderNotConfiguredError(spec.key, spec.api_key_env)
     if spec.wire == "anthropic_messages":
+        kwargs.pop("reasoning_effort", None)
         endpoint = spec.resolved_base_url() + "/v1/messages"
         return AnthropicMessagesClient(
             model, api_key_env=spec.api_key_env, endpoint=endpoint, **kwargs)

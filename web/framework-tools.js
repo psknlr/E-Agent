@@ -183,6 +183,7 @@
     `  [cite artifact=${ARTIFACT} sha256=<digest> row=<row> field=<field path> method=read]`,
     '  using the digest and row in that result\'s own "cite", and for field the path of the number in the result',
     '  (entry.length, confidence.mean_plddt, structures.0.resolution_angstrom, profile.0.identity_percent).',
+    '  Copy the path from the result as it is, with nothing in front of it, and write a list item by its number, never in brackets.',
     '- Every result carries claim_kind. It limits what the record licenses you to say:',
     `  experimental_record — ${CLAIM.experimental_record}`,
     `  curated_annotation — ${CLAIM.curated_annotation}`,
@@ -221,23 +222,14 @@
     return hex(await subtle.digest('SHA-256', new TextEncoder().encode(text)));
   }
 
-  // Fields as the numeric guard reads them (agents.js leaves/rowFor): every
-  // leaf by its dotted path, the numbers as values. "cite" is provenance.
-  function leaves(value, path = '', out = []) {
-    if (Array.isArray(value)) value.forEach((item, index) => leaves(item, path ? `${path}.${index}` : String(index), out));
-    else if (plainObject(value)) {
-      for (const [name, item] of Object.entries(value)) if (name !== 'cite') leaves(item, path ? `${path}.${name}` : name, out);
-    } else out.push([path, value]);
-    return out;
-  }
+  // What a citation to this result can point at is described by the one function
+  // the guard itself reads (reference-tools.js describe): every leaf by its dotted
+  // path, the numbers as values, the parts a citation may name whole, and the text
+  // a number may be quoted from. "cite" is provenance.
   function rowFor(value, digest) {
-    const fields = {}, names = [];
-    for (const [path, leaf] of leaves(value)) {
-      names.push(path);
-      if (finite(leaf)) fields[path] = leaf;
-      else if (leaf === null) fields[path] = null;
-    }
-    return {sha256: digest, fields, field_names: names};
+    const reference = scope.EAgentBrowserTools || (typeof require === 'function' ? require('./reference-tools.js') : null);
+    if (!reference || typeof reference.describe !== 'function') throw new Error('The reference tools are not loaded, so this result cannot be made citable.');
+    return reference.describe(value, digest);
   }
 
   class Refusal extends Error {

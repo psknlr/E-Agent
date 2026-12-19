@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterable, Sequence
 from urllib.parse import unquote, urlsplit
 
-from .harness.llm import EXCERPT_CHARS, LLMClient, LLMError, NumericGuard
+from .harness.llm import EXCERPT_CHARS, REASONING_EFFORTS, LLMClient, LLMError, NumericGuard
 from .harness.providers import PROVIDERS, build_client
 from .harness.request_client import RequestModelClient, RequestModelConfig, redact_credentials
 from .harness.toolloop import LoopLimits, SYSTEM_PROMPT, ToolLoop, reference_tools
@@ -80,6 +80,10 @@ class WebConfig:
     token: str = ""
     allowed_origins: tuple[str, ...] = ("https://psknlr.github.io",)
     project_root: Path | None = None
+    #: How long a MiniMax model thinks before it answers, for the server's own
+    #: default model. ``""`` sends nothing, and the model thinks at its own
+    #: default. A chat that brings its own model settings brings its own level.
+    reasoning_effort: str = ""
 
     @classmethod
     def from_environment(cls) -> "WebConfig":
@@ -96,7 +100,8 @@ class WebConfig:
         return cls(provider=os.environ.get("EAGENT_PROVIDER", "minimax").strip(),
                    model=os.environ.get("EAGENT_MODEL", "").strip(),
                    token=os.environ.get("EAGENT_CHAT_TOKEN", "").strip(),
-                   allowed_origins=origins, project_root=_project_root())
+                   allowed_origins=origins, project_root=_project_root(),
+                   reasoning_effort=os.environ.get("EAGENT_REASONING_EFFORT", "").strip())
 
 
 class _JSONProtocolClient(LLMClient):
@@ -122,6 +127,11 @@ class _JSONProtocolClient(LLMClient):
     def last_reply(self) -> dict[str, Any] | None:
         """What the wrapped client's latest reply carried, in counts."""
         return getattr(self.client, "last_reply", None)
+
+    @property
+    def reasoning_effort(self) -> str:
+        """The level the wrapped client asks the model to think at, if one was chosen."""
+        return getattr(self.client, "reasoning_effort", "") or ""
 
     def _unreadable(self, message: str, raw: str, cause: BaseException | None = None) -> LLMError:
         """A reply the protocol cannot read, with the head of what it said.
@@ -206,7 +216,9 @@ class AgentService:
             # output limit at all where the wire format makes it optional, so
             # the selected model answers up to its own maximum rather than a
             # number chosen here. See OPENING_OUTPUT_LIMIT in harness.llm.
-            client = build_client(config.provider, config.model)
+            client = build_client(config.provider, config.model,
+                                  **({"reasoning_effort": config.reasoning_effort}
+                                     if config.reasoning_effort else {}))
             self.loop = self._new_loop(client)
         except Exception as exc:  # configuration or loader failure: never pretend ready
             self._reason = str(_redact(f"Runtime initialization failed: {exc}", config.token))
@@ -236,6 +248,10 @@ class AgentService:
                 "tools": self.tools, "reason": reason,
                 "completion_verified": self.completion_verified,
                 "configurable_providers": ["minimax", "minimax_cn", "openai", "anthropic", "custom"],
+                # The levels a chat's model_config may carry. A page checks for
+                # this before it offers the setting, because a backend that
+                # predates it refuses a model_config with a field it does not know.
+                "reasoning_effort_levels": list(REASONING_EFFORTS),
                 "authentication_required": bool(self.config.token)}
 
     def chat(self, message: str, history: list[dict[str, str]],

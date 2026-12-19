@@ -19,10 +19,10 @@ from __future__ import annotations
 import json
 import unittest
 
-from eagent.harness.llm import EchoClient, LLMError, NumericGuard
+from eagent.harness.llm import CallbackClient, EchoClient, GuardReport, LLMError, NumericGuard
 from eagent.harness.toolloop import (
     LoopLimits, ReadOnlyTool, ToolLoop, ToolLoopError, ToolRefusal,
-    reference_tools,
+    correction_notice, reference_tools,
 )
 
 TOOLS = reference_tools()
@@ -129,13 +129,15 @@ class TheLoopIsBounded(unittest.TestCase):
     def test_the_limits_must_be_sane(self) -> None:
         for bad in ({"max_turns": 0}, {"max_calls_per_turn": 0},
                     {"max_calls_total": 0}, {"max_result_bytes": 0},
-                    {"max_wall_seconds": 0}):
+                    {"max_wall_seconds": 0}, {"max_corrections": -1}):
             with self.assertRaises(ToolLoopError):
                 LoopLimits(**bad)
+        self.assertEqual(LoopLimits(max_corrections=0).max_corrections, 0)
 
     def test_the_limits_in_force_are_recorded(self) -> None:
         transcript = loop_with(script({"reasoning": "x"}), max_turns=3).run("q")
         self.assertEqual(transcript["limits"]["max_turns"], 3)
+        self.assertEqual(transcript["limits"]["max_corrections"], 2)
 
 
 class ARefusalIsRecordedNotRaised(unittest.TestCase):
@@ -321,6 +323,7 @@ class TheLoadersRulesSurviveTheRoundTrip(unittest.TestCase):
 class TheGuardStillAppliesToWhatTheModelSays(unittest.TestCase):
     def test_a_strict_guard_refuses_an_uncited_quantity_and_withholds_the_answer(self) -> None:
         loop = ToolLoop(script({"reasoning": "The kcat is 30 s-1, clearly."}),
+                        limits=LoopLimits(max_corrections=0),
                         guard=NumericGuard(strict=True))
         loop.register_all(reference_tools())
         transcript = loop.run("q")
@@ -328,6 +331,16 @@ class TheGuardStillAppliesToWhatTheModelSays(unittest.TestCase):
         self.assertEqual(transcript["answer"], "")
         self.assertTrue(transcript["turns"][0]["guard"]["refused"])
         self.assertIn("30 s-1", transcript["turns"][0]["guard"]["uncited_quantities"])
+        self.assertNotIn("guard_corrections", transcript, "none were allowed, so none are claimed")
+        self.assertNotIn("correction", transcript["turns"][0])
+
+    def test_a_lenient_guard_never_hands_anything_back(self) -> None:
+        client = script({"reasoning": "The kcat is 30 s-1, clearly."})
+        loop = ToolLoop(client, guard=NumericGuard(strict=False))
+        loop.register_all(reference_tools())
+        transcript = loop.run("q")
+        self.assertEqual(len(client.calls), 1)
+        self.assertNotIn("guard_corrections", transcript)
 
     def test_a_lenient_guard_records_the_problem_and_keeps_the_answer(self) -> None:
         loop = ToolLoop(script({"reasoning": "The kcat is 30 s-1, clearly."}),
@@ -388,4 +401,153 @@ class TheTranscriptIsTheOutput(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main()# ==========================================================================
+class TheGuardHandsARefusedReplyBack(unittest.TestCase):
+    """A refusal is not the end while the model can still be told what was wrong.
+
+    The refused reply is discarded and kept in the transcript, the model is sent
+    the guard's own findings, and whatever it answers is checked from scratch.
+    """
+
+    BAD = {"reasoning": "The kcat is 30 s-1, clearly."}
+
+    def run_with(self, replies, **limits):
+        """Run a strict loop; the client records the messages as it saw them."""
+        seen: list[list[dict]] = []
+        queue = list(replies)
+
+        def answer(system, messages, tools, temperature, seed):         # noqa: ARG001
+            seen.append([dict(message) for message in messages])
+            return json.dumps(queue.pop(0) if queue else replies[-1])
+
+        loop = ToolLoop(CallbackClient(answer, name="scripted"), limits=LoopLimits(**limits),
+                        guard=NumericGuard(strict=True))
+        loop.register_all(reference_tools())
+        return loop.run("q"), seen
+
+    def test_a_corrected_answer_is_accepted_and_said_to_be_corrected(self) -> None:
+        transcript, seen = self.run_with([self.BAD, {"reasoning": "No record states a kcat for it."}])
+        self.assertEqual(transcript["stopped_because"], "the model answered without asking for another tool")
+        self.assertEqual(transcript["answer"], "No record states a kcat for it.")
+        self.assertEqual(transcript["guard_corrections"], 1)
+        refused, accepted = transcript["turns"]
+        self.assertTrue(refused["guard"]["refused"], "what was refused stays in the transcript, as refused")
+        self.assertEqual(refused["reasoning"], "The kcat is 30 s-1, clearly.")
+        self.assertEqual(refused["correction"]["attempt"], 1)
+        self.assertTrue(accepted["guard"]["clean"])
+        self.assertNotIn("correction", accepted)
+        # The model saw its own refused reply, then the guard's findings.
+        refused_by_model, told = seen[1][-2], seen[1][-1]
+        self.assertEqual(refused_by_model["role"], "assistant")
+        self.assertIn("30 s-1", refused_by_model["content"])
+        self.assertEqual(told["role"], "user")
+        self.assertEqual(refused["correction"]["sent"], told["content"])
+        self.assertTrue(told["content"].startswith(
+            "The numeric guard did not accept your last reply (0 verified, 0 declared but "
+            "unchecked, 1 uncited, 0 broken citation(s)). It was discarded: nothing in it "
+            "was run, shown or kept as an answer."))
+        self.assertTrue(told["content"].endswith(
+            "\n- 30 s-1: a number with no citation after it; cite the tool result it came "
+            "from, or leave it out"))
+        self.assertIn("its keys from the top joined by dots, a list item by its number "
+                      "(ligand_rscc.0), and nothing added in front of it. A number that no "
+                      "tool result holds must not be written.", told["content"])
+        # Nothing is silent.
+        self.assertIn("the numeric guard refused the model's reply once: the agent told the "
+                      "model which citations or numbers failed and asked it to answer again, "
+                      "and the refused reply was discarded. The answer shown is the last "
+                      "reply, and it passed the same numeric guard unchanged; the refused "
+                      "reply is in the transcript", transcript["caveat"])
+
+    def test_the_tool_calls_in_a_refused_reply_are_not_run(self) -> None:
+        refused = {**self.BAD, "tool_calls": [call("reference_summary")]}
+        transcript, _ = self.run_with([refused, {"reasoning": "No record states a kcat."}])
+        self.assertEqual(transcript["tool_calls_made"], 0)
+        self.assertNotIn("results", transcript["turns"][0])
+        self.assertEqual(transcript["guard_corrections"], 1)
+
+    def test_a_corrected_reply_may_go_on_to_use_tools(self) -> None:
+        transcript, _ = self.run_with([
+            {**self.BAD, "tool_calls": [call("reference_summary")]},
+            {"reasoning": "Reading the summary first.", "tool_calls": [call("reference_summary")]},
+            {"reasoning": "It states no kcat."}])
+        self.assertEqual(transcript["tool_calls_made"], 1, "the corrected reply's call ran, the refused one's did not")
+        self.assertEqual(len(results_of(transcript)), 1)
+        self.assertEqual(transcript["answer"], "It states no kcat.")
+
+    def test_a_model_that_writes_the_refused_reply_again_is_stopped_after_two_corrections(self) -> None:
+        transcript, seen = self.run_with([self.BAD])
+        self.assertEqual(len(seen), 3, "the first reply and two corrections, no more")
+        self.assertEqual(transcript["answer"], "")
+        self.assertEqual(transcript["guard_corrections"], 2)
+        self.assertEqual(transcript["stopped_because"],
+                         "the numeric guard refused the model's output: 0 verified, 0 declared "
+                         "but unchecked, 1 uncited, 0 broken citation(s); it was still refused "
+                         "after 2 corrections")
+        self.assertEqual([(turn["guard"]["refused"], turn.get("correction", {}).get("attempt"))
+                          for turn in transcript["turns"]], [(True, 1), (True, 2), (True, None)])
+        self.assertIn("refused the model's reply 2 times", transcript["caveat"])
+        self.assertIn("the refused replies were discarded", transcript["caveat"])
+
+    def test_the_number_of_corrections_is_the_limit_in_force(self) -> None:
+        transcript, seen = self.run_with([self.BAD], max_corrections=1)
+        self.assertEqual(len(seen), 2)
+        self.assertIn("still refused after 1 correction", transcript["stopped_because"])
+        self.assertNotIn("1 corrections", transcript["stopped_because"])
+        self.assertEqual(transcript["limits"]["max_corrections"], 1)
+
+    def test_a_refusal_on_the_last_turn_is_final_and_says_no_turn_was_left(self) -> None:
+        transcript, seen = self.run_with([self.BAD], max_turns=1)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(transcript["stopped_because"].endswith(
+            "1 uncited, 0 broken citation(s); no turn was left to ask for a correction"))
+        self.assertNotIn("guard_corrections", transcript)
+        self.assertEqual(transcript["answer"], "")
+
+    def test_a_refused_reply_is_never_left_as_the_answer(self) -> None:
+        # The first reply was refused; the corrected one fails at the provider.
+        # What the run ends with is no answer, not the discarded draft.
+        calls = {"n": 0}
+
+        def answer(system, messages, tools, temperature, seed):         # noqa: ARG001
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps(self.BAD)
+            raise LLMError("provider went away")
+
+        loop = ToolLoop(CallbackClient(answer, name="scripted"), guard=NumericGuard(strict=True))
+        loop.register_all(reference_tools())
+        transcript = loop.run("q")
+        self.assertEqual(transcript["answer"], "")
+        self.assertIn("provider went away", transcript["stopped_because"])
+        self.assertTrue(transcript["turns"][0]["guard"]["refused"])
+
+    def test_the_findings_sent_back_are_capped_and_say_how_many_more_there_were(self) -> None:
+        many = " and ".join(f"{index}.5 A" for index in range(1, 31))
+        _, seen = self.run_with([{"reasoning": many}, {"reasoning": "None."}])
+        lines = [line for line in seen[1][-1]["content"].splitlines() if line.startswith("- ")]
+        self.assertEqual(len(lines), 13)
+        self.assertEqual(lines[-1], "- …and 18 more like these.")
+        self.assertEqual(lines[0], "- 1.5 A: a number with no citation after it; cite the tool result it came from, or leave it out")
+
+    def test_the_notice_is_the_guards_own_words_and_each_problem_is_capped(self) -> None:
+        report = GuardReport(uncited_quantities=["3.4 A", "3.4 A", "5 pLDDT"],
+                             broken_citations=["x" * 1000])
+        notice = correction_notice(report)
+        lines = notice.splitlines()
+        self.assertEqual(lines[0], "The numeric guard did not accept your last reply (0 verified, 0 declared but "
+                                   "unchecked, 3 uncited, 1 broken citation(s)). It was discarded: nothing in it "
+                                   "was run, shown or kept as an answer.")
+        problems = [line for line in lines if line.startswith("- ")]
+        self.assertEqual(len(problems), 3, "the same uncited number is said once")
+        self.assertEqual(len(problems[0]), 2 + 400, "a long finding is cut, and says so")
+        self.assertTrue(problems[0].endswith("…"))
+
+    def test_the_bracketed_list_item_is_told_how_to_be_written(self) -> None:
+        report = NumericGuard(strict=True).inspect(
+            "It is 3.4 A wide [cite artifact=x sha256=abcdefabcdef row=1 field=entries[0] method=read].")
+        self.assertIn("a citation ends at the first \u201c]\u201d, so write a list item by its number "
+                      "after a dot (entries.0), never in brackets", " ".join(report.broken_citations))
+
+
+

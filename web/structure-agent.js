@@ -73,6 +73,9 @@
     `  [cite artifact=${ARTIFACT} sha256=<digest> row=<row> field=<field path> method=read]`,
     '  using the digest and row in that result\'s own "cite" and, for field, the path of the number in the result',
     '  (reaction_site.donor_to_carbonyl_carbon_angstrom, measurements.0.distance_angstrom, focus.pocket.2.closest_angstrom).',
+    '  Copy the path from the result as it is, with nothing in front of it: keys joined by dots and a list item by its number',
+    '  (ligands.0.residue, never ligands[0] and never a prefix the result does not have). A number the result gives only inside',
+    '  a note or a sentence is cited to that field, and written as the sentence writes it.',
     '  A field ending _angstrom backs a number written with Å or A, one ending _degrees a number written with ° or degrees.',
     '- The donor-to-carbonyl-carbon distance is a heavy-atom separation, not the path of the hydride. The 105-107 degree',
     '  Burgi-Dunitz value is a small-molecule expectation, not a cutoff: never call an angle good or bad against it.',
@@ -98,23 +101,14 @@
   // Free text from a file (titles, component names, notes) is clipped, and says so.
   const clip = (text, limit) => (text === null || text === undefined || text === '' ? null : String(text).length > limit ? String(text).slice(0, limit - 1) + '…' : String(text));
 
-  // Fields as the numeric guard reads them (agents.js leaves/rowFor): every
-  // leaf by its dotted path, the numbers as values. "cite" is provenance.
-  function leaves(value, path = '', out = []) {
-    if (Array.isArray(value)) value.forEach((item, index) => leaves(item, path ? `${path}.${index}` : String(index), out));
-    else if (plainObject(value)) {
-      for (const [name, item] of Object.entries(value)) if (name !== 'cite') leaves(item, path ? `${path}.${name}` : name, out);
-    } else out.push([path, value]);
-    return out;
-  }
+  // What a citation to this result can point at is described by the one function
+  // the guard itself reads (reference-tools.js describe): every leaf by its dotted
+  // path, the numbers as values, the parts a citation may name whole, and the text
+  // a number may be quoted from. "cite" is provenance.
   function rowFor(value, sha256) {
-    const fields = {}, names = [];
-    for (const [path, leaf] of leaves(value)) {
-      names.push(path);
-      if (typeof leaf === 'number' && Number.isFinite(leaf)) fields[path] = leaf;
-      else if (leaf === null) fields[path] = null;
-    }
-    return {sha256, fields, field_names: names};
+    const reference = scope.EAgentBrowserTools || (typeof require === 'function' ? require('./reference-tools.js') : null);
+    if (!reference || typeof reference.describe !== 'function') throw new Error('The reference tools are not loaded, so this result cannot be made citable.');
+    return reference.describe(value, sha256);
   }
 
   class Refusal extends Error {

@@ -81,6 +81,13 @@
   })();
   // The structure view is offered to the model only in browser mode, where it runs.
   const structureArgument = () => (visuals && state.execution === "browser" ? { structures: visuals.loader } : {});
+  // The public enzymology resources (UniProtKB, InterPro, PDBe, AlphaFold DB, Rhea).
+  // They read over the network, so they obey the same download consent the structure
+  // views do: one switch covers everything this page fetches from a third party.
+  const frameworks = window.EAgentFrameworkTools
+    ? window.EAgentFrameworkTools.createClient({ allowDownloads: () => (visuals ? visuals.downloadsAllowed() : true) })
+    : null;
+  const frameworkArgument = () => (frameworks && state.execution === "browser" ? { frameworks } : {});
   const visualRun = (label) => (visuals ? visuals.run(ui.messages, { label }) : null);
 
   function validateBackend(value) {
@@ -260,7 +267,7 @@
     status("Loading browser tools", "Preparing local calculations and enzyme evidence. No backend connection is required.", "checking");
     try {
       if (!window.EAgentBrowserRuntime?.prepare) throw new Error("Browser runtime did not load. Refresh this page to load the latest E-Agent scripts.");
-      const data = await window.EAgentBrowserRuntime.prepare({ signal: controller.signal, ...structureArgument() });
+      const data = await window.EAgentBrowserRuntime.prepare({ signal: controller.signal, ...structureArgument(), ...frameworkArgument() });
       if (generation !== state.generation) return;
       if (data?.runtime_ready !== true || !Array.isArray(data.tools)) throw new Error("The browser tools could not be prepared. Reload them and try again.");
       showHealth({ ...data, ready: false, authentication_required: false });
@@ -761,7 +768,7 @@
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 960000);
     try {
       return await window.EAgentBrowserRuntime.chat({
-        message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...(onResult ? { onResult } : {}),
+        message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...frameworkArgument(), ...(onResult ? { onResult } : {}),
         onProgress: (detail) => {
           if (generation === state.generation && typeof detail === "string") ui.progressLabel.textContent = detail;
         },
@@ -889,7 +896,7 @@
     const visual = visualRun("STRUCTURE · RUN IN THE BROWSER");
     const visualArgument = visual ? { onResult: (result) => { if (current()) { visual.add(result); scrollToLatest(); } } } : {};
     try {
-      const data = await window.EAgentBrowserRuntime.local({ message, ...computeArgument(), ...structureArgument(), ...visualArgument });
+      const data = await window.EAgentBrowserRuntime.local({ message, ...computeArgument(), ...structureArgument(), ...frameworkArgument(), ...visualArgument });
       if (!current()) return;
       const article = appendMessage("assistant", data.answer, false, computeOption() ? "BROWSER AGENTS · NO MODEL" : "BROWSER TOOLS · NO MODEL");
       visual?.attach(article);

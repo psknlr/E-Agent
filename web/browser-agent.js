@@ -270,9 +270,10 @@
   }
 
   // `compute` ({ engine, catalog }) adds the compute agents to the registry the
-  // model is offered, and `structures` (a structure loader) the 3D structure
-  // view. Without them the registry is the stored-reference tools alone.
-  function referenceMetadata(bundle, compute, structures) {
+  // model is offered, `structures` (a structure loader) the 3D structure view,
+  // and `frameworks` (a resource client) the public enzymology resources.
+  // Without them the registry is the stored-reference tools alone.
+  function referenceMetadata(bundle, compute, structures, frameworks) {
     if (!root.EAgentBrowserTools || typeof root.EAgentBrowserTools.create !== "function") throw new Error("The browser reference tools did not load. Reload the page.");
     let tools = root.EAgentBrowserTools.create(bundle);
     if (!tools || typeof tools.schemas !== "function" || typeof tools.toolNames !== "function" || typeof tools.execute !== "function" || typeof tools.inspect !== "function" || typeof tools.systemPrompt !== "string") throw new Error("The browser reference tool runtime is incompatible with this page.");
@@ -284,6 +285,11 @@
       if (!root.EAgentStructureTools || typeof root.EAgentStructureTools.compose !== "function") throw new Error("The structure view did not load. Reload the page.");
       tools = root.EAgentStructureTools.compose({ tools, loader: structures });
     }
+    // Last, so a framework tool may call a compute agent registered before it.
+    if (frameworks) {
+      if (!root.EAgentFrameworkTools || typeof root.EAgentFrameworkTools.compose !== "function") throw new Error("The framework tools did not load. Reload the page.");
+      tools = root.EAgentFrameworkTools.compose({ tools, client: frameworks });
+    }
     return { tools, metadata: { runtime_ready: true, tools: tools.toolNames(), schemas: tools.schemas(), execution: "browser" } };
   }
 
@@ -294,15 +300,15 @@
     try { onResult(result, { turn }); } catch (_) { /* A display failure is not a tool failure. */ }
   }
 
-  async function prepare({ signal, structures } = {}) {
+  async function prepare({ signal, structures, frameworks } = {}) {
     checkSignal(signal);
-    if (referenceBundle) return referenceMetadata(referenceBundle, null, structures).metadata;
+    if (referenceBundle) return referenceMetadata(referenceBundle, null, structures, frameworks).metadata;
     const { response, text } = await readRequest("./reference-data.json", { method: "GET", headers: { Accept: "application/json" } }, { signal, limit: MAX_REFERENCE_BYTES, reference: true });
     if (!response.ok) throw new Error("The published reference bundle is unavailable (HTTP " + response.status + ").");
     let bundle;
     try { bundle = JSON.parse(text); } catch (_) { throw new Error("The published reference bundle is unreadable JSON."); }
     if (!object(bundle) || bundle.schema_version !== 1 || typeof bundle.system_prompt !== "string" || !bundle.system_prompt.trim() || typeof bundle.reference_digest !== "string" || typeof bundle.bundle_digest !== "string" || !/^[a-f0-9]{64}$/.test(bundle.reference_digest) || !/^[a-f0-9]{64}$/.test(bundle.bundle_digest) || !Array.isArray(bundle.schemas) || !object(bundle.results) || !object(bundle.citation_rows)) throw new Error("The published reference bundle has an unsupported schema.");
-    const { metadata } = referenceMetadata(bundle, null, structures);
+    const { metadata } = referenceMetadata(bundle, null, structures, frameworks);
     checkSignal(signal);
     referenceBundle = bundle;
     return metadata;
@@ -691,11 +697,11 @@
   const structureDrawn = (results) => results.filter((result) => result.tool === "structure_view" && result.ok === true && result.truncated !== true).length;
   const structureRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && structureDrawn(turn.results) > 0);
 
-  async function local({ message, signal, compute, structures, onResult } = {}) {
+  async function local({ message, signal, compute, structures, frameworks, onResult } = {}) {
     checkSignal(signal);
     if (typeof message !== "string" || !message.trim() || message.length > 8000) throw new Error("Enter a nonempty question of up to 8000 characters.");
     await prepare({ signal });
-    const tools = referenceMetadata(referenceBundle, compute, structures).tools;
+    const tools = referenceMetadata(referenceBundle, compute, structures, frameworks).tools;
     if (typeof tools.plan !== "function") throw new Error("The browser reference tools cannot route questions. Reload the page.");
     const question = message.trim();
     const planned = tools.plan(question);
@@ -723,7 +729,7 @@
     return { answer, notes: planned.notes, transcript, completion_verified: false, execution: "browser-local" };
   }
 
-  async function chat({ message, history = [], model_config, signal, onProgress, onResult, compute, structures } = {}) {
+  async function chat({ message, history = [], model_config, signal, onProgress, onResult, compute, structures, frameworks } = {}) {
     let config;
     let transcript = { question: "", provider: "", runs_remotely: true, execution: "browser", limits: { ...LIMITS }, tools_offered: [], turns: [], tool_calls_made: 0, stopped_because: "The agent did not complete.", answer: "", caveat: CHAT_CAVEAT, provider_adaptations: [] };
     // A request this provider refused and then accepted is said out loud, with
@@ -754,7 +760,7 @@
       timer = setTimeout(() => controller.abort(new Error("The agent’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
       progress("Reading the published reference bundle…");
       await prepare({ signal: controller.signal });
-      const tools = referenceMetadata(referenceBundle, compute, structures).tools;
+      const tools = referenceMetadata(referenceBundle, compute, structures, frameworks).tools;
       transcript.tools_offered = tools.toolNames();
       const system = tools.systemPrompt + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas());
       const messages = [{ role: "user", content: question }];

@@ -192,7 +192,42 @@ What happens, and what is promised:
   still picture and resumes on a click.
 
 What it is not: the view draws deposited coordinates. It does not predict or
-dock. It fetches nothing from the AlphaFold DB, and it draws no hydrogens.
+dock. It does not fetch an AlphaFold model (`alphafold_model` does that, and
+labels it a prediction), and it draws no hydrogens.
+
+## Reach the public resources
+
+The stored reference set is small and audited. Designing an enzyme needs more
+than it holds, so the page also offers the model seven tools that read the
+field's own frameworks live, from your browser, with no backend and no account:
+
+| Tool | Resource | For |
+| --- | --- | --- |
+| `uniprot_search` | UniProtKB | finding scaffolds by EC number, activity, family or organism |
+| `uniprot_entry` | UniProtKB | one entry: sequence, EC, catalytic activity, cofactors, curated sites with their evidence codes |
+| `interpro_domains` | InterPro | the domain and family architecture |
+| `pdbe_structures` | PDBe SIFTS | which PDB entries exist and what each one covers |
+| `alphafold_model` | AlphaFold DB | the predicted model and its per-residue confidence |
+| `rhea_reaction` | Rhea | the balanced equation and its participants |
+| `conservation_profile` | UniProtKB + your CPU | which positions never change across homologs you name |
+
+A model picks among them itself — “Find reviewed enzymes with EC 1.1.1.184”,
+“Does P16152 have an experimental structure? Show me the best one in 3D”,
+“Which parts of its AlphaFold model are too uncertain to design into?” — and
+each result is drawn in the conversation as it returns: a domain track, a
+coverage track, a confidence line with the published bands named, a conservation
+line, a candidate table, the equation. **Run in browser** matches an accession
+or an EC number in the question to the tool that reads it.
+
+Every record carries a claim kind, and the model is told what each one licenses:
+a Rhea reaction says nothing about any protein; a UniProt annotation is only as
+strong as its evidence code; an AlphaFold model is a prediction at any pLDDT.
+Nothing here scores or ranks a design, and a resource that cannot be reached
+produces a refusal naming it, never a record. The downloads switch in the
+**Structures** panel governs these requests too.
+
+Full detail — every field, every limit, the citation format and what the charts
+promise — is in [`docs/FRAMEWORK_TOOLS.md`](FRAMEWORK_TOOLS.md).
 
 ## When a provider refuses the request and says why
 

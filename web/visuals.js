@@ -60,6 +60,13 @@
     const win = doc.defaultView || scope;
     const storage = options.storage || {get: () => null, set: () => {}};
     let downloads = storage.get(DOWNLOADS_KEY) !== 'off';
+    // Records read from the public resources are drawn by their own module.
+    // Without it the records still reach the model; only the pictures are gone.
+    const framework = (() => {
+      const maker = options.frameworkUI || (scope.EAgentFrameworkUI || null);
+      if (!maker || typeof maker.create !== 'function') return null;
+      try { return maker.create({document: doc}); } catch (_) { return null; }
+    })();
     const loader = options.loader || T.createLoader({pins: options.pins, allowDownloads: () => downloads});
     const liveViews = new Set();
     const cards = new Set();
@@ -756,6 +763,7 @@
           else if (result.tool === 'list_structure_entries' && result.ok && plainObject(result.value) && Array.isArray(result.value.entries)) addList(result.value.entries);
           else if (result.tool === 'align_sequences' && result.ok && plainObject(result.value)) { const node = alignmentCard(result.value); if (node) { ensure(); box.append(node); } }
           else if (result.tool === 'wilson_interval' && result.ok && plainObject(result.value)) { const node = intervalCard(result.value); if (node) { ensure(); box.append(node); } }
+          else if (framework) { const node = framework.card(result); if (node) { ensure(); box.append(node); } }
         } catch (error) {
           ensure();
           box.append(make('p', 'run-notice', `A result could not be drawn: ${error.message}`));

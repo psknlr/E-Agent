@@ -9,7 +9,7 @@
   // Citations to these artifacts are checked against results computed in this
   // browser during the current run, not against the published bundle. A page
   // registers a row only after computing it; the model can only name one.
-  const COMPUTED_ARTIFACTS = Object.freeze(['browser_calculation', 'engine_compute', 'browser_structure']);
+  const COMPUTED_ARTIFACTS = Object.freeze(['browser_calculation', 'engine_compute', 'browser_structure', 'framework_record']);
   const MAX_COMPUTED_ROWS = 500, MAX_COMPUTED_FIELDS = 2000;
   const calculateSchema = {
     name: 'calculate', description: 'Compute a finite arithmetic expression locally; no code execution or network.',

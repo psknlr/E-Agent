@@ -16,8 +16,10 @@ const reply = (turn, { anthropic = false, finish = "stop", thinking = "" } = {})
 function harness(provider, { reference = bundle, timers, changeTools } = {}) {
   const calls = [];
   const scheduled = [];
+  const armed = new Set();
   const context = vm.createContext({ window: {}, URL, TextEncoder, TextDecoder, AbortController, Response, Headers, Uint8Array, performance, crypto: webcrypto, console,
-    setTimeout: (callback, delay) => { scheduled.push(delay); return setTimeout(callback, timers ? timers(delay) : delay); }, clearTimeout,
+    setTimeout: (callback, delay) => { scheduled.push(delay); const handle = setTimeout(() => { armed.delete(handle); callback(); }, timers ? timers(delay) : delay); armed.add(handle); return handle; },
+    clearTimeout: (handle) => { armed.delete(handle); clearTimeout(handle); },
     fetch: async (url, options) => { calls.push({ url, options }); return url === "./reference-data.json" ? new Response(JSON.stringify(reference), { headers: { "Content-Type": "application/json" } }) : provider(url, options); },
   });
   context.window = context;
@@ -28,7 +30,7 @@ function harness(provider, { reference = bundle, timers, changeTools } = {}) {
     context.window.EAgentBrowserTools = { create: (data) => changeTools(original.create(data)) };
   }
   vm.runInContext(fs.readFileSync(path.join(project, "web/browser-agent.js"), "utf8"), context);
-  return { runtime: context.window.EAgentBrowserRuntime, calls, scheduled, context };
+  return { runtime: context.window.EAgentBrowserRuntime, calls, scheduled, context, armed: () => armed.size };
 }
 
 test("prepare loads only the public same-origin reference bundle and validates its schema", async () => {
@@ -659,8 +661,11 @@ test("CORS, redirects and oversized API responses produce actionable failures, n
   for (const [name, provider, expected] of [
     ["CORS", () => { throw new TypeError("Network fetch failed"); }, /CORS.*CORS-enabled API URL.*Backend mode/],
     ["redirect", () => new Response(null, { status: 302 }), /redirected/],
-    ["size cap", () => new Response("unused", { headers: { "Content-Length": "2097153" } }), /size limit/],
-    ["stream size cap", () => new Response("x".repeat(2097153)), /size limit/],
+    // Every request is streamed, and a streamed reply is many small events
+    // around a long stretch of thinking, so it has the room the Python backend
+    // gives one (16 MiB). One byte past that is refused, declared or not.
+    ["size cap", () => new Response("unused", { headers: { "Content-Length": "16777217" } }), /size limit/],
+    ["stream size cap", () => new Response("x".repeat(16777217)), /size limit/],
   ]) {
     await parent.test(name, async () => {
       const { runtime, calls } = harness(provider);
@@ -1083,4 +1088,350 @@ test("an open answer is marked inside the conversation a later evidence request 
   const sentQuestion = body.messages[body.messages.length - 1].content;
   assert.ok(sentQuestion.includes(mark.trim()), "the marked message went to the model still marked");
   assert.match(sentQuestion, /nothing in it may be cited or treated as established/, "and the model is told what the mark means");
+});
+
+// ---- reading a reply exactly as it was written, and saying what it held -------
+// A reply with no answer text is not one failure. A model that wrote nothing, a
+// model that wrote only its reasoning, a connection closed on a long answer, a
+// safety filter and a tool call nobody read all arrive as "holds no final
+// message content", and which one it was decides what to do next. These pin
+// that each is told apart, from the shapes MiniMax documents for M4
+// (platform.minimax.io/docs/api-reference/text-openai-api): reasoning on
+// reasoning_content beside the answer on content, the last piece of the answer
+// in the same chunk as finish_reason, and a model that "may call a tool
+// directly" -- finish_reason tool_calls with an empty content.
+const M4 = { id: "066a34c738d29f6687fbf54ab6c98c34", created: 1780154823, model: "MiniMax-M4", object: "chat.completion.chunk", usage: null, input_sensitive: false, output_sensitive: false, input_sensitive_type: 0, output_sensitive_type: 0, output_sensitive_int: 0 };
+const m4 = (fields, finish) => ({ ...M4, choices: [{ index: 0, ...(finish ? { finish_reason: finish } : {}), delta: { ...fields, role: "assistant", name: "MiniMax AI", audio_content: "" } }] });
+const m4wire = (events, { done = true, trailing = "\n\n" } = {}) => new Response(events.map((event) => "data: " + JSON.stringify(event)).join("\n\n") + trailing + (done ? "data: [DONE]\n\n" : ""), { headers: { "Content-Type": "text/event-stream" } });
+const slices = (text, size) => { const out = []; for (let at = 0; at < text.length; at += size) out.push(text.slice(at, at + size)); return out; };
+const READY = JSON.stringify({ reasoning: "Ready to inspect the reference evidence." });
+const m4call = (name = "reference_summary", args = "{}") => [
+  m4({ reasoning_content: "The user wants the summary." }),
+  m4({ content: "", tool_calls: [{ index: 0, id: "call_function_a1_1", type: "function", function: { name, arguments: "" } }] }),
+  m4({ tool_calls: [{ index: 0, function: { arguments: args.slice(0, args.length >> 1) } }] }),
+  m4({ tool_calls: [{ index: 0, function: { arguments: args.slice(args.length >> 1) } }] }, "tool_calls"),
+];
+const m4config = (changes = {}) => config({ provider: "minimax_cn", model: "MiniMax-M4", ...changes });
+const ask = (runtime, changes = {}) => runtime.chat({ message: "Summarise the reference set.", model_config: m4config(changes) });
+const failureOf = async (provider, changes) => {
+  const { runtime } = harness(provider);
+  const error = await ask(runtime, changes).then(() => { throw new Error("The reply should have been refused."); }, (caught) => caught);
+  return { error, turn: error.data.transcript.turns[0] };
+};
+
+test("MiniMax M4's documented stream is read as it is written", async () => {
+  const parts = slices(READY, 9);
+  const { runtime } = harness(() => m4wire([
+    m4({ reasoning_content: "The user" }),
+    // the first answer words share a delta with the last of the reasoning
+    m4({ content: parts[0], reasoning_content: " is asking." }),
+    ...parts.slice(1, -1).map((part) => m4({ content: part })),
+    // and the last piece of the answer shares a chunk with finish_reason
+    m4({ content: parts[parts.length - 1] }, "stop"),
+    { ...M4, choices: [], usage: { total_tokens: 5, prompt_tokens: 3, completion_tokens: 2 } },
+  ]));
+  const result = await ask(runtime);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  const reply = result.transcript.turns[0].provider_reply;
+  assert.equal(reply.streamed, true);
+  assert.equal(reply.finish_reason, "stop");
+  assert.equal(reply.answer_chars, READY.length);
+  assert.equal(reply.thinking_chars, "The user is asking.".length, "reasoning is counted and never joins the answer");
+  assert.equal(reply.end_marker, true);
+  assert.equal(reply.http_status, 200);
+  assert.equal(reply.content_type, "text/event-stream");
+});
+
+test("the last event of a stream needs no trailing newline", async () => {
+  const { runtime } = harness(() => m4wire([m4({ content: READY }, "stop")], { done: false, trailing: "" }));
+  assert.equal((await ask(runtime)).answer, "Ready to inspect the reference evidence.");
+});
+
+test("a closing whole message is never added on top of the deltas it repeats, and is the reply when there are none", async () => {
+  const closing = { ...M4, object: "chat.completion", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: READY } }] };
+  let { runtime } = harness(() => m4wire([m4({ content: READY.slice(0, 20) }), m4({ content: READY.slice(20) }), closing]));
+  assert.equal((await ask(runtime)).answer, "Ready to inspect the reference evidence.", "the deltas were the reply, not the deltas and the summary");
+  ({ runtime } = harness(() => m4wire([closing])));
+  assert.equal((await ask(runtime)).answer, "Ready to inspect the reference evidence.");
+});
+
+test("content that arrives as parts is read, and a part typed as thinking is not the answer", async () => {
+  const { runtime } = harness(() => m4wire([m4({ content: [{ type: "thinking", thinking: "weighing" }, { type: "text", text: READY }] }, "stop")]));
+  const result = await ask(runtime);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(result.transcript.turns[0].provider_reply.thinking_chars, "weighing".length);
+});
+
+test("a tool the model calls through the provider's own channel is the agent's own tool call", async () => {
+  // The agent's tools are described in the system prompt as name, description
+  // and parameters, which is how a function definition looks. M4 may answer in
+  // kind: finish_reason tool_calls, no text. That is the model's own choice of
+  // tool and arguments, so it runs through the same registry as any other.
+  let turn = 0;
+  const { runtime, calls } = harness(() => (turn++ === 0 ? m4wire(m4call()) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(result.transcript.tool_calls_made, 1);
+  const [first, second] = result.transcript.turns;
+  assert.deepEqual(plain(first.requested), ["reference_summary"]);
+  assert.equal(first.results[0].ok, true, "the registry ran it: " + JSON.stringify(first.results[0]).slice(0, 200));
+  assert.equal(first.provider_reply.read_as_tool_calls, 1);
+  assert.equal(first.provider_reply.finish_reason, "tool_calls");
+  assert.equal(second.provider_reply.read_as_tool_calls, undefined);
+  assert.match(result.transcript.caveat, /called a tool through the provider’s own tool-call channel/, "and the run says so");
+  assert.match(result.transcript.caveat, /same read-only registry, with the same argument checks/);
+  // What the model sees next is the agent's own format, not a native message.
+  const second_request = JSON.parse(sent(calls)[1].messages.at(-2).content);
+  assert.deepEqual(plain(second_request.tool_calls), [{ interface: "reference_summary", arguments: {}, rationale: "" }]);
+});
+
+test("MiniMax's documented non-streamed Tool Use reply is read the same way", async () => {
+  const documented = { ...M4, object: "chat.completion", choices: [{ finish_reason: "tool_calls", index: 0, message: {
+    content: "", reasoning_content: "The user is asking for the summary.", role: "assistant", name: "MiniMax AI", audio_content: "",
+    tool_calls: [{ id: "call_function_a1nrtksph4pi_1", type: "function", function: { name: "reference_summary", arguments: "{}" }, index: 0 }] } }] };
+  let turn = 0;
+  const { runtime } = harness(() => (turn++ === 0 ? json(documented, 200) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.transcript.turns[0].provider_reply.streamed, false);
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, 1);
+  assert.equal(result.transcript.tool_calls_made, 1);
+});
+
+test("an Anthropic tool_use block with no text is read as the agent's tool call", async () => {
+  const events = [
+    { type: "message_start", message: { content: [] } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_01", name: "reference_summary", input: {} } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{" } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "}" } },
+    { type: "message_delta", delta: { stop_reason: "tool_use" } },
+    { type: "message_stop" },
+  ];
+  let turn = 0;
+  const { runtime } = harness(() => (turn++ === 0 ? sse(events) : sse(messageChunks(READY))));
+  const result = await runtime.chat({ message: "Summarise the reference set.", model_config: config({ provider: "anthropic", protocol: "anthropic_messages", api_url: "https://api.anthropic.com/v1/messages" }) });
+  assert.equal(result.transcript.tool_calls_made, 1);
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, 1);
+});
+
+test("a native call to a tool that does not exist is refused by the registry, and one with unreadable arguments stops the run by name", async () => {
+  let turn = 0;
+  const { runtime } = harness(() => (turn++ === 0 ? m4wire(m4call("not_a_tool")) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.transcript.turns[0].results[0].ok, false, "the model's own invention is not run");
+  for (const bad of ['{"enzyme_id": ', "[1, 2]", '"text"']) {
+    const { error, turn: failed } = await failureOf(() => m4wire(m4call("kinetic_record", bad)));
+    assert.match(error.message, /called “kinetic_record” through the provider’s own channel and wrote no answer, but its arguments are not a JSON object, so nothing was run/, bad);
+    assert.equal(failed.provider_reply.tool_calls, 1);
+  }
+  const { error } = await failureOf(() => m4wire([m4({ tool_calls: [{ index: 0, function: { arguments: "{}" } }] }, "tool_calls")]));
+  assert.match(error.message, /without naming it/);
+});
+
+test("text beside a native call is the reply, and the call is not added to it", async () => {
+  const { runtime } = harness(() => m4wire([m4({ content: READY }), ...m4call().slice(1)]));
+  const result = await ask(runtime);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(result.transcript.tool_calls_made, 0);
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, undefined);
+});
+
+test("open mode runs no tool: a native call there is refused in words, and the reply is still described", async () => {
+  const { runtime, calls } = harness(() => m4wire(m4call()));
+  const error = await runtime.openChat({ message: "Where would you start?", model_config: m4config() }).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.match(error.message, /called a tool through the provider’s own channel, and this request offered none/);
+  assert.equal(error.data.transcript.tool_calls_made, 0);
+  assert.equal(calls.length, 1, "no second request, and nothing was run");
+  assert.equal(error.data.transcript.provider_reply.tool_calls, 1);
+  assert.equal(error.data.transcript.turns.length, 0);
+});
+
+test("an empty reply says which of its kinds it was, and the transcript keeps what it carried", async (parent) => {
+  const reasoning = [m4({ reasoning_content: "I am thinking about " }), m4({ reasoning_content: "the answer." })];
+  for (const [name, make, expected, check] of [
+    ["finished with only its reasoning", () => m4wire([reasoning[0], { ...reasoning[1], choices: [{ ...reasoning[1].choices[0], finish_reason: "stop" }] }]),
+      /holds no final message content: the model finished \(finish reason stop\) without writing an answer\. It sent 31 characters of reasoning in [\d.]+ s, and reasoning is never used as the answer/,
+      (reply) => { assert.equal(reply.thinking_chars, 31); assert.equal(reply.answer_chars, 0); assert.equal(reply.end_marker, true); }],
+    ["closed on a long reply", () => m4wire(reasoning, { done: false }),
+      /the stream ended before the model finished\. It sent 31 characters of reasoning and no answer in [\d.]+ s, with no finish reason and no end-of-stream marker, so a gateway, a proxy or the provider closed the connection/,
+      (reply) => { assert.equal(reply.end_marker, false); assert.equal(reply.finish_reason, ""); }],
+    ["a think block that never closes", () => m4wire([m4({ content: "<think>weighing the scaffolds, and then" }, "stop")]),
+      /opened a <think> block and never closed it, so everything the model wrote is reasoning/, () => {}],
+    ["stopped by the content filter", () => m4wire([m4({}, "content_filter")]), /stopped the reply with its content filter/, () => {}],
+    ["a stream that carries only its terminator", () => m4wire([]), /holds no final message content: the stream carried 0 events and no text|holds no final message content\./, () => {}],
+    ["an empty body", () => new Response("", { headers: { "Content-Type": "text/event-stream" } }), /The provider sent an empty reply: HTTP 200 with no body/, () => {}],
+    ["a JSON body that is all reasoning", () => json({ choices: [{ finish_reason: "stop", message: { content: "", reasoning_content: "all of it was reasoning" } }] }, 200),
+      /without writing an answer\. It sent 23 characters of reasoning/, (reply) => { assert.equal(reply.streamed, false); }],
+  ]) {
+    await parent.test(name, async () => {
+      const { error, turn } = await failureOf(make);
+      assert.match(error.message, expected);
+      assert.equal(turn.provider_error, error.message);
+      assert.ok(turn.provider_reply, "the turn records what the reply carried");
+      assert.equal(turn.provider_reply.http_status, 200);
+      assert.equal(error.data.transcript.stopped_because, "The provider call failed: " + error.message);
+      check(turn.provider_reply);
+    });
+  }
+});
+
+test("a failed reply keeps a bounded stretch of what arrived at each end, and never the key", async () => {
+  const events = Array.from({ length: 200 }, (_, n) => m4({ reasoning_content: "step " + n + " " + key + " " }));
+  const { error, turn } = await failureOf(() => m4wire(events, { done: false }));
+  const excerpt = turn.provider_reply.excerpt;
+  assert.ok(excerpt.head.length <= 400 && excerpt.tail.length <= 400, "bounded");
+  assert.match(excerpt.head, /"model":"MiniMax-M4"/, "it is the provider's own text");
+  assert.ok(!JSON.stringify(error.data).includes(key), "the credential is redacted everywhere in the failure");
+  assert.match(JSON.stringify(turn.provider_reply), /credential redacted/);
+});
+
+test("a reply that is not the agent's JSON keeps the head of what the model wrote", async () => {
+  const prose = "Sure! Here is a plain-language answer instead of the JSON the protocol asks for. ".repeat(20);
+  const { error, turn } = await failureOf(() => m4wire([m4({ content: prose }, "stop")]));
+  assert.match(error.message, /malformed JSON in the agent protocol/);
+  assert.equal(turn.provider_reply.answer_head.length, 400);
+  assert.ok(prose.startsWith(turn.provider_reply.answer_head));
+  assert.equal(turn.provider_reply.answer_chars, prose.length);
+});
+
+test("a request ended for silence says what had arrived before it went quiet", async () => {
+  const { runtime } = harness(() => new Response(new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      controller.enqueue(encoder.encode("data: " + JSON.stringify(m4({ reasoning_content: "x".repeat(1500) })) + "\n\n"));
+      controller.enqueue(encoder.encode("data: " + JSON.stringify(m4({ reasoning_content: "y".repeat(500) })) + "\n\n"));
+    },
+  }), { headers: { "Content-Type": "text/event-stream" } }), { timers: (delay) => (delay === 120000 ? 20 : delay) });
+  const error = await ask(runtime).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.match(error.message, /stopped sending data for 120 s/);
+  assert.match(error.message, /Before that it had sent 2 events: 2,000 characters of reasoning and 0 of the answer\./);
+  assert.equal(error.data.transcript.turns[0].provider_reply.thinking_chars, 2000);
+  const { runtime: quiet } = harness(() => new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } }), { timers: (delay) => (delay === 120000 ? 20 : delay) });
+  const none = await ask(quiet).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.match(none.message, /Nothing at all had arrived before that\./, "silence from the first byte is a different thing, and says so");
+});
+
+test("a streamed reply may be far larger than one JSON body, because thinking crosses the wire too", async () => {
+  // Some 4 MiB of reasoning events, past the 2 MiB a single JSON reply gets,
+  // then a short answer. M4 thinks at maximum effort unless told otherwise.
+  const thinking = m4({ reasoning_content: "z".repeat(1000) });
+  const line = "data: " + JSON.stringify(thinking) + "\n\n";
+  const body = line.repeat(3200) + "data: " + JSON.stringify(m4({ content: READY }, "stop")) + "\n\ndata: [DONE]\n\n";
+  assert.ok(body.length > 2097152 * 1.5);
+  const { runtime } = harness(() => new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
+  const result = await ask(runtime);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(result.transcript.turns[0].provider_reply.thinking_chars, 3200 * 1000);
+});
+
+test("a body that is not a stream keeps the old, smaller ceiling", async () => {
+  // The service refuses `stream`, so the request is sent again unstreamed and
+  // its single JSON reply is held to the size a JSON reply gets.
+  let sentStreamed = 0;
+  const { runtime } = harness((url, options) => {
+    const request = JSON.parse(options.body);
+    if (request.stream) { sentStreamed += 1; return json({ error: { message: "Unsupported parameter: stream" } }, 400); }
+    return new Response("x".repeat(2097153));
+  });
+  await assert.rejects(ask(runtime), /size limit/);
+  assert.equal(sentStreamed, 1);
+});
+
+// ---- a connection that goes away while the reply is arriving ----------------
+// A reasoning model's reply is minutes of bytes, so something between the page
+// and the provider -- a gateway, a proxy, a change of network -- ends some of
+// them. The browser reports that as one bare word ("network error", "Load
+// failed") whatever had been read, and a body that ends inside a multi-byte
+// character as a decoder error. Both say nothing about the reply.
+// One piece per read, as a network delivers them: a stream that is errored
+// with pieces still queued throws those away, which is not what a lost
+// connection does -- everything that had already arrived was already read.
+const wireOf = (pieces, then) => {
+  const encoder = new TextEncoder();
+  let sent = 0;
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (sent < pieces.length) { const piece = pieces[sent++]; controller.enqueue(typeof piece === "string" ? encoder.encode(piece) : piece); return; }
+      then(controller);
+    },
+  }), { headers: { "Content-Type": "text/event-stream" } });
+};
+const eventLine = (event) => "data: " + JSON.stringify(event) + "\n\n";
+
+test("a connection lost mid-reply says so, and says what had arrived", async () => {
+  const { runtime } = harness(() => wireOf([eventLine(m4({ reasoning_content: "x".repeat(1500) })), eventLine(m4({ reasoning_content: "y".repeat(500) }))],
+    (controller) => controller.error(new TypeError("network error"))));
+  const error = await ask(runtime).then(() => { throw new Error("a lost connection is not an answer"); }, (caught) => caught);
+  assert.match(error.message, /^The connection to the model API was lost while its reply was still arriving \(the browser reported “network error”\)/);
+  assert.match(error.message, /the reply is incomplete and was discarded/);
+  assert.match(error.message, /Before that it had sent 2 events: 2,000 characters of reasoning and 0 of the answer\./);
+  assert.equal(error.data.transcript.stopped_because, "The provider call failed: " + error.message);
+  const reply = error.data.transcript.turns[0].provider_reply;
+  assert.equal(reply.streamed, true);
+  assert.equal(reply.thinking_chars, 2000);
+  assert.equal(reply.end_marker, false);
+  assert.equal(reply.finish_reason, "");
+  // Safari and Firefox word it differently; whatever the browser said is quoted, bounded.
+  const { runtime: safari } = harness(() => wireOf([], (controller) => controller.error(new TypeError("Load failed " + "z".repeat(500)))));
+  const none = await ask(safari).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.match(none.message, /the browser reported “Load failed z+”\)/);
+  assert.ok(none.message.length < 700, "the browser's own wording is bounded");
+  assert.match(none.message, /Nothing at all had arrived before that\./);
+});
+
+test("Cancel still reports as itself, leaves no timer running and no progress after it", async () => {
+  // Cancel lands while the first piece of the reply is being handed over, which
+  // is the order a real network produces: the piece is delivered after the
+  // request has already been abandoned.
+  const controller = new AbortController();
+  const progress = [];
+  const { runtime, armed } = harness((url, options) => wireOf([eventLine(m4({ reasoning_content: "thinking" }))], (stream) => {
+    options.signal.addEventListener("abort", () => stream.error(new DOMException("Aborted", "AbortError")), { once: true });
+    queueMicrotask(() => controller.abort());
+  }));
+  const cancelled = await runtime.chat({ message: "Summarise the reference set.", model_config: m4config(), signal: controller.signal, onProgress: (text) => progress.push(text) }).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.match(cancelled.message, /Request cancelled/);
+  assert.doesNotMatch(cancelled.message, /connection to the model API was lost/);
+  const shown = progress.length;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(armed(), 0, "no silence timer is left armed by a request that was cancelled");
+  assert.equal(progress.length, shown, "nothing is reported as arriving after the cancel");
+});
+
+test("the silence timer still reports as itself, not as a lost connection", async () => {
+  const { runtime: quiet } = harness((url, options) => wireOf([eventLine(m4({ reasoning_content: "thinking" }))], (stream) => {
+    options.signal.addEventListener("abort", () => stream.error(new DOMException("Aborted", "AbortError")), { once: true });
+  }), { timers: (delay) => (delay === 120000 ? 20 : delay) });
+  const silent = await ask(quiet).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.match(silent.message, /stopped sending data for 120 s/);
+  assert.doesNotMatch(silent.message, /connection to the model API was lost/);
+});
+
+test("a body that ends inside a multi-byte character is a stream that was cut", async () => {
+  // MiniMax's Chinese endpoint writes Chinese reasoning, three bytes a character,
+  // and a body that stops in the middle of one is not a body that can be decoded
+  // strictly -- but every complete event before it was read, and it is the
+  // missing end of the reply that matters.
+  const whole = new TextEncoder().encode(eventLine(m4({ reasoning_content: "思考".repeat(20) })));
+  const cutAt = Buffer.from(whole).lastIndexOf(Buffer.from("考")) + 1;
+  const { error, turn } = await failureOf(() => wireOf([eventLine(m4({ reasoning_content: "先想一想。" })), whole.subarray(0, cutAt)], (controller) => controller.close()));
+  assert.match(error.message, /^The provider reply holds no final message content: the stream ended before the model finished\./);
+  assert.match(error.message, /It sent 5 characters of reasoning and no answer/);
+  assert.match(error.message, /1 of its events could not be read as JSON/);
+  assert.equal(turn.provider_reply.unreadable_events, 1);
+  assert.equal(turn.provider_reply.thinking_chars, 5);
+  assert.doesNotMatch(error.message, /TextDecoder|encoded data/);
+});
+
+test("a body that is not a stream is still read strictly as UTF-8", async () => {
+  // The service refuses `stream`, and the single JSON reply it then sends holds
+  // bytes that are not text: that is refused, not repaired with replacement
+  // characters inside what may be an answer.
+  const { runtime } = harness((url, options) => {
+    if (JSON.parse(options.body).stream) return json({ error: { message: "Unsupported parameter: stream" } }, 400);
+    return new Response(new Uint8Array([...Buffer.from('{"choices":[{"message":{"content":"'), 0xe6, 0x80, ...Buffer.from('"}}]}')]), { headers: { "Content-Type": "application/json" } });
+  });
+  await assert.rejects(ask(runtime));
 });

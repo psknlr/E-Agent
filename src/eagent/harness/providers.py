@@ -61,9 +61,11 @@ RULES THAT DO NOT CHANGE PER PROVIDER
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -71,7 +73,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .llm import (MAX_ADAPTED_ATTEMPTS, PROVIDER_SILENCE_SECONDS,
                   AnthropicMessagesClient, LLMClient, LLMError, adapt_request,
-                  new_memo, read_reply, replay_adaptations)
+                  excerpt_of, interrupted, new_memo, openai_message_text,
+                  read_reply, reply_facts, replay_adaptations)
 
 __all__ = [
     "ProviderSpec",
@@ -320,6 +323,9 @@ class OpenAIChatClient(LLMClient):
     def complete(self, system: str, messages: list[dict[str, str]],
                  tools: list[dict[str, Any]] | None = None,
                  temperature: float = 0.0, seed: int | None = None) -> str:
+        # What the previous call's reply carried is not this call's: a call that
+        # fails before any reply arrives must not be recorded with it.
+        self.last_reply = None
         key = (os.environ.get(self.api_key_env) or "").strip()
         if not key:
             raise ProviderNotConfiguredError(self.provider, self.api_key_env)
@@ -356,6 +362,8 @@ class OpenAIChatClient(LLMClient):
         self.adaptations: list[str] = []
         self._learned = getattr(self, "_learned", None) or new_memo()
         replay_adaptations(body, self._learned)
+        started = time.monotonic()
+        raw = b""
         for attempt in range(1, MAX_ADAPTED_ATTEMPTS + 1):
             request = urllib.request.Request(
                 self.endpoint, data=json.dumps(body).encode("utf-8"), method="POST",
@@ -363,7 +371,8 @@ class OpenAIChatClient(LLMClient):
                          "content-type": "application/json"})
             try:
                 with self._opener(request, timeout=self.timeout_s) as response:
-                    payload = read_reply(response.read(), "openai_chat")
+                    raw = response.read()
+                    payload = read_reply(raw, "openai_chat")
                 break
             except urllib.error.HTTPError as exc:
                 detail = ""
@@ -380,6 +389,9 @@ class OpenAIChatClient(LLMClient):
                         f"HTTP {exc.code} from {self.provider}: "
                         f"{redact(detail or str(exc.reason))}{asked}") from exc
                 self.adaptations.append(change)
+            except http.client.HTTPException as exc:
+                raise interrupted(f"the {self.provider} call failed", exc, "openai_chat",
+                                  redact, started=started) from exc
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 raise LLMError(f"the {self.provider} call failed: {redact(str(exc))}") from exc
 
@@ -402,20 +414,21 @@ class OpenAIChatClient(LLMClient):
                    "this client sent no limit, so the ceiling is the model's "
                    "own and a shorter answer must be asked for instead"))
         message = (choices[0] or {}).get("message") or {}
-        text = message.get("content")
-        if isinstance(text, list):          # some services return content parts
-            text = "".join(part.get("text", "") for part in text
-                           if isinstance(part, Mapping))
-        if not isinstance(text, str) or not text.strip():
-            raise LLMError(f"the {self.provider} reply holds no message content")
-        if self.provider in MINIMAX_PROVIDERS:
-            # A legacy/regional endpoint may still embed thinking despite the
-            # split request. Only final content belongs in the JSON protocol.
-            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-            if "<think>" in text or not text:
-                raise LLMError(
-                    f"the {self.provider} reply holds no final message content")
-        return text
+        # What the reply carried, in counts, kept for the run's transcript; and,
+        # for a reply that cannot be used, beside a bounded excerpt of it.
+        facts = {**reply_facts(payload, "openai_chat"),
+                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
+        self.last_reply = facts
+        try:
+            return openai_message_text(
+                message, facts, head=f"the {self.provider} reply holds no message content",
+                final_head=f"the {self.provider} reply holds no final message content",
+                minimax=self.provider in MINIMAX_PROVIDERS)
+        except LLMError as exc:
+            exc.reply = {**facts, **({"excerpt": excerpt_of(
+                raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw),
+                redact)} if raw else {})}
+            raise
 
 
 def build_client(provider: str, model: str, **kwargs: Any) -> LLMClient:

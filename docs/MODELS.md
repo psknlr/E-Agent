@@ -156,6 +156,61 @@ a bound on a runaway loop rather than on a model that takes its time. The
 browser port uses the same two numbers for the same reasons
 ([`WEB_CHAT.md`](WEB_CHAT.md#how-long-a-request-may-take)).
 
+### When a reply holds no answer
+
+A reply can finish without a character of answer: the model spent its turn on
+reasoning, the connection was closed part-way through a long stream, or the
+model called a tool through the provider's own channel instead of writing the
+agent's JSON. All three used to surface as the same sentence, *the reply holds
+no final message content*. The clients now read what arrived and say which it
+was; the browser port does the same
+([`WEB_CHAT.md`](WEB_CHAT.md#when-a-reply-holds-no-answer)).
+
+- **What is counted.** `accumulate_stream` returns the rebuilt response with an
+  `eagent_reply` entry: events read, characters of answer and of reasoning
+  (counted apart), the finish reason, whether an end marker (`[DONE]`,
+  `message_stop`) arrived, native tool calls, and events that were not JSON.
+  Every client keeps the latest as `last_reply`; `LLMError.reply` carries it on
+  a failure together with a bounded, key-redacted excerpt of what arrived; the
+  tool loop writes it into the transcript as `provider_reply` on each turn,
+  failed or not.
+- **What it says.** A stream with no finish reason and no end marker was closed
+  on the model (*the stream ended before the model finished*, with how much had
+  arrived and for how long); a finish with reasoning and no answer reports the
+  reasoning it spent; an unclosed `<think>` block, a `content_filter` finish and
+  a stream holding only its terminator each have their own sentence. The
+  historic phrases (*the provider reply holds no message content*, *… no final
+  message content*) still begin every one of them.
+- **Reasoning is never the answer**, and an empty reply is **not retried
+  silently**: the contract is unchanged, and a second long request is the
+  caller's decision.
+- **A native tool call is the agent's own call, when there is no answer.** The
+  system prompt lists the tools as `name`, `description` and `parameters`,
+  which is how a function definition looks, so a model trained to call
+  functions may answer with `tool_calls` (OpenAI wire format, streamed by index
+  or whole) or a `tool_use` block (Anthropic) and an empty `content`. That call
+  becomes the agent's `{"tool_calls": [...]}` turn and runs through the same
+  registry and argument checks, and the transcript says it arrived that way.
+  Text beside the call wins, an unknown tool is refused by the registry,
+  arguments that are not a JSON object or a call with no name stop the run and
+  name the tool, and an empty argument string is *no arguments* — nothing is
+  filled in.
+- **Other fixes in the same reader.** Content given as an array of typed parts
+  is joined (thinking parts are reasoning); a closing whole-message event that
+  repeats the deltas is not counted twice; and the stream is split at CRLF, CR
+  and LF only — `str.splitlines()` also broke a line at U+2028, U+2029, NEL, FF
+  and FS, which may appear inside a JSON string and turned a valid event into
+  two unreadable halves.
+- **A body that fails part-way is an `LLMError`, not a raw exception.**
+  `http.client` raises `IncompleteRead` — which is not an `OSError` — when a
+  chunked or sized body ends early, and it used to escape all three clients. It
+  is now reported as *the connection closed while the reply was still arriving*,
+  with the events and characters that had arrived (the exception keeps the bytes
+  it read) and an excerpt on `LLMError.reply`; any other malformed HTTP exchange
+  is named. A stream cut inside a multi-byte character is read as the stream
+  that was cut rather than failing UTF-8 decoding, while a body that is not a
+  stream is still read strictly.
+
 ## Web chat
 
 [The GitHub Pages interface](https://psknlr.github.io/E-Agent/) connects to
@@ -216,6 +271,22 @@ socket 一直有数据，超时限制的才是**真正的卡死**，而不是正
 所以下游的检查（MiniMax 的 `base_resp`、`length` 截断、Anthropic 的 `max_tokens`、`<think>` 剥离）一行都不用改；
 思考内容（`reasoning_content` / `thinking_delta`）读取后丢弃，绝不混进答案。工具循环整轮上限
 `LoopLimits.max_wall_seconds` 为 900 秒，限制的是失控的循环，而不是慢的模型。浏览器端用的是同样的两个数字。
+
+**回复里没有答案时**：一次回复可能一个字的答案都没有——模型把整轮都用在推理上，长流式回复被网关或代理中途切断，
+或者模型没有写智能体要的 JSON，而是走提供方自带的工具调用通道。这三种情况过去都只显示同一句
+“回复里没有最终消息内容”。现在客户端会读出实际收到了什么，并说明是哪一种：`accumulate_stream` 返回的响应里带
+`eagent_reply`（读到的事件数、答案与推理各自的字符数、结束原因、是否收到 `[DONE]` / `message_stop`、原生工具调用数、
+无法解析的事件数），各客户端保留最近一次为 `last_reply`，失败时 `LLMError.reply` 还附带一小段已脱敏的原文摘录，
+工具循环把它写进记录的 `provider_reply`。没有结束原因也没有结束标记的流，是连接被掐断，不是模型说完了；
+只有推理没有答案的回复会报告它花了多少推理字符；**推理内容从不当作答案，空回复也不会被静默重试**
+（再发一次长请求是调用方的决定）。没有答案文本、却带着原生工具调用的回复，会被读作智能体自己的工具调用，
+走同一个注册表、同样的参数检查，并在记录里注明；答案文本和调用并存时以文本为准，未知工具由注册表拒绝，
+参数不是 JSON 对象或没有工具名则停止并点名，空的参数串表示“没有参数”，不会替模型补任何值。
+同一处还修了一个潜在缺陷：流只在 CRLF、CR、LF 处分行，`str.splitlines()` 会在 JSON 字符串内部的
+U+2028、U+2029、NEL、FF、FS 处断行，把一个合法事件切成两半。
+连接在回复途中被掐断时，`http.client` 抛出的 `IncompleteRead` 不是 `OSError`，过去会从三个客户端里原样漏出去；
+现在统一变成 `LLMError`：“连接在回复仍在到达时关闭”，并给出此前已收到的事件数与字符数（异常本身保留了已读字节）和原文摘录。
+流在多字节字符中间被截断时按“被截断的流”处理，不再因 UTF-8 解码失败而报错；不是流的响应体仍按严格 UTF-8 读取。
 
 **已确认与未确认**：三个提供方的路由都真实存在——各自返回了自己的结构化认证错误（2026-10-09 实测），
 所以主机、路径和请求解析是真的 API。但**没有任何一个请求体被验证过**：本环境里没有任何提供方密钥，

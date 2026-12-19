@@ -16,9 +16,11 @@ reads like a measurement and was never measured.
 from __future__ import annotations
 
 import abc
+import http.client
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -415,6 +417,94 @@ def adapt_request(body: dict[str, Any], detail: str,
 #: of a model that is working. The browser port makes the same change for the
 #: same reason (``web/browser-agent.js``, ``SILENCE_MS``).
 _STREAM_DONE = "[DONE]"
+#: Lines of a server-sent stream end at CR, LF or CRLF and nowhere else.
+#: ``str.splitlines`` also breaks at U+2028, U+2029, NEL and a few control
+#: characters, all of which may sit unescaped inside a JSON string -- so it can
+#: cut one event in two and silently lose the answer text it carried.
+_SSE_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+_THINKING_PART = re.compile(r"(?:thinking|reasoning)", re.I)
+#: Characters of the provider's own text kept at each end of a reply that could
+#: not be used, so the next report says what was actually sent.
+EXCERPT_CHARS = 400
+
+
+def content_parts(content: Any) -> tuple[str, int]:
+    """The answer text of a ``content``, and how much thinking rode beside it.
+
+    ``content`` is a string, or a list of parts that some gateways use in its
+    place. A part typed as thinking or reasoning is not the answer.
+    """
+    if isinstance(content, str):
+        return content, 0
+    if not isinstance(content, list):
+        return "", 0
+    text: list[str] = []
+    thinking = 0
+    for part in content:
+        if isinstance(part, str):
+            text.append(part)
+        elif isinstance(part, Mapping):
+            if _THINKING_PART.match(str(part.get("type") or "")):
+                piece = part.get("thinking") if isinstance(part.get("thinking"), str) else part.get("text")
+                thinking += len(piece) if isinstance(piece, str) else 0
+            elif isinstance(part.get("text"), str):
+                text.append(part["text"])
+    return "".join(text), thinking
+
+
+def native_calls(entries: Any) -> list[dict[str, str]]:
+    """Tools the model called through the provider's own channel.
+
+    ``{id, name, arguments}`` for each, with the arguments still text. An
+    OpenAI-format reply carries ``{"function": {"name", "arguments"}}`` and an
+    Anthropic one ``{"type": "tool_use", "name", "input"}``; both read the same.
+    """
+    if not isinstance(entries, list):
+        return []
+    found: list[dict[str, str]] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        function = entry["function"] if isinstance(entry.get("function"), Mapping) else entry
+        given = function["arguments"] if "arguments" in function else entry.get("input")
+        found.append({
+            "id": entry["id"] if isinstance(entry.get("id"), str) else "",
+            "name": function["name"] if isinstance(function.get("name"), str) else "",
+            "arguments": given if isinstance(given, str)
+            else "" if given is None else json.dumps(given, ensure_ascii=False)})
+    return found
+
+
+def tool_turn(calls: Sequence[Mapping[str, str]]) -> str:
+    """A tool call the model made natively, as the agent's own tool-call turn.
+
+    The agent describes its tools in the system prompt as name, description and
+    parameters -- which is how a function definition looks, so a model trained
+    to call functions may answer in kind although none were offered. The call
+    is the model's own choice of tool and arguments, so it is read as the
+    agent's own turn and goes through the same registry and the same argument
+    checks as any other. Nothing is filled in: an empty argument string is no
+    arguments, and arguments that are not a JSON object stop the run, naming
+    the tool.
+    """
+    turn: list[dict[str, Any]] = []
+    for call in calls:
+        if not call["name"]:
+            raise LLMError("The model called a tool through the provider's own "
+                           "channel without naming it, and wrote no answer, so "
+                           "nothing was run.")
+        arguments: Any = {}
+        if call["arguments"].strip():
+            try:
+                arguments = json.loads(call["arguments"])
+            except ValueError:
+                arguments = None
+        if not isinstance(arguments, dict):
+            raise LLMError(f"The model called {call['name']!r} through the provider's "
+                           "own channel and wrote no answer, but its arguments are "
+                           "not a JSON object, so nothing was run.")
+        turn.append({"interface": call["name"], "arguments": arguments, "rationale": ""})
+    return json.dumps({"tool_calls": turn}, ensure_ascii=False)
 
 
 def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
@@ -428,17 +518,27 @@ def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
     ``max_tokens`` stop, the ``<think>`` strip -- reads the same shape it
     always did.
 
-    Thinking is read and discarded rather than concatenated. MiniMax's
+    Thinking is read and counted rather than concatenated. MiniMax's
     ``reasoning_content`` and Anthropic's ``thinking_delta`` are not the
     answer, and letting either through is the precise mistake that separating
-    them was meant to prevent.
+    them was meant to prevent. A whole message that follows the deltas -- the
+    closing summary MiniMax's older stream sent, which repeats everything they
+    said -- is the reply only when no delta carried text, never added on top of
+    one that did. The result carries ``eagent_reply``: what the stream held, in
+    counts, so an empty reply can say whether the model wrote nothing, wrote
+    only reasoning, or had the connection closed on it.
     """
     answer: list[str] = []
-    finish: str | None = None
-    stop: str | None = None
+    whole = ""
+    whole_calls: list[dict[str, str]] = []
+    thinking = 0
+    finish = ""
     failure: Any = None
     seen = False
-    for line in raw.splitlines():
+    events = unreadable = 0
+    ended = False
+    calls: dict[int, dict[str, str]] = {}
+    for line in _SSE_LINE_BREAK.split(raw):
         line = line.strip()
         if not line.startswith("data:"):
             continue                 # `event:` lines, comments, blank framing
@@ -448,14 +548,19 @@ def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
         # be mistaken for a body that was never a stream and re-parsed as JSON.
         seen = True
         data = line[len("data:"):].strip()
-        if not data or data == _STREAM_DONE:
+        if not data:
+            continue
+        if data == _STREAM_DONE:
+            ended = True
             continue
         try:
             event = json.loads(data)
         except ValueError:
+            unreadable += 1
             continue
         if not isinstance(event, Mapping):
             continue
+        events += 1
         if event.get("error"):
             failure = {"error": event["error"]}
             continue
@@ -466,12 +571,25 @@ def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
         if protocol == "anthropic_messages":
             kind = event.get("type")
             delta = event.get("delta")
-            if kind == "content_block_delta" and isinstance(delta, Mapping):
+            block = event.get("content_block")
+            if kind == "content_block_start" and isinstance(block, Mapping) and block.get("type") == "tool_use":
+                given = block.get("input")
+                calls[int(event.get("index") or 0)] = {
+                    "id": str(block.get("id") or ""), "name": str(block.get("name") or ""),
+                    "arguments": json.dumps(given) if isinstance(given, Mapping) and given else ""}
+            elif kind == "content_block_delta" and isinstance(delta, Mapping):
                 if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
                     answer.append(delta["text"])
+                elif delta.get("type") == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                    thinking += len(delta["thinking"])
+                elif (delta.get("type") == "input_json_delta" and isinstance(delta.get("partial_json"), str)
+                      and int(event.get("index") or 0) in calls):
+                    calls[int(event.get("index") or 0)]["arguments"] += delta["partial_json"]
             elif kind == "message_delta" and isinstance(delta, Mapping):
                 if isinstance(delta.get("stop_reason"), str):
-                    stop = delta["stop_reason"]
+                    finish = delta["stop_reason"]
+            elif kind == "message_stop":
+                ended = True
             elif kind == "error":
                 failure = {"error": event.get("error") or event}
             continue
@@ -482,31 +600,254 @@ def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
         if not isinstance(first, Mapping):
             continue
         delta = first.get("delta")
+        message = first.get("message")
         if isinstance(delta, Mapping):
-            piece = delta.get("content")
-            if isinstance(piece, str):
-                answer.append(piece)
-            elif isinstance(piece, list):
-                answer.extend(part["text"] for part in piece
-                              if isinstance(part, Mapping) and isinstance(part.get("text"), str))
-        if isinstance(first.get("finish_reason"), str):
+            piece, beside = content_parts(delta.get("content"))
+            answer.append(piece)
+            thinking += beside
+            # MiniMax documents the thinking channel as reasoning_content;
+            # other gateways spell it reasoning, and MiniMax's older split form
+            # is a list of reasoning_details. None of them is the answer.
+            for name in ("reasoning_content", "reasoning"):
+                if isinstance(delta.get(name), str):
+                    thinking += len(delta[name])
+                    break
+            else:
+                details = delta.get("reasoning_details")
+                if isinstance(details, list):
+                    thinking += sum(len(part["text"]) for part in details
+                                    if isinstance(part, Mapping) and isinstance(part.get("text"), str))
+            pieces = delta.get("tool_calls")
+            for position, entry in enumerate(pieces if isinstance(pieces, list) else []):
+                if not isinstance(entry, Mapping):
+                    continue
+                function = entry["function"] if isinstance(entry.get("function"), Mapping) else {}
+                index = entry["index"] if isinstance(entry.get("index"), int) else position
+                slot = calls.get(index)
+                # A gateway that sends each call whole may reuse index 0 for all
+                # of them; a different id at the same index is a different call.
+                if slot and isinstance(entry.get("id"), str) and entry["id"] and slot["id"] and entry["id"] != slot["id"]:
+                    index = max(calls) + 1
+                    slot = None
+                if slot is None:
+                    slot = calls[index] = {"id": "", "name": "", "arguments": ""}
+                if isinstance(entry.get("id"), str) and entry["id"] and not slot["id"]:
+                    slot["id"] = entry["id"]
+                if isinstance(function.get("name"), str) and function["name"] and not slot["name"]:
+                    slot["name"] = function["name"]
+                if isinstance(function.get("arguments"), str):
+                    slot["arguments"] += function["arguments"]
+                elif isinstance(function.get("arguments"), Mapping):
+                    slot["arguments"] = json.dumps(function["arguments"])
+        elif isinstance(message, Mapping):
+            whole = content_parts(message.get("content"))[0]
+            whole_calls = native_calls(message.get("tool_calls"))
+        if isinstance(first.get("finish_reason"), str) and first["finish_reason"]:
             finish = first["finish_reason"]
     if not seen:
         return None
     if failure is not None:
         return failure
+    text = "".join(answer) or whole
+    used = [calls[index] for index in sorted(calls) if calls[index]["name"] or calls[index]["arguments"]] or whole_calls
+    facts: dict[str, Any] = {
+        "events": events, "answer_chars": len(text), "thinking_chars": thinking,
+        "finish_reason": finish, "end_marker": ended, "tool_calls": len(used)}
+    if unreadable:
+        facts["unreadable_events"] = unreadable
     if protocol == "anthropic_messages":
-        return {"content": [{"type": "text", "text": "".join(answer)}],
-                "stop_reason": stop}
-    return {"choices": [{"finish_reason": finish,
-                         "message": {"content": "".join(answer)}}]}
+        uses = []
+        for call in used:
+            given: Any = {}
+            if call["arguments"].strip():
+                try:
+                    given = json.loads(call["arguments"])
+                except ValueError:
+                    given = call["arguments"]       # kept as text: refused by name later
+            uses.append({"type": "tool_use", "id": call["id"], "name": call["name"], "input": given})
+        return {"content": [{"type": "text", "text": text}, *uses],
+                "stop_reason": finish or None, "eagent_reply": facts}
+    message_out: dict[str, Any] = {"content": text}
+    if used:
+        message_out["tool_calls"] = [
+            {"id": call["id"], "type": "function",
+             "function": {"name": call["name"], "arguments": call["arguments"]}} for call in used]
+    return {"choices": [{"finish_reason": finish or None, "message": message_out}],
+            "eagent_reply": facts}
+
+
+def reply_facts(payload: Any, protocol: str) -> dict[str, Any]:
+    """What a reply carried, in counts: the stream's own, or a JSON body's."""
+    if isinstance(payload, Mapping) and isinstance(payload.get("eagent_reply"), Mapping):
+        return {"streamed": True, **dict(payload["eagent_reply"])}
+    facts: dict[str, Any] = {"streamed": False, "events": 0, "answer_chars": 0,
+                             "thinking_chars": 0, "finish_reason": "", "tool_calls": 0}
+    if not isinstance(payload, Mapping):
+        return facts
+    if protocol == "anthropic_messages":
+        blocks = [b for b in payload["content"] if isinstance(b, Mapping)] \
+            if isinstance(payload.get("content"), list) else []
+        facts.update(
+            answer_chars=sum(len(b["text"]) for b in blocks
+                             if b.get("type") == "text" and isinstance(b.get("text"), str)),
+            thinking_chars=sum(len(b["thinking"]) for b in blocks
+                               if b.get("type") == "thinking" and isinstance(b.get("thinking"), str)),
+            finish_reason=payload["stop_reason"] if isinstance(payload.get("stop_reason"), str) else "",
+            tool_calls=sum(1 for b in blocks if b.get("type") == "tool_use"))
+        return facts
+    choices = payload.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), Mapping) else {}
+    text, beside = content_parts(message.get("content"))
+    reasoning = next((message[n] for n in ("reasoning_content", "reasoning")
+                      if isinstance(message.get(n), str)), "")
+    facts.update(answer_chars=len(text), thinking_chars=beside + len(reasoning),
+                 finish_reason=choice["finish_reason"] if isinstance(choice.get("finish_reason"), str) else "",
+                 tool_calls=len(message["tool_calls"]) if isinstance(message.get("tool_calls"), list) else 0)
+    return facts
+
+
+def empty_reply_message(head: str, facts: Mapping[str, Any], *, unclosed: bool = False,
+                        tools: bool = True) -> str:
+    """Why a reply holds no answer, said from what it carried.
+
+    An empty reply is not one failure. A model that wrote nothing, a model that
+    wrote only its reasoning, a connection closed on a long answer, a safety
+    filter and a tool call nobody read all arrive as "no content", and which
+    one it was decides what to do next. ``head`` is the caller's own opening
+    ("the minimax reply holds no message content") and is always kept.
+    """
+    reasoned = int(facts.get("thinking_chars") or 0) > 0
+    spent = f"{int(facts.get('thinking_chars') or 0):,} characters of reasoning"
+    seconds = facts.get("elapsed_ms")
+    took = f" in {seconds / 1000:.1f} s" if isinstance(seconds, (int, float)) else ""
+    finish = str(facts.get("finish_reason") or "")
+    events = int(facts.get("events") or 0)
+    if unclosed:
+        return (f"{head}: the reply opened a <think> block and never closed it, so "
+                "everything the model wrote is reasoning, which is never used as the "
+                "answer. Send the question again; if it repeats, choose a model or a "
+                "setting that thinks for less time.")
+    if int(facts.get("tool_calls") or 0) > 0 and not tools:
+        return (f"{head}: the model called a tool through the provider's own channel, "
+                "and this request offered none.")
+    # No finish reason and no end-of-stream marker: nobody ended this reply on
+    # purpose. The connection was closed on it.
+    if facts.get("streamed") and not finish and not facts.get("end_marker"):
+        sent = f"{spent} and no answer" if reasoned else f"no text ({events:,} events)"
+        garbled = int(facts.get("unreadable_events") or 0)
+        cut = (f" {garbled:,} of its events could not be read as JSON, which is what a "
+               "connection cut in the middle of an event leaves." if garbled else "")
+        return (f"{head}: the stream ended before the model finished. It sent {sent}"
+                f"{took}, with no finish reason and no end-of-stream marker, so a "
+                f"gateway, a proxy or the provider closed the connection on a long reply.{cut} "
+                "Send the question again; if it repeats, a model or a setting "
+                "that thinks for less time is the likelier way through.")
+    if finish == "content_filter":
+        return f"{head}: the provider stopped the reply with its content filter (finish reason content_filter)."
+    if reasoned:
+        return (f"{head}: the model finished (finish reason {finish or 'not given'}) "
+                f"without writing an answer. It sent {spent}{took}, and reasoning is "
+                "never used as the answer. Send the question again; if it repeats, "
+                "choose a model or a setting that thinks for less time.")
+    return (head + (f" (finish reason {finish})" if finish else "")
+            + (f": the stream carried {events:,} events and no text" if facts.get("streamed") and events else "")
+            + ".")
+
+
+def openai_message_text(message: Mapping[str, Any], facts: dict[str, Any], *, head: str,
+                        final_head: str, minimax: bool) -> str:
+    """The text of an OpenAI-format reply message, or the reason it holds none.
+
+    Only final content belongs in the JSON protocol. A legacy or regional
+    MiniMax endpoint may still embed its thinking in ``content`` despite the
+    split request, so complete ``<think>`` blocks are removed first; one that
+    is never closed leaves nothing but reasoning. A reply with no text that
+    called a tool through the provider's own channel is read as that call (see
+    :func:`tool_turn`) and says so in ``facts``. ``head`` opens the message when
+    the reply held no text to begin with, ``final_head`` when removing thinking
+    left none.
+    """
+    text = content_parts(message.get("content"))[0]
+    calls = native_calls(message.get("tool_calls"))
+    stripped = unclosed = False
+    if minimax and text.strip():
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+        stripped = True
+        if "<think>" in text:
+            unclosed, text = True, ""
+    if text.strip():
+        return text
+    if calls:
+        turn = tool_turn(calls)
+        facts["read_as_tool_calls"] = len(calls)
+        return turn
+    raise LLMError(empty_reply_message(final_head if stripped else head, facts, unclosed=unclosed),
+                   reply=facts)
+
+
+def excerpt_of(text: str, redact: Callable[[str], str]) -> dict[str, str]:
+    """A bounded stretch of the provider's own text at each end, credentials removed."""
+    if not text:
+        return {}
+    kept = {"head": redact(text[:EXCERPT_CHARS])}
+    if len(text) > 2 * EXCERPT_CHARS:
+        kept["tail"] = redact(text[-EXCERPT_CHARS:])
+    return kept
 
 
 def read_reply(raw: bytes | str, protocol: str) -> Any:
-    """The reply as one object, however it arrived -- streamed or whole."""
-    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    """The reply as one object, however it arrived -- streamed or whole.
+
+    A body is UTF-8 and is read strictly, except that a stream cut inside a
+    multi-byte character -- Chinese reasoning is three bytes a character --
+    ends in half of one. Every event before it was whole, so it is read as the
+    stream that was cut, which the caller then says; a body that is not a
+    stream and is not UTF-8 still raises.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", "replace")
+            if accumulate_stream(text, protocol) is None:
+                raise
+    else:
+        text = raw
     payload = accumulate_stream(text, protocol)
     return json.loads(text) if payload is None else payload
+
+
+def interrupted(label: str, exc: http.client.HTTPException, protocol: str,
+                redact: Callable[[str], str], *, started: float | None = None) -> LLMError:
+    """The error for an HTTP exchange that failed after it had begun.
+
+    ``http.client`` raises ``IncompleteRead`` -- which is not an ``OSError`` --
+    when a chunked or sized body ends early, and the bytes it had read are on
+    the exception. They are read the way a whole stream is, so the report says
+    how far the reply got instead of leaving a raw exception to escape the
+    client. Anything else from ``http.client`` is a malformed exchange, named.
+    """
+    if not isinstance(exc, http.client.IncompleteRead):
+        return LLMError(f"{label}: the HTTP exchange failed ({type(exc).__name__}: {redact(str(exc))})")
+    partial = exc.partial if isinstance(exc.partial, (bytes, bytearray)) else b""
+    text = bytes(partial).decode("utf-8", "replace")
+    payload = accumulate_stream(text, protocol) if text else None
+    facts = reply_facts(payload, protocol) if payload is not None else {
+        "streamed": True, "events": 0, "answer_chars": 0, "thinking_chars": 0,
+        "finish_reason": "", "end_marker": False, "tool_calls": 0}
+    if started is not None:
+        facts["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    events = int(facts.get("events") or 0)
+    arrived = (f" Before that it had sent {events:,} events: "
+               f"{int(facts.get('thinking_chars') or 0):,} characters of reasoning and "
+               f"{int(facts.get('answer_chars') or 0):,} of the answer."
+               if events else " Nothing readable had arrived before that.")
+    reply = {**facts, **({"excerpt": excerpt_of(text, redact)} if text else {})}
+    return LLMError(
+        f"{label}: the connection closed while the reply was still arriving "
+        f"({type(exc).__name__}: {redact(str(exc))}), so the reply is incomplete and "
+        f"was discarded.{arrived}", reply=reply)
 
 
 def _fold_system(body: dict[str, Any]) -> str:
@@ -614,7 +955,17 @@ class CallbackClient(LLMClient):
 
 
 class LLMError(EAgentError):
-    """A provider call failed. Carries the provider's own message."""
+    """A provider call failed. Carries the provider's own message.
+
+    ``reply``, when a reply arrived, is what it carried in counts (see
+    :func:`reply_facts`) plus a bounded excerpt of the provider's own text, so
+    a run's transcript can say what a failed reply held and not only that it
+    failed.
+    """
+
+    def __init__(self, *args: object, reply: Mapping[str, Any] | None = None) -> None:
+        super().__init__(*args)
+        self.reply: dict[str, Any] | None = dict(reply) if reply else None
 
 
 class AnthropicMessagesClient(LLMClient):
@@ -660,6 +1011,9 @@ class AnthropicMessagesClient(LLMClient):
     def complete(self, system: str, messages: list[dict[str, str]],
                  tools: list[dict[str, Any]] | None = None,
                  temperature: float = 0.0, seed: int | None = None) -> str:
+        # What the previous call's reply carried is not this call's: a call that
+        # fails before any reply arrives must not be recorded with it.
+        self.last_reply = None
         key = os.environ.get(self.api_key_env)
         if not key:
             raise LLMError(f"{self.api_key_env} is not set; no request was made")
@@ -668,6 +1022,7 @@ class AnthropicMessagesClient(LLMClient):
         # adapt_request lowers the field to it, for this call and the next.
         # Streamed, so the socket timeout bounds silence rather than the
         # length of the answer; see accumulate_stream.
+        started = time.monotonic()
         body = {"model": self.model, "max_tokens": self.max_tokens,
                 "system": system, "messages": messages,
                 "temperature": temperature, "stream": True}
@@ -700,15 +1055,26 @@ class AnthropicMessagesClient(LLMClient):
                     raise LLMError(f"HTTP {exc.code} from the Messages API: "
                                    f"{detail or exc.reason}{asked}") from exc
                 self.adaptations.append(change)
+            except http.client.HTTPException as exc:
+                raise interrupted("the Messages API call failed", exc, "anthropic_messages",
+                                  lambda text: text.replace(key, "<redacted>"), started=started) from exc
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 raise LLMError(f"the Messages API call failed: {exc}") from exc
         blocks = payload.get("content")
         if not isinstance(blocks, list):
             raise LLMError("the reply has no content blocks")
+        facts = {**reply_facts(payload, "anthropic_messages"),
+                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
+        self.last_reply = facts
         text = "".join(b.get("text", "") for b in blocks
                        if isinstance(b, dict) and b.get("type") == "text")
         if not text:
-            raise LLMError("the reply holds no text block")
+            calls = native_calls([b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"])
+            if calls:
+                turn = tool_turn(calls)
+                facts["read_as_tool_calls"] = len(calls)
+                return turn
+            raise LLMError(empty_reply_message("the reply holds no text block", facts), reply=facts)
         return text
 
 

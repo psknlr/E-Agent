@@ -15,6 +15,12 @@
   // timer restarts on every byte that arrives.
   const SILENCE_MS = 120000;
   const MAX_RESPONSE_BYTES = 2097152;
+  // A streamed reply is many small events, and a model that thinks at length
+  // writes a great deal of thinking before its first word of answer: MiniMax's
+  // own framing is some 350 bytes around every few characters. The ceiling a
+  // single JSON reply gets is therefore far too small for one; the Python
+  // backend reads streams at the same 16 MiB (request_client.MAX_STREAM_BYTES).
+  const MAX_STREAM_BYTES = 16777216;
   const MAX_REFERENCE_BYTES = 3145728;
   const MAX_REQUEST_BYTES = 262144;
   const encoder = new TextEncoder();
@@ -115,16 +121,41 @@
     return { provider: config.provider, protocol: config.protocol, model: config.model, api_url: config.api_url };
   }
 
+  // `kind` lets a caller that knows what had arrived say so; see complete().
+  function tooLarge() {
+    const error = new Error("The response exceeded the agent’s size limit.");
+    error.kind = "size";
+    return error;
+  }
+
+  // The body failed under the reader: the connection was closed or reset after
+  // the headers had arrived. Cancel and the silence timer abort the request
+  // themselves and are reported as exactly that, so this is only ever the
+  // connection. The browser's own wording ("network error", "Load failed")
+  // says nothing about what the reply was or how far it had got, so the
+  // caller adds what had arrived (see arrived()).
+  function lost(cause, signal) {
+    checkSignal(signal);
+    const reported = String(cause && cause.message ? cause.message : cause).replace(/\s+/g, " ").slice(0, 120);
+    const error = new Error("The connection to the model API was lost while its reply was still arriving (the browser reported “" + reported
+      + "”), so the reply is incomplete and was discarded. A proxy, a gateway or a change of network can end a connection that has been open for minutes.");
+    error.kind = "lost";
+    return error;
+  }
+
   // onChunk, when given, is called with every chunk as it arrives: the caller
   // uses it both to restart the silence timer and to parse a stream as it is
-  // still being written.
-  async function boundedText(response, limit, signal, onChunk) {
+  // still being written. `lenient` decodes the whole body without failing on a
+  // byte sequence that is not UTF-8: a stream that ends inside a multi-byte
+  // character is a stream that was cut, which is said as such, and every event
+  // was already read through a decoder that tolerates it.
+  async function boundedText(response, limit, signal, onChunk, lenient = false) {
     const declared = Number(response.headers?.get("content-length"));
-    if (Number.isFinite(declared) && declared > limit) throw new Error("The response exceeded the agent’s size limit.");
+    if (Number.isFinite(declared) && declared > limit) throw tooLarge();
     if (!response.body?.getReader) {
       const text = await response.text();
       checkSignal(signal);
-      if (bytes(text) > limit) throw new Error("The response exceeded the agent’s size limit.");
+      if (bytes(text) > limit) throw tooLarge();
       return text;
     }
     const reader = response.body.getReader();
@@ -133,17 +164,19 @@
     try {
       while (true) {
         checkSignal(signal);
-        const { value, done } = await reader.read();
+        let step;
+        try { step = await reader.read(); } catch (error) { throw lost(error, signal); }
+        const { value, done } = step;
         if (done) break;
         size += value.byteLength;
-        if (size > limit) throw new Error("The response exceeded the agent’s size limit.");
+        if (size > limit) throw tooLarge();
         chunks.push(value);
         if (typeof onChunk === "function") onChunk(value);
       }
       const joined = new Uint8Array(size);
       let offset = 0;
       for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
-      return new TextDecoder("utf-8", { fatal: true }).decode(joined);
+      return new TextDecoder("utf-8", { fatal: !lenient }).decode(joined);
     } catch (error) {
       try { await reader.cancel(); } catch (_) { /* An aborted stream may already be closed. */ }
       throw error;
@@ -160,11 +193,21 @@
     let timedOut = false;
     let rejectAbort;
     let timer;
-    const silent = () => new Error("The model API stopped sending data for " + Math.round(timeout / 1000)
-      + " s and the request was ended; no completion was verified. The answer so far was discarded, so nothing partial is shown as if it were complete.");
+    const silent = () => {
+      const error = new Error("The model API stopped sending data for " + Math.round(timeout / 1000)
+        + " s and the request was ended; no completion was verified. The answer so far was discarded, so nothing partial is shown as if it were complete.");
+      error.kind = "silence";
+      return error;
+    };
+    // Once the request has settled -- answered, failed, cancelled or timed out --
+    // nothing may arm the timer again or report progress: a chunk that lands
+    // just after Cancel is still delivered to this function, and would
+    // otherwise start a silence timer nobody clears and say the model is still
+    // thinking on a page that has just said it was cancelled.
+    let finished = false;
     const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
     const abort = () => { controller.abort(); rejectAbort(timedOut ? silent() : signal?.reason instanceof Error && signal.reason.name !== "AbortError" ? signal.reason : cancelled()); };
-    const restart = () => { clearTimeout(timer); timer = setTimeout(() => { timedOut = true; abort(); }, timeout); };
+    const restart = () => { if (finished) return; clearTimeout(timer); timer = setTimeout(() => { timedOut = true; abort(); }, timeout); };
     restart();
     signal?.addEventListener("abort", abort, { once: true });
     try {
@@ -179,93 +222,208 @@
         restart();
         const decoder = typeof onStream === "function" ? new TextDecoder("utf-8") : null;
         const text = await boundedText(response, limit, controller.signal, (chunk) => {
+          if (finished) return;
           restart();
           if (decoder) onStream(decoder.decode(chunk, { stream: true }));
-        });
+        }, Boolean(decoder));
         return { response, text };
       })()]);
     } finally {
+      finished = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
     }
   }
 
+  // A reply's `content` is a string, or an array of parts that some gateways
+  // use instead. A part typed as thinking or reasoning is not the answer.
+  function splitContent(content) {
+    if (typeof content === "string") return { text: content, thinking: "" };
+    if (!Array.isArray(content)) return { text: "", thinking: "" };
+    let text = "";
+    let thinking = "";
+    for (const part of content) {
+      if (typeof part === "string") text += part;
+      else if (object(part) && /^(?:thinking|reasoning)/i.test(String(part.type || ""))) thinking += typeof part.thinking === "string" ? part.thinking : typeof part.text === "string" ? part.text : "";
+      else if (object(part) && typeof part.text === "string") text += part.text;
+    }
+    return { text, thinking };
+  }
+
+  // A tool the model called through the provider's own channel, whichever wire
+  // format carried it: { id, name, arguments }, with the arguments still text.
+  // OpenAI-format replies carry `{ function: { name, arguments } }`, Anthropic
+  // `{ type: "tool_use", name, input }`.
+  function nativeCalls(list) {
+    if (!Array.isArray(list)) return [];
+    return list.filter(object).map((entry) => {
+      const fn = object(entry.function) ? entry.function : entry;
+      const given = Object.hasOwn(fn, "arguments") ? fn.arguments : entry.input;
+      return {
+        id: typeof entry.id === "string" ? entry.id : "",
+        name: typeof fn.name === "string" ? fn.name : "",
+        arguments: typeof given === "string" ? given : given === undefined || given === null ? "" : JSON.stringify(given),
+      };
+    });
+  }
+
   // ---- Server-sent events -------------------------------------------------
   // Both wire formats stream the same way -- `data:` lines carrying one JSON
   // object each -- and differ only in what those objects say. Reading them has
-  // three jobs: keep the answer, keep the thinking apart from the answer, and
-  // notice an error the provider reports in the middle of a 200.
+  // four jobs: keep the answer, keep the thinking apart from the answer, notice
+  // an error the provider reports in the middle of a 200, and notice a tool the
+  // model called through the provider's own channel. A reader that does only
+  // the first leaves a reply that carries nothing else looking empty.
   function eventStream(protocol, onText) {
     let pending = "";
     let answer = "";
+    let whole = "";
     let thinking = "";
     let finish = "";
-    let stop = "";
     let failure = "";
-    let sawEvent = false;
-    const note = () => { if (typeof onText === "function") onText({ answer, thinking }); };
+    let events = 0;
+    let unreadable = 0;
+    let characters = 0;
+    let ended = false;
+    let sawData = false;
+    let wholeCalls = [];
+    const calls = new Map();
+    const note = () => { if (typeof onText === "function") onText({ answer: answer || whole, thinking }); };
+
+    // OpenAI-format tool calls arrive in pieces: the first names the tool, the
+    // rest carry the arguments, and `index` says which call a piece belongs to.
+    // A gateway that sends each call whole may reuse index 0 for all of them,
+    // which is told apart by the id.
+    function addCalls(list) {
+      if (!Array.isArray(list)) return;
+      list.forEach((entry, position) => {
+        if (!object(entry)) return;
+        const fn = object(entry.function) ? entry.function : {};
+        let index = Number.isInteger(entry.index) ? entry.index : position;
+        let slot = calls.get(index);
+        if (slot && typeof entry.id === "string" && entry.id && slot.id && entry.id !== slot.id) { index = Math.max(...calls.keys()) + 1; slot = undefined; }
+        if (!slot) { slot = { id: "", name: "", arguments: "" }; calls.set(index, slot); }
+        if (typeof entry.id === "string" && entry.id && !slot.id) slot.id = entry.id;
+        if (typeof fn.name === "string" && fn.name && !slot.name) slot.name = fn.name;
+        if (typeof fn.arguments === "string") slot.arguments += fn.arguments;
+        else if (object(fn.arguments)) slot.arguments = JSON.stringify(fn.arguments);
+      });
+    }
 
     function read(event) {
-      sawEvent = true;
+      events += 1;
       if (object(event.error) || typeof event.error === "string") {
         failure = typeof event.error === "string" ? event.error : JSON.stringify(event.error);
         return;
       }
       if (object(event.base_resp) && event.base_resp.status_code) { failure = JSON.stringify(event.base_resp); return; }
       if (protocol === "anthropic_messages") {
-        if (event.type === "content_block_delta" && object(event.delta)) {
+        if (event.type === "content_block_start" && object(event.content_block) && event.content_block.type === "tool_use") {
+          const given = object(event.content_block.input) && Object.keys(event.content_block.input).length ? JSON.stringify(event.content_block.input) : "";
+          calls.set(event.index, { id: String(event.content_block.id || ""), name: String(event.content_block.name || ""), arguments: given });
+        } else if (event.type === "content_block_delta" && object(event.delta)) {
           if (event.delta.type === "text_delta" && typeof event.delta.text === "string") answer += event.delta.text;
           else if (event.delta.type === "thinking_delta" && typeof event.delta.thinking === "string") thinking += event.delta.thinking;
+          else if (event.delta.type === "input_json_delta" && typeof event.delta.partial_json === "string" && calls.has(event.index)) calls.get(event.index).arguments += event.delta.partial_json;
         } else if (event.type === "message_delta" && object(event.delta) && typeof event.delta.stop_reason === "string") {
-          stop = event.delta.stop_reason;
+          finish = event.delta.stop_reason;
+        } else if (event.type === "message_stop") {
+          ended = true;
         }
         return;
       }
       const choice = Array.isArray(event.choices) ? event.choices[0] : null;
       if (!object(choice)) return;
       if (object(choice.delta)) {
-        if (typeof choice.delta.content === "string") answer += choice.delta.content;
+        const text = splitContent(choice.delta.content);
+        answer += text.text;
+        thinking += text.thinking;
         // MiniMax documents the thinking channel as reasoning_content; other
-        // gateways spell it reasoning. Neither belongs in the answer.
+        // gateways spell it reasoning, and MiniMax's older split form is a list
+        // of reasoning_details. None of them belongs in the answer.
         if (typeof choice.delta.reasoning_content === "string") thinking += choice.delta.reasoning_content;
         else if (typeof choice.delta.reasoning === "string") thinking += choice.delta.reasoning;
-      } else if (object(choice.message) && typeof choice.message.content === "string") {
-        // A gateway that streams whole messages rather than deltas.
-        answer += choice.message.content;
+        else if (Array.isArray(choice.delta.reasoning_details)) thinking += choice.delta.reasoning_details.map((part) => (object(part) && typeof part.text === "string" ? part.text : "")).join("");
+        addCalls(choice.delta.tool_calls);
+      } else if (object(choice.message)) {
+        // A whole message rather than a delta: either a gateway that streams
+        // nothing else, or the closing summary MiniMax's older stream sent after
+        // the deltas, which repeats everything they said. It is the reply only
+        // if no delta carried any text, never added on top of one that did.
+        whole = splitContent(choice.message.content).text;
+        wholeCalls = nativeCalls(choice.message.tool_calls);
       }
       if (typeof choice.finish_reason === "string" && choice.finish_reason) finish = choice.finish_reason;
     }
 
+    // Only data lines carry payload. `event:`, `id:`, `retry:`, comments and the
+    // blank line between events are the envelope.
+    function handle(raw) {
+      const line = raw.replace(/\r$/, "");
+      if (!line.startsWith("data:")) return;
+      const data = line.slice(5).trim();
+      if (!data) return;
+      // One data line is enough to know this was a stream, even if all it held
+      // was the terminator: that is an empty reply, not a body to parse as JSON.
+      sawData = true;
+      if (data === "[DONE]") { ended = true; return; }
+      let event;
+      try { event = JSON.parse(data); } catch (_) { unreadable += 1; return; }
+      if (object(event)) read(event);
+    }
+
+    // The last line, if the provider never ended it with a newline. A stream
+    // that stops right after its final event is still a complete stream.
+    function flush() {
+      if (!pending) return;
+      const line = pending;
+      pending = "";
+      handle(line);
+    }
+
+    const sorted = () => [...calls.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]).filter((call) => call.name || call.arguments);
+
     return {
       push(piece) {
+        characters += piece.length;
         pending += piece;
         let cut;
         while ((cut = pending.indexOf("\n")) >= 0) {
-          const line = pending.slice(0, cut).replace(/\r$/, "");
+          const line = pending.slice(0, cut);
           pending = pending.slice(cut + 1);
-          // Only data lines carry payload. `event:`, `id:`, `retry:`, comments
-          // and the blank line between events are the envelope.
-          if (!line.startsWith("data:")) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === "[DONE]") continue;
-          let event;
-          try { event = JSON.parse(data); } catch (_) { continue; }
-          if (object(event)) read(event);
+          handle(line);
         }
         note();
       },
+      end() { flush(); note(); },
       // The accumulated stream, rewritten as the single response body the
       // non-streaming parser already knows how to check. Streaming changes
       // when the bytes arrive, not what counts as a valid reply, so the
       // truncation, error and thinking checks below stay exactly as they were.
       payload() {
+        flush();
         if (failure) return { error: failure };
-        if (!sawEvent) return null;
-        return protocol === "anthropic_messages"
-          ? { content: [{ type: "text", text: answer }], stop_reason: stop }
-          : { choices: [{ finish_reason: finish, message: { content: answer } }] };
+        if (!events && !sawData) return null;
+        const used = sorted();
+        if (protocol === "anthropic_messages") {
+          const uses = used.map((call) => {
+            let input = call.arguments.trim() ? call.arguments : {};
+            if (typeof input === "string") { try { input = JSON.parse(input); } catch (_) { /* Kept as text: the caller refuses it by name. */ } }
+            return { type: "tool_use", id: call.id, name: call.name, input };
+          });
+          return { content: [{ type: "text", text: answer || whole }, ...uses], stop_reason: finish };
+        }
+        const given = used.length ? used : wholeCalls;
+        return { choices: [{ finish_reason: finish, message: { content: answer || whole, ...(given.length ? { tool_calls: given.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } })) } : {}) } }] };
       },
-      received() { return { answer: answer.length, thinking: thinking.length }; },
+      received() { return { answer: (answer || whole).length, thinking: thinking.length }; },
+      // What this stream carried, in counts: enough to tell a model that wrote
+      // nothing from a connection that was closed on it, without keeping what
+      // the model wrote.
+      summary() {
+        return { events, body_chars: characters, answer_chars: (answer || whole).length, thinking_chars: thinking.length,
+          finish_reason: finish, end_marker: ended, tool_calls: calls.size ? sorted().length : wholeCalls.length, ...(unreadable ? { unreadable_events: unreadable } : {}) };
+      },
     };
   }
 
@@ -448,7 +606,135 @@
     return "";
   }
 
-  async function complete(config, system, messages, signal, onAdapt, onStream) {
+  // ---- what a reply carried -------------------------------------------------
+  // An empty reply is not one failure. A model that wrote nothing, a model that
+  // wrote only its reasoning, a connection closed on a long answer, a safety
+  // filter and a tool call the page did not read all arrive as "no content",
+  // and which one it was decides what to do next. So every reply is described
+  // by counts -- never by keeping what the model wrote -- and the description
+  // goes into the message, and into the transcript beside it.
+  const EXCERPT_CHARS = 400;
+  const count = (value) => Number(value).toLocaleString("en-US");
+
+  // The same counts for a reply that arrived as one JSON body.
+  function bodyFacts(protocol, payload) {
+    const none = { events: 0, answer_chars: 0, thinking_chars: 0, finish_reason: "", tool_calls: 0 };
+    if (!object(payload)) return none;
+    if (protocol === "anthropic_messages") {
+      const blocks = Array.isArray(payload.content) ? payload.content.filter(object) : [];
+      return { ...none,
+        answer_chars: blocks.filter((part) => part.type === "text" && typeof part.text === "string").reduce((sum, part) => sum + part.text.length, 0),
+        thinking_chars: blocks.filter((part) => part.type === "thinking" && typeof part.thinking === "string").reduce((sum, part) => sum + part.thinking.length, 0),
+        finish_reason: typeof payload.stop_reason === "string" ? payload.stop_reason : "",
+        tool_calls: blocks.filter((part) => part.type === "tool_use").length };
+    }
+    const choice = Array.isArray(payload.choices) && object(payload.choices[0]) ? payload.choices[0] : {};
+    const message = object(choice.message) ? choice.message : {};
+    const split = splitContent(message.content);
+    const reasoning = typeof message.reasoning_content === "string" ? message.reasoning_content : typeof message.reasoning === "string" ? message.reasoning : "";
+    return { ...none, answer_chars: split.text.length, thinking_chars: split.thinking.length + reasoning.length,
+      finish_reason: typeof choice.finish_reason === "string" ? choice.finish_reason : "", tool_calls: Array.isArray(message.tool_calls) ? message.tool_calls.length : 0 };
+  }
+
+  function emptyReply(config, facts, unclosed, tools) {
+    const head = "The provider reply holds no final message content";
+    const reasoned = facts.thinking_chars > 0;
+    const spent = count(facts.thinking_chars) + " characters of reasoning";
+    const took = typeof facts.elapsed_ms === "number" ? " in " + (facts.elapsed_ms / 1000).toFixed(1) + " s" : "";
+    if (unclosed) return head + ": the reply opened a <think> block and never closed it, so everything the model wrote is reasoning, which is never used as the answer. Send the question again; if it repeats, choose a model or a setting that thinks for less time.";
+    if (facts.tool_calls > 0 && !tools) return head + ": the model called a tool through the provider’s own channel, and this request offered none.";
+    // No finish reason and no end-of-stream marker: nobody ended this reply on
+    // purpose. The connection was closed on it.
+    if (facts.streamed && !facts.finish_reason && !facts.end_marker) {
+      const sent = reasoned ? spent + " and no answer" : "no text (" + count(facts.events) + " events)";
+      const garbled = facts.unreadable_events ? " " + count(facts.unreadable_events) + " of its events could not be read as JSON, which is what a connection cut in the middle of an event leaves." : "";
+      return head + ": the stream ended before the model finished. It sent " + sent + took + ", with no finish reason and no end-of-stream marker, so a gateway, a proxy or the provider closed the connection on a long reply." + garbled + " Send the question again; if it repeats, a model or a setting that thinks for less time is the likelier way through.";
+    }
+    if (facts.finish_reason === "content_filter") return head + ": the provider stopped the reply with its content filter (finish reason content_filter).";
+    if (reasoned) return head + ": the model finished (finish reason " + (facts.finish_reason || "not given") + ") without writing an answer. It sent " + spent + took + ", and reasoning is never used as the answer. Send the question again; if it repeats, choose a model or a setting that thinks for less time.";
+    return head + (facts.finish_reason ? " (finish reason " + facts.finish_reason + ")" : "") + (facts.streamed ? ": the stream carried " + count(facts.events) + " events and no text" : "") + ".";
+  }
+
+  // A model that was offered no provider-native tools may still call one: the
+  // agent describes its tools in the system prompt as name, description and
+  // parameters, which is exactly how a function definition looks, and a model
+  // trained to call functions answers in kind. The call is the model's own
+  // choice of tool and arguments, so it is read as the agent's own tool-call
+  // turn and goes through the same registry and the same argument checks as
+  // any other. Nothing is filled in: an empty argument string is no arguments,
+  // and arguments that are not a JSON object stop the run, naming the tool.
+  function toolTurn(calls) {
+    return JSON.stringify({ tool_calls: calls.map((call) => {
+      if (!call.name) throw new Error("The model called a tool through the provider’s own channel without naming it, and wrote no answer, so nothing was run.");
+      let args = {};
+      if (call.arguments.trim()) { try { args = JSON.parse(call.arguments); } catch (_) { args = null; } }
+      if (!object(args)) throw new Error("The model called “" + call.name + "” through the provider’s own channel and wrote no answer, but its arguments are not a JSON object, so nothing was run.");
+      return { interface: call.name, arguments: args, rationale: "" };
+    }) });
+  }
+
+  // The reply as the text the agent protocol reads, or the reason it is not one.
+  function replyText(config, payload, facts, tools) {
+    if (!object(payload)) throw new Error("The provider returned an invalid response object.");
+    if (payload.error || object(payload.base_resp) && payload.base_resp.status_code) throw new Error("The provider returned an error: " + redactString(JSON.stringify(payload.error || payload.base_resp.status_msg || payload.base_resp), config.api_key).slice(0, 500));
+    let content;
+    let calls = [];
+    let unclosed = false;
+    if (config.protocol === "anthropic_messages") {
+      if (payload.stop_reason === "max_tokens") throw new Error("The provider reply reached its output token limit.");
+      if (!Array.isArray(payload.content)) throw new Error("The provider returned no text content blocks.");
+      content = payload.content.filter((part) => object(part) && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("");
+      calls = nativeCalls(payload.content.filter((part) => object(part) && part.type === "tool_use"));
+    } else {
+      if (!Array.isArray(payload.choices) || !object(payload.choices[0])) throw new Error("The provider reply has no choices.");
+      if (payload.choices[0].finish_reason === "length") throw new Error("The provider reply reached its output token limit.");
+      const message = object(payload.choices[0].message) ? payload.choices[0].message : {};
+      content = message.content;
+      if (Array.isArray(content)) content = splitContent(content).text;
+      calls = nativeCalls(message.tool_calls);
+      if (isMiniMax(config.provider) && typeof content === "string") {
+        content = content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+        if (content.includes("<think>")) { unclosed = true; content = ""; }
+      }
+    }
+    if (typeof content === "string" && content.trim()) return content;
+    if (calls.length && tools) {
+      const turn = toolTurn(calls);
+      facts.read_as_tool_calls = calls.length;
+      return turn;
+    }
+    throw new Error(emptyReply(config, facts, unclosed, tools));
+  }
+
+  // A failed reply keeps a short stretch of what arrived at each end, so the
+  // next report says what the provider actually sent. It is the provider's
+  // own text, bounded, and passes through the same credential redaction as
+  // everything else in the transcript.
+  function failed(error, facts, text, key) {
+    const excerpt = typeof text === "string" && text ? { head: redactString(text.slice(0, EXCERPT_CHARS), key), ...(text.length > 2 * EXCERPT_CHARS ? { tail: redactString(text.slice(-EXCERPT_CHARS), key) } : {}) } : null;
+    error.reply = { ...facts, ...(excerpt ? { excerpt } : {}) };
+    return error;
+  }
+
+  // A request that was ended after it had begun to answer is told what had
+  // arrived: "stopped sending" means one thing after forty thousand characters
+  // of reasoning and another after none.
+  function arrived(error, stream, started) {
+    if (!stream || !(error instanceof Error) || !["silence", "size", "lost"].includes(error.kind)) return error;
+    const seen = stream.summary();
+    error.reply = { streamed: true, elapsed_ms: Date.now() - started, ...seen };
+    error.message += seen.events
+      ? " Before that it had sent " + count(seen.events) + " events: " + count(seen.thinking_chars) + " characters of reasoning and " + count(seen.answer_chars) + " of the answer."
+      : " Nothing at all had arrived before that.";
+    return error;
+  }
+
+  // `hooks.tools` says whether a tool call the model makes through the
+  // provider's own channel may be read as the agent's own: true when tools were
+  // offered, false for the open answer, which has none to run.
+  async function complete(config, system, messages, signal, hooks = {}) {
+    const { onAdapt, onStream, onReply, tools = false } = hooks;
+    const started = Date.now();
     const headers = { "Content-Type": "application/json", Accept: "application/json" };
     const body = { model: config.model, messages: messages.map((item) => ({ role: item.role, content: item.content })) };
     if (config.protocol === "anthropic_messages") {
@@ -491,8 +777,10 @@
       stream = body.stream ? eventStream(config.protocol, (seen) => {
         if (typeof onStream === "function") onStream(seen);
       }) : null;
-      ({ response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized },
-        { signal, onStream: stream ? (piece) => stream.push(piece) : undefined }));
+      try {
+        ({ response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized },
+          { signal, limit: body.stream ? MAX_STREAM_BYTES : MAX_RESPONSE_BYTES, onStream: stream ? (piece) => stream.push(piece) : undefined }));
+      } catch (error) { throw arrived(error, stream, started); }
       if (response.ok) break;
       stream = null;
       // Only a 400 is a request this provider could accept if it were written
@@ -513,27 +801,17 @@
     // that case there are no events to have read, and the whole body is the
     // reply exactly as before.
     let payload = stream ? stream.payload() : null;
+    const streamed = payload !== null;
+    const describe = (shape) => ({ http_status: response.status, content_type: String(response.headers?.get("content-type") || "").slice(0, 80), streamed, elapsed_ms: Date.now() - started, ...shape });
     if (!payload) {
-      try { payload = JSON.parse(text); } catch (_) { throw new Error("The provider returned unreadable JSON."); }
+      if (!text.trim()) throw failed(new Error("The provider sent an empty reply: HTTP " + response.status + " with no body."), describe(bodyFacts(config.protocol, null)), "", config.api_key);
+      try { payload = JSON.parse(text); } catch (_) { throw failed(new Error("The provider returned unreadable JSON."), describe(bodyFacts(config.protocol, null)), text, config.api_key); }
     }
-    if (!object(payload)) throw new Error("The provider returned an invalid response object.");
-    if (payload.error || object(payload.base_resp) && payload.base_resp.status_code) throw new Error("The provider returned an error: " + redactString(JSON.stringify(payload.error || payload.base_resp.status_msg || payload.base_resp), config.api_key).slice(0, 500));
+    const facts = describe(streamed ? stream.summary() : bodyFacts(config.protocol, payload));
     let content;
-    if (config.protocol === "anthropic_messages") {
-      if (payload.stop_reason === "max_tokens") throw new Error("The provider reply reached its output token limit.");
-      if (!Array.isArray(payload.content)) throw new Error("The provider returned no text content blocks.");
-      content = payload.content.filter((part) => object(part) && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("");
-    } else {
-      if (!Array.isArray(payload.choices) || !object(payload.choices[0])) throw new Error("The provider reply has no choices.");
-      if (payload.choices[0].finish_reason === "length") throw new Error("The provider reply reached its output token limit.");
-      content = payload.choices[0].message?.content;
-      if (Array.isArray(content)) content = content.filter((part) => object(part) && typeof part.text === "string").map((part) => part.text).join("");
-      if (isMiniMax(config.provider) && typeof content === "string") {
-        content = content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-        if (content.includes("<think>")) throw new Error("The MiniMax reply holds no final message content.");
-      }
-    }
-    if (typeof content !== "string" || !content.trim()) throw new Error("The provider reply holds no final message content.");
+    try { content = replyText(config, payload, facts, tools); }
+    catch (error) { throw failed(error, facts, text, config.api_key); }
+    if (typeof onReply === "function") onReply(facts);
     return content;
   }
 
@@ -689,6 +967,13 @@
   const adaptationNote = (changes, tail) => (changes.length
     ? " The provider refused the first request and named what to change, so the agent " + changes.join(", then ") + "; " + tail
     : "");
+  // Said whenever the model chose a tool through the provider's own channel
+  // rather than the agent's JSON reply, because the run then rests on a reading
+  // of the reply that the model did not write in so many words.
+  function nativeCallNote(turns) {
+    const read = turns.reduce((sum, turn) => sum + (Number.isInteger(turn.provider_reply?.read_as_tool_calls) ? turn.provider_reply.read_as_tool_calls : 0), 0);
+    return read ? " The model called " + (read === 1 ? "a tool" : read + " tools") + " through the provider’s own tool-call channel instead of writing the agent’s JSON reply; the agent read " + (read === 1 ? "that call" : "those calls") + " as ordinary tool calls and ran " + (read === 1 ? "it" : "them") + " through the same read-only registry, with the same argument checks." : "";
+  }
   // A caveat that says compute agents ran must only be shown when one did.
   const computeRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && turn.results.some((result) => result.executor === "browser-wasm"));
   // Likewise a caveat that says a structure was downloaded and drawn.
@@ -735,7 +1020,7 @@
     // A request this provider refused and then accepted is said out loud, with
     // the change it asked for, so a reply never rests on an unexplained retry.
     const adaptationCaveat = () => adaptationNote(transcript.provider_adaptations, "the question and the tools were not changed.");
-    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat(); };
+    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
@@ -767,29 +1052,40 @@
       for (let index = 0; index < LIMITS.max_turns; index++) {
         checkSignal(controller.signal);
         let turn;
+        let reply;
         try {
           progress("Calling " + config.provider + " · agent turn " + (index + 1) + "…");
-          turn = parseTurn(await complete(config, system, messages, controller.signal, (change) => {
-            if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
-            progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
-          }, ({ answer, thinking }) => {
+          const raw = await complete(config, system, messages, controller.signal, {
+            tools: true,
+            onAdapt: (change) => {
+              if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
+              progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
+            },
             // Said in characters, because that is what has actually arrived;
             // a token count here would be this page's guess at the provider's
             // arithmetic. Thinking is reported separately from the answer so a
             // long pause before any answer text reads as work, not as a hang.
-            if (!answer.length && !thinking.length) return;
-            progress(answer.length
-              ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters"
-              : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
-          }));
+            onStream: ({ answer, thinking }) => {
+              if (!answer.length && !thinking.length) return;
+              progress(answer.length
+                ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters"
+                : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
+            },
+            onReply: (facts) => { reply = facts; },
+          });
+          // What the model wrote, when it was not the agent's JSON: the one
+          // thing a "malformed JSON" report cannot say for itself.
+          try { turn = parseTurn(raw); }
+          catch (error) { error.reply = { ...reply, answer_head: raw.slice(0, EXCERPT_CHARS) }; throw error; }
         } catch (error) {
-          transcript.turns.push({ turn: index, provider_error: error.message || String(error) });
+          const seen = error.reply || reply;
+          transcript.turns.push({ turn: index, provider_error: error.message || String(error), ...(seen ? { provider_reply: seen } : {}) });
           transcript.stopped_because = "The provider call failed: " + (error.message || String(error));
           throw error;
         }
         checkSignal(controller.signal);
         const guard = tools.inspect([turn.reasoning, ...turn.questions].join("\n\n"));
-        const entry = { turn: index, reasoning: turn.reasoning, questions: turn.questions, requested: turn.tool_calls.map((call) => call.interface), guard };
+        const entry = { turn: index, reasoning: turn.reasoning, questions: turn.questions, requested: turn.tool_calls.map((call) => call.interface), guard, ...(reply ? { provider_reply: reply } : {}) };
         transcript.turns.push(entry);
         if (guard.clean !== true) {
           entry.guard = { ...guard, refused: true };
@@ -869,14 +1165,20 @@
       timer = setTimeout(() => controller.abort(new Error("The open answer’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
       const messages = [...history.map((entry) => ({ role: entry.role, content: entry.content })), { role: "user", content: message }];
       progress("Asking " + config.provider + " without the evidence tools…");
-      const answer = (await complete(config, OPEN_SYSTEM, messages, controller.signal, (change) => {
-        if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
-        progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
-      }, ({ answer: seen, thinking }) => {
-        if (!seen.length && !thinking.length) return;
-        progress(seen.length
-          ? "Receiving the open answer from " + config.provider + "… " + seen.length.toLocaleString() + " characters"
-          : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
+      const answer = (await complete(config, OPEN_SYSTEM, messages, controller.signal, {
+        tools: false,
+        onAdapt: (change) => {
+          if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
+          progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
+        },
+        onStream: ({ answer: seen, thinking }) => {
+          if (!seen.length && !thinking.length) return;
+          progress(seen.length
+            ? "Receiving the open answer from " + config.provider + "… " + seen.length.toLocaleString() + " characters"
+            : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
+        },
+        // One request and no turn records, so the reply is described at the top.
+        onReply: (facts) => { transcript.provider_reply = facts; },
       })).trim();
       checkSignal(controller.signal);
       if (!answer) { transcript.stopped_because = "The provider returned no open answer."; throw new Error(transcript.stopped_because); }
@@ -885,6 +1187,7 @@
       settle();
       return redact({ answer, transcript, completion_verified: true, evidence_backed: false, model_config: publicMetadata(config) }, config.api_key);
     } catch (error) {
+      if (error.reply) transcript.provider_reply = error.reply;
       if (transcript.stopped_because === "The open answer did not complete.") transcript.stopped_because = error.message || String(error);
       throw failure(error);
     } finally {

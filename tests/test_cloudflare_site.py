@@ -234,9 +234,33 @@ class TestTheWorkflow:
     def test_the_steps_come_in_the_order_that_keeps_a_broken_site_from_being_deployed(self, workflow):
         names = [s.get("name", s.get("uses", "")) for s in steps(workflow)]
         order = [next(i for i, n in enumerate(names) if n.startswith(start)) for start in (
+            "Install agent and test dependencies", "Check the actual chat runtime", "Check browser evidence",
             "Check the page's scripts", "Build the compute engine", "Check the WebAssembly engine", "Export the site",
             "Are the secrets set?", "Install wrangler", "Deploy the Worker")]
         assert order == sorted(order)
+
+    def test_the_package_is_installed_the_way_the_pages_deploy_installs_it(self, workflow):
+        """The browser and engine tests run the project's own Python for what the page must agree with, and a runner starts
+        with none of it installed (the first run of this workflow stopped for that: no module named pydantic)."""
+        pages = yaml.safe_load((ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8"))
+        theirs = [s["run"] for s in pages["jobs"]["build"]["steps"] if "pip install" in s.get("run", "")]
+        assert theirs == ["python -m pip install -e '.[dev]'"], "pages.yml installs differently now: follow it"
+        assert step(workflow, "Install agent and test dependencies")["run"] == theirs[0]
+
+    def test_it_runs_every_check_the_pages_deploy_runs_before_it_publishes(self, workflow):
+        """The Cloudflare site is the Pages site's twin: it is not deployed after fewer checks."""
+        pages = yaml.safe_load((ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8"))
+        theirs = "\n".join(s["run"] for s in pages["jobs"]["build"]["steps"] if "run" in s)
+        ours = "\n".join(s["run"] for s in steps(workflow) if "run" in s)
+        test_files = sorted(set(re.findall(r"tests/[a-z_]+\.py", theirs)))
+        assert len(test_files) >= 10, "pages.yml no longer lists its Python tests this way: update this test"
+        for name in test_files:
+            assert name in ours, f"pages.yml tests {name} before it deploys, and this workflow does not"
+        for needle in ("scripts/build_browser_bundle.py --check", "node --check", "tests/browser-*.test.cjs",
+                       "scripts/build_engine.py --check", "tests/engine-*.test.cjs"):
+            assert needle in theirs, f"pages.yml no longer runs {needle}: update this test"
+            assert needle in ours, f"pages.yml runs {needle} before it deploys, and this workflow does not"
+        assert "tests/test_cloudflare_site.py" in ours and "tests/test_check_live_site.py" in ours
 
     def test_the_engine_is_required_by_its_tests_and_the_export_has_no_custom_domain_file(self, workflow):
         assert step(workflow, "Check the WebAssembly engine")["env"] == {"EAGENT_REQUIRE_ENGINE": "1"}

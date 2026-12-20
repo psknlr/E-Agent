@@ -311,7 +311,7 @@ scripts/          the evidence-bundle, compute-engine and site-export builders
 | [`docs/WEB_CHAT.md`](docs/WEB_CHAT.md) | The browser chat and optional Python backend: run modes, provider presets, templates, 3D structure views, the public-resource tools, and the status the runtime actually reports. |
 | [`docs/FRAMEWORK_TOOLS.md`](docs/FRAMEWORK_TOOLS.md) | The seven tools that read the public resources live from the browser — UniProtKB, InterPro, PDBe SIFTS, AlphaFold DB, Rhea, and conservation computed on your CPU — the claim kind each result carries, what they refuse to do, and what each one draws. |
 | [`docs/ENGINE.md`](docs/ENGINE.md) | The model API as controller and the agents on your device: the compute agents (including a run of the project's own controller), which pipeline steps can and cannot run in a browser, how a computed number becomes citable, the security model, the pinned and hash-checked WebAssembly build, and how to add an agent. |
-| [`docs/DEPLOY_ENZYME_IMPF.md`](docs/DEPLOY_ENZYME_IMPF.md) | Lead a domain (e.g. `enzyme.impf.ai`) to the GitHub Pages site with a redirect, or serve your own copy: the portable export, per-host steps, DNS and the CORS note. |
+| [`docs/DEPLOY_ENZYME_IMPF.md`](docs/DEPLOY_ENZYME_IMPF.md) | Serve a domain (e.g. `enzyme.impf.ai`) from a Cloudflare Worker that this repository's workflow deploys and checks (the two secrets, the DNS record that must not exist, the live check), or lead it to the GitHub Pages site with a redirect, or serve your own copy: the portable export, per-host steps, DNS and the CORS note. |
 | [`examples/walkthrough.md`](examples/walkthrough.md) | The pilot task, end to end, with the real commands and their real output. |
 
 ## Status

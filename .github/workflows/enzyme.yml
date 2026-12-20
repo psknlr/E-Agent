@@ -1,0 +1,82 @@
+name: enzyme
+
+# E-Agent on Cloudflare (docs/DEPLOY_ENZYME_IMPF.md): https://enzyme.impf.ai served over HTTPS by a Worker (cloud/site) that
+# carries the exported site (scripts/export_site.py), the way chat.impf.ai is served (the TaoChronos repository: cloud/site and
+# .github/workflows/site.yml).
+# Repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, the two that repository has (the token from the "Edit
+# Cloudflare Workers" template: Account, Workers Scripts, Edit; Zone, Workers Routes, Edit on impf.ai).  Without them the site is
+# built and checked, a warning says it is not deployed, and the run is green.
+# enzyme.impf.ai: Cloudflare puts a Worker's custom domain on a name only when no DNS record of the account's own is there; it
+# then makes the record and issues the certificate.
+# GitHub Pages (pages.yml) goes on serving https://psknlr.github.io/E-Agent/ from the same commit.
+# This workflow never runs for a pull request: it holds credentials, and the actions are pinned by commit.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: enzyme
+  cancel-in-progress: false
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Check the page's scripts, the browser tools and the site's Worker
+        run: |
+          for script in web/*.js; do node --check "$script"; done
+          node --test tests/browser-*.test.cjs tests/cloud-*.test.cjs
+      # the engine is Python compiled to WebAssembly, assembled from pinned registry downloads; every download is checked
+      # against scripts/engine.lock.json and a mismatch stops the run
+      - name: Build the compute engine
+        run: |
+          python scripts/build_engine.py
+          python scripts/build_engine.py --check
+      - name: Check the WebAssembly engine against native Python, and the whole stack through it
+        env:
+          EAGENT_REQUIRE_ENGINE: "1"
+        run: node --test tests/engine-*.test.cjs
+      - name: Export the site (every file is checked, and the engine against its manifest)
+        run: python scripts/export_site.py --out dist/enzyme-impf
+      - name: Are the secrets set?
+        id: secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then echo "ready=1" >> "$GITHUB_OUTPUT"
+          else echo "::warning::the site is not deployed to enzyme.impf.ai until the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are set (docs/DEPLOY_ENZYME_IMPF.md)"; echo "ready=0" >> "$GITHUB_OUTPUT"; fi
+      # only the main branch is deployed: starting this workflow by hand on another branch builds and checks that branch and
+      # leaves the site as it is, so that nothing reaches enzyme.impf.ai without being merged first
+      - name: Say that only main is deployed
+        if: github.ref != 'refs/heads/main'
+        run: echo "::notice::this run builds and checks ${GITHUB_REF_NAME} and deploys nothing; only the main branch is deployed to enzyme.impf.ai"
+      # wrangler and every package under it exactly as cloud/site/package-lock.json has them; no install script runs, and no
+      # secret is in this step's environment
+      - name: Install wrangler from the lockfile
+        if: github.ref == 'refs/heads/main' && steps.secrets.outputs.ready == '1'
+        working-directory: cloud/site
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Deploy the Worker (enzyme.impf.ai) and check what it serves
+        if: github.ref == 'refs/heads/main' && steps.secrets.outputs.ready == '1'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bash cloud/site/deploy.sh

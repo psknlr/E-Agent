@@ -82,6 +82,8 @@ jobs:
           for script in web/*.js; do node --check "$script"; done
       - name: Check browser agent, tools, panels and calculations
         run: node --test tests/browser-*.test.cjs
+      - name: Check the Worker that serves the site at enzyme.impf.ai
+        run: node --test tests/cloud-*.test.cjs
 
   configs:
     name: Shipped configuration

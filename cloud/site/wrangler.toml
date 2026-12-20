@@ -1,0 +1,27 @@
+# E-Agent on Cloudflare: the Worker serving https://enzyme.impf.ai, which is the exported site (scripts/export_site.py) and
+# nothing else.  Deployed by .github/workflows/enzyme.yml (cloud/site/deploy.sh), the way chat.impf.ai is: docs/DEPLOY_ENZYME_IMPF.md.
+name = "eagent-site"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = false
+preview_urls = false
+
+# the site's own hostname: Cloudflare points enzyme.impf.ai at this Worker and issues its certificate.  Cloudflare puts a
+# custom domain only on a name with no DNS record of the account's own: there must be none called "enzyme" in the impf.ai
+# zone (a CNAME that pointed it at GitHub Pages, say) when the Worker is first deployed, or the deployment says so
+[[routes]]
+pattern = "enzyme.impf.ai"
+custom_domain = true
+
+# the site, exported by the workflow into dist/enzyme-impf.  The Worker runs first only for the page (http -> https, the
+# security headers); every other file (the scripts, the evidence bundle, the compute engine) Cloudflare serves directly,
+# free and unmetered on every plan, where requests to the Worker count against the Free plan's 100,000 a day, with the
+# headers in `_headers` (deploy.sh adds this directory's _headers to the one the export wrote)
+[assets]
+directory = "../../dist/enzyme-impf"
+binding = "ASSETS"
+run_worker_first = ["/", "/index.html"]
+
+[vars]
+# Strict-Transport-Security, in seconds: a day, so that a mistake in the certificate can be undone quickly
+HSTS_MAX_AGE = "86400"

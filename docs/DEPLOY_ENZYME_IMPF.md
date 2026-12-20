@@ -35,7 +35,10 @@ being built from the same commit, unchanged.
 On every push to `main`, and when started by hand (**Actions → enzyme → Run
 workflow**), the workflow:
 
-1. checks the page's scripts and runs the browser tests and the Worker's tests;
+1. installs the project and runs the checks the GitHub Pages deploy runs before it
+   publishes (the Python tests of the chat runtime and the export, that the
+   evidence bundle matches the code, the page's scripts, the browser tests), plus
+   the Worker's tests and the tests of this deployment itself;
 2. builds the compute engine and runs the engine tests against it;
 3. exports the site with `scripts/export_site.py --out dist/enzyme-impf`, which
    checks every file and the engine against its manifest;

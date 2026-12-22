@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
-function runtime(reply) {
+function runtime(reply, allowBundle = false) {
   const calls = [];
   let frames = 0;
   const document = {
@@ -33,7 +33,11 @@ function runtime(reply) {
   };
   const context = vm.createContext({ document, URL, AbortController, TextEncoder, TextDecoder, Response, MessageChannel,
     crypto: require("node:crypto").webcrypto, ReadableStream, Uint8Array, performance, setTimeout, clearTimeout,
-    location: { origin: "https://enzyme.impf.ai" }, fetch: () => assert.fail("unexpected direct fetch") });
+    location: { origin: "https://enzyme.impf.ai" }, fetch: async url => {
+      assert.ok(allowBundle && url === "./reference-data.json", "unexpected direct fetch");
+      return new Response(fs.readFileSync(path.join(__dirname, "../web/reference-data.json")));
+    } });
+  if (allowBundle) vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/reference-tools.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../web/browser-agent.js"), "utf8"), context);
   const api = context.EAgentBrowserRuntime;
   const ask = (model_config = api.tao, signal) => api.openChat({ model_config, message: "Hello", signal });
@@ -91,4 +95,36 @@ test("Tao-R1 failures keep the right HTTP status, cancellation discards partial 
   const stalled = runtime(p => { p.postMessage({ status: 200, stream: true }); setImmediate(() => controller.abort()); });
   await assert.rejects(stalled.ask(undefined, controller.signal), /cancelled/);
   assert.equal(stalled.frames(), 0);
+});
+
+const wrapped = ']<]minimax[>[<tool_call>\n{"name":"calculate","arguments":{"expression":"85 * 3"}}\n</tool_call>';
+function streamAnswer(port, content) {
+  const event = JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] });
+  port.postMessage({ status: 200, stream: true });
+  port.postMessage({ chunk: new TextEncoder().encode("data: " + event + "\n\n") });
+  port.postMessage({ done: true });
+}
+
+test("Tao-R1 translates a complete native call, executes arithmetic once and keeps the same turn", async () => {
+  const h = runtime((p) => streamAnswer(p, h.calls.length === 1 ? wrapped : '{"reasoning":"Calculation complete."}'), true);
+  const result = await h.api.chat({ model_config: h.api.tao, message: "Calculate 85 * 3" });
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.transcript.tool_calls_made, 1);
+  assert.equal(result.transcript.turns[0].results[0].value.value, 255);
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, 1);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[0].turn, h.calls[1].turn);
+  assert.match(JSON.parse(h.calls[1].body).messages.at(-1).content, /255/);
+  assert.equal(h.frames(), 0);
+});
+
+test("Tao-R1 never executes tool examples, partial packets, multiple packets or calls in open answers", async () => {
+  for (const text of ["Example: " + wrapped, wrapped + "!", wrapped.slice(0, -1), wrapped + wrapped, wrapped.replace('"name":', '"extra":true,"name":')]) {
+    const h = runtime(p => streamAnswer(p, text), true);
+    await assert.rejects(h.api.chat({ model_config: h.api.tao, message: "Hello" }),
+      e => /malformed JSON/.test(e.message) && e.data.transcript.tool_calls_made === 0);
+    assert.equal(h.calls.length, 1);
+  }
+  const h = runtime(p => streamAnswer(p, wrapped));
+  assert.equal((await h.ask()).transcript.tool_calls_made, 0);
 });

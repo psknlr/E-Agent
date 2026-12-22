@@ -106,6 +106,7 @@
   // sign-in on the chat origin. It only returns status codes and response bytes.
   // No capability, cookie, credential or proxy URL ever comes from a template.
   const TAO = Object.freeze({ provider: "tao", protocol: "openai_chat", model: "Tao-R1", api_url: "https://chat-api.impf.ai/v1/chat/completions" });
+  const providerLabel = config => config.provider === TAO.provider ? TAO.model : config.provider;
   function taoError(status) {
     if (status === 401) return "Sign in to 道乃久 at chat.impf.ai, then return here and retry.";
     if (status === 403) return "Access denied. Check your 道乃久 sign-in and browser settings.";
@@ -799,6 +800,19 @@
     }) });
   }
 
+  // The relay sometimes puts one native call in the final text. Accept only an
+  // entire provider envelope, never an example embedded in ordinary prose.
+  // toolTurn, parseTurn and the tool registry still validate the call.
+  function taoCall(text) {
+    const head = "]<]minimax[>[<tool_call>", tail = "</tool_call>";
+    if (!text.startsWith(head) || !text.endsWith(tail)) return null;
+    let parsed;
+    try { parsed = JSON.parse(text.slice(head.length, -tail.length)); } catch { return null; }
+    if (!object(parsed) || Object.keys(parsed).length !== 2 || typeof parsed.name !== "string" ||
+        !parsed.name || !object(parsed.arguments)) return null;
+    return { name: parsed.name, arguments: JSON.stringify(parsed.arguments) };
+  }
+
   // The reply as the text the agent protocol reads, or the reason it is not one.
   function replyText(config, payload, facts, tools) {
     if (!object(payload)) throw new Error("The provider returned an invalid response object.");
@@ -818,9 +832,13 @@
       content = message.content;
       if (Array.isArray(content)) content = splitContent(content).text;
       calls = nativeCalls(message.tool_calls);
-      if (isMiniMax(config.provider) && typeof content === "string") {
+      if ((isMiniMax(config.provider) || config.provider === TAO.provider) && typeof content === "string") {
         content = content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
         if (content.includes("<think>")) { unclosed = true; content = ""; }
+        if (tools && config.provider === TAO.provider && !calls.length && facts.finish_reason === "stop") {
+          const call = taoCall(content);
+          if (call) { calls = [call]; content = ""; facts.tool_calls = 1; }
+        }
       }
     }
     if (typeof content === "string" && content.trim()) return content;
@@ -923,7 +941,7 @@
       // the provider, and no rewriting of the body can answer it.
       const change = response.status === 400 && attempt < MAX_ADAPTED_ATTEMPTS ? adapt(body, text, memo) : "";
       if (!change) {
-        const error = new Error("HTTP " + response.status + " from " + config.provider + ": " + redactString(text, config.api_key).slice(0, 500)
+        const error = new Error("HTTP " + response.status + " from " + providerLabel(config) + ": " + redactString(text, config.api_key).slice(0, 500)
           + (applied.length ? " (after it asked for, and was given: " + applied.join("; ") + ")" : ""));
         error.status = response.status;
         error.adaptations = applied.slice();
@@ -1218,7 +1236,8 @@
       await prepare({ signal: controller.signal });
       const tools = referenceMetadata(referenceBundle, compute, structures, frameworks).tools;
       transcript.tools_offered = tools.toolNames();
-      const system = tools.systemPrompt + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas());
+      const system = tools.systemPrompt + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas())
+        + (config.provider === TAO.provider ? '\nReturn just one JSON object per reply. Use "tool_calls" for requests and "reasoning" for the final user-facing answer. No XML tags, function markers, Markdown fences or text outside the JSON.' : "");
       const messages = [{ role: "user", content: question }];
       let corrections = 0;
       // What the page says while a refused reply is being corrected, so that the next
@@ -1231,12 +1250,12 @@
         let turn;
         let reply;
         try {
-          progress("Calling " + config.provider + " · agent turn " + (index + 1) + retried() + "…");
+          progress("Calling " + providerLabel(config) + " · agent turn " + (index + 1) + retried() + "…");
           const raw = await complete(config, system, messages, controller.signal, {
             tools: true,
             onAdapt: (change) => {
               if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
-              progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
+              progress(providerLabel(config) + " refused that request and asked for a change; the agent " + change + " and sent it again…");
             },
             // Said in characters, because that is what has actually arrived;
             // a token count here would be this page's guess at the provider's
@@ -1245,7 +1264,7 @@
             onStream: ({ answer, thinking }) => {
               if (!answer.length && !thinking.length) return;
               progress(answer.length
-                ? "Receiving the answer from " + config.provider + "… " + answer.length.toLocaleString() + " characters" + retried()
+                ? "Receiving the answer from " + providerLabel(config) + "… " + answer.length.toLocaleString() + " characters" + retried()
                 : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far" + retried());
             },
             onReply: (facts) => { reply = facts; },
@@ -1277,7 +1296,7 @@
             const feedback = redactString(correctionNotice(guard), config.api_key);
             entry.correction = { attempt: corrections, sent: feedback };
             messages.push({ role: "assistant", content: JSON.stringify(redact(turn, config.api_key)) }, { role: "user", content: feedback });
-            progress("The numeric guard refused that reply (" + guard.summary + "); asking " + config.provider + " to correct it, " + corrections + " of " + LIMITS.max_corrections + "…");
+            progress("The numeric guard refused that reply (" + guard.summary + "); asking " + providerLabel(config) + " to correct it, " + corrections + " of " + LIMITS.max_corrections + "…");
             continue;
           }
           transcript.stopped_because = "The numeric guard refused the model’s output: " + guard.summary
@@ -1358,17 +1377,17 @@
       checkSignal(signal);
       timer = setTimeout(() => controller.abort(new Error("The open answer’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
       const messages = [...history.map((entry) => ({ role: entry.role, content: entry.content })), { role: "user", content: message }];
-      progress("Asking " + config.provider + " without the evidence tools…");
+      progress("Asking " + providerLabel(config) + " without the evidence tools…");
       const answer = (await complete(config, OPEN_SYSTEM, messages, controller.signal, {
         tools: false,
         onAdapt: (change) => {
           if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
-          progress(config.provider + " refused that request and asked for a change; the agent " + change + " and sent it again…");
+          progress(providerLabel(config) + " refused that request and asked for a change; the agent " + change + " and sent it again…");
         },
         onStream: ({ answer: seen, thinking }) => {
           if (!seen.length && !thinking.length) return;
           progress(seen.length
-            ? "Receiving the open answer from " + config.provider + "… " + seen.length.toLocaleString() + " characters"
+            ? "Receiving the open answer from " + providerLabel(config) + "… " + seen.length.toLocaleString() + " characters"
             : "The model is thinking… " + thinking.length.toLocaleString() + " characters so far");
         },
         // One request and no turn records, so the reply is described at the top.

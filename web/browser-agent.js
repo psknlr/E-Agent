@@ -9,9 +9,10 @@
   // visible and cancellable rather than a frozen spinner, and this is a bound
   // on a runaway loop rather than on a model that takes its time.
   //
-  // max_corrections is how many times a reply the numeric guard refused may be
-  // handed back to the model with what was wrong. Each one is a turn of the run,
-  // so it never lengthens it; the Python backend holds the same number
+  // max_corrections is how many times a reply the agent could not use -- not in
+  // its format, or refused by the numeric guard -- may be handed back to the
+  // model with what was wrong. Each one is a turn of the run, so it never
+  // lengthens it; the Python backend holds the same number
   // (toolloop.LoopLimits.max_corrections).
   const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900, max_corrections: 2 });
   // How long one provider request may stay SILENT, not how long it may take.
@@ -968,19 +969,73 @@
     return content;
   }
 
+  // A reply the protocol cannot read: what the person is told, and in `problem`
+  // what the model is told when it is asked to answer again.
+  const unreadableReply = (message, problem) => Object.assign(new Error(message), { problem });
+  const FENCE = /^```(?:json)?\s*([\s\S]*?)\s*```$/;
+
   function parseTurn(raw) {
     let text = raw.trim();
-    const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(text);
+    const fence = FENCE.exec(text);
     if (fence) text = fence[1];
     let turn;
-    try { turn = JSON.parse(text); } catch (_) { throw new Error("The provider returned malformed JSON in the agent protocol."); }
-    if (!object(turn) || !Object.keys(turn).length || Object.keys(turn).some((name) => !["reasoning", "questions", "tool_calls"].includes(name))) throw new Error("The provider returned no supported agent JSON fields.");
-    if (Object.hasOwn(turn, "reasoning") && (typeof turn.reasoning !== "string" || turn.reasoning.length > 64000)) throw new Error("The provider’s reasoning must be bounded text.");
+    try { turn = JSON.parse(text); } catch (_) { throw unreadableReply("The provider returned malformed JSON in the agent protocol.", "it is not valid JSON"); }
+    if (!object(turn) || !Object.keys(turn).length || Object.keys(turn).some((name) => !["reasoning", "questions", "tool_calls"].includes(name))) throw unreadableReply("The provider returned no supported agent JSON fields.", "it is not a JSON object made only of the fields reasoning, questions and tool_calls");
+    if (Object.hasOwn(turn, "reasoning") && (typeof turn.reasoning !== "string" || turn.reasoning.length > 64000)) throw unreadableReply("The provider’s reasoning must be bounded text.", "\"reasoning\" must be a string of at most 64000 characters");
     const questions = Object.hasOwn(turn, "questions") ? turn.questions : [];
     const calls = Object.hasOwn(turn, "tool_calls") ? turn.tool_calls : [];
-    if (!Array.isArray(questions) || questions.length > 20 || questions.some((question) => typeof question !== "string" || question.length > 8000)) throw new Error("The provider’s questions must be a bounded array of strings.");
-    if (!Array.isArray(calls) || calls.length > 64 || calls.some((call) => !object(call) || typeof call.interface !== "string" || !call.interface || call.interface.length > 200 || (call.arguments !== undefined && !object(call.arguments)) || bytes(JSON.stringify(call.arguments ?? {})) > 8192 || (call.rationale !== undefined && (typeof call.rationale !== "string" || call.rationale.length > 2000)))) throw new Error("The provider returned an invalid agent tool call.");
+    if (!Array.isArray(questions) || questions.length > 20 || questions.some((question) => typeof question !== "string" || question.length > 8000)) throw unreadableReply("The provider’s questions must be a bounded array of strings.", "\"questions\" must be an array of at most 20 strings");
+    if (!Array.isArray(calls) || calls.length > 64 || calls.some((call) => !object(call) || typeof call.interface !== "string" || !call.interface || call.interface.length > 200 || (call.arguments !== undefined && !object(call.arguments)) || bytes(JSON.stringify(call.arguments ?? {})) > 8192 || (call.rationale !== undefined && (typeof call.rationale !== "string" || call.rationale.length > 2000)))) throw unreadableReply("The provider returned an invalid agent tool call.", "a tool call in it is not {\"interface\": <tool name>, \"arguments\": {…}, \"rationale\": <text>} with arguments of at most 8192 bytes");
     return { reasoning: turn.reasoning ?? "", questions, tool_calls: calls.map((call) => ({ interface: call.interface, arguments: call.arguments ?? {}, rationale: call.rationale ?? "" })) };
+  }
+
+  // ---- a tool call written as text ----------------------------------------
+  // A model that is offered no provider-native tools may still write a call out
+  // itself, the tool's name and then its arguments:
+  //     calculate
+  //     {"expression":"20/22*100"}
+  // once or several times, with nothing else. That is the model's own choice of
+  // tool and arguments, so it is read as the agent's own tool-call turn, like a
+  // call through the provider's own channel. It is read only when the whole
+  // reply is such calls, every name is a tool this run offered and every set of
+  // arguments is a JSON object. Anything else is not read as a call and is not
+  // guessed at: the model is asked to answer again. The Python backend reads the
+  // same form (llm.text_tool_calls).
+
+  // The index just past the JSON object that opens at `from`, or -1. A brace
+  // inside a string does not count; JSON.parse checks what is between them.
+  function objectEnd(text, from) {
+    let depth = 0, quoted = false;
+    for (let index = from; index < text.length; index++) {
+      const char = text[index];
+      if (quoted) { if (char === "\\") index++; else if (char === "\"") quoted = false; }
+      else if (char === "\"") quoted = true;
+      else if (char === "{") depth++;
+      else if (char === "}" && --depth === 0) return index + 1;
+    }
+    return -1;
+  }
+
+  function textCalls(raw, names) {
+    let text = raw.trim();
+    const fence = FENCE.exec(text);
+    if (fence) text = fence[1];
+    const offered = new Set(names);
+    const head = /\s*([A-Za-z_]\w*)\s*(?=\{)/y;
+    const calls = [];
+    for (let at = 0; at < text.length;) {
+      head.lastIndex = at;
+      const match = head.exec(text);
+      if (!match || !offered.has(match[1])) return null;
+      const start = head.lastIndex;
+      const end = objectEnd(text, start);
+      if (end < 0) return null;
+      const given = text.slice(start, end);
+      try { JSON.parse(given); } catch (_) { return null; }
+      calls.push({ name: match[1], arguments: given });
+      at = end;
+    }
+    return calls.length ? calls : null;
   }
 
   function boundedResult(result, call) {
@@ -1148,6 +1203,23 @@
       ...lines,
     ].join("\n");
   }
+  // What the model is told when its reply was not in the agent's format. The same
+  // wording is in the Python backend (toolloop.format_notice).
+  function formatNotice(problem) {
+    return [
+      "The agent could not read your last reply: " + problem + ". It was discarded: nothing in it was run, shown or kept as an answer.",
+      "Answer again with one JSON object and nothing around it, containing any of \"reasoning\", \"questions\" and \"tool_calls\". Write every tool call inside \"tool_calls\", as {\"interface\": <tool name>, \"arguments\": {…}, \"rationale\": <why>}. Call tools until you can answer, then reply with \"reasoning\" and no tool_calls.",
+    ].join("\n");
+  }
+  // How much of an unreadable reply the model is shown back.
+  const MAX_ECHOED_REPLY_CHARS = 4000;
+  // Said whenever a reply could not be read and was asked for again.
+  const unreadableNote = (count) => (count > 0
+    ? " The agent could not read the model’s reply " + (count === 1 ? "once" : count + " times") + ": it told the model why and asked it to answer again, and the unreadable " + (count === 1 ? "reply was" : "replies were") + " discarded; nothing in " + (count === 1 ? "it" : "them") + " was run."
+    : "");
+  // Said when compute agents are not running, so that a question that needs them is
+  // answered honestly rather than worked out by the model.
+  const NO_COMPUTE_NOTE = "The compute engine is not running in this browser, so no tool here can align or compare sequences, check substitutions against a parent sequence or run the pipeline, and conservation_profile cannot run either. calculate only does arithmetic on numbers you give it; it aligns nothing. If the question needs one of those, say that the compute engine is not running, that it can be started from the Compute engine card where the device supports it, and then the question asked again. Do not count, align or estimate the result yourself.";
   // Said whenever a reply was refused and handed back, so a corrected answer never
   // reads as if it had been right the first time.
   const correctionNote = (count) => (count > 0
@@ -1159,6 +1231,11 @@
   function nativeCallNote(turns) {
     const read = turns.reduce((sum, turn) => sum + (Number.isInteger(turn.provider_reply?.read_as_tool_calls) ? turn.provider_reply.read_as_tool_calls : 0), 0);
     return read ? " The model called " + (read === 1 ? "a tool" : read + " tools") + " through the provider’s own tool-call channel instead of writing the agent’s JSON reply; the agent read " + (read === 1 ? "that call" : "those calls") + " as ordinary tool calls and ran " + (read === 1 ? "it" : "them") + " through the same read-only registry, with the same argument checks." : "";
+  }
+  // Likewise a tool call the model wrote out as text.
+  function textCallNote(turns) {
+    const read = turns.reduce((sum, turn) => sum + (Number.isInteger(turn.provider_reply?.read_as_text_calls) ? turn.provider_reply.read_as_text_calls : 0), 0);
+    return read ? " The model wrote " + (read === 1 ? "a tool call" : read + " tool calls") + " as plain text (a tool’s name, then its arguments) instead of the agent’s JSON reply; the agent read " + (read === 1 ? "it as an ordinary tool call" : "them as ordinary tool calls") + " and ran " + (read === 1 ? "it" : "them") + " through the same read-only registry, with the same argument checks." : "";
   }
   // A caveat that says compute agents ran must only be shown when one did.
   const computeRan = (turns) => turns.some((turn) => Array.isArray(turn.results) && turn.results.some((result) => result.executor === "browser-wasm"));
@@ -1206,7 +1283,7 @@
     // A request this provider refused and then accepted is said out loud, with
     // the change it asked for, so a reply never rests on an unexplained retry.
     const adaptationCaveat = () => adaptationNote(transcript.provider_adaptations, "the question and the tools were not changed.");
-    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns) + correctionNote(transcript.guard_corrections || 0); };
+    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns) + textCallNote(transcript.turns) + unreadableNote(transcript.format_corrections || 0) + correctionNote(transcript.guard_corrections || 0); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
@@ -1236,22 +1313,28 @@
       await prepare({ signal: controller.signal });
       const tools = referenceMetadata(referenceBundle, compute, structures, frameworks).tools;
       transcript.tools_offered = tools.toolNames();
-      const system = tools.systemPrompt + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas())
+      const system = tools.systemPrompt + (compute ? "" : "\n" + NO_COMPUTE_NOTE) + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas())
         + (config.provider === TAO.provider ? '\nReturn just one JSON object per reply. Use "tool_calls" for requests and "reasoning" for the final user-facing answer. No XML tags, function markers, Markdown fences or text outside the JSON.' : "");
       const messages = [{ role: "user", content: question }];
+      // Replies handed back to the model: refused by the numeric guard, or not
+      // in the agent's format. They share one budget (LIMITS.max_corrections).
       let corrections = 0;
-      // What the page says while a refused reply is being corrected, so that the next
+      let unreadable = 0;
+      const used = () => corrections + unreadable;
+      // What the page says while a reply is being corrected, so that the next
       // request is not mistaken for the first one over again. The line that names the
-      // refusal is replaced by that request's own line in the same instant, so every
+      // problem is replaced by that request's own line in the same instant, so every
       // line of the request carries this.
-      const retried = () => (corrections ? " · correcting the refused reply, " + corrections + " of " + LIMITS.max_corrections : "");
+      let correcting = "";
+      const retried = () => (correcting ? " · correcting the " + correcting + " reply, " + used() + " of " + LIMITS.max_corrections : "");
       for (let index = 0; index < LIMITS.max_turns; index++) {
         checkSignal(controller.signal);
         let turn;
         let reply;
+        let raw;
         try {
           progress("Calling " + providerLabel(config) + " · agent turn " + (index + 1) + retried() + "…");
-          const raw = await complete(config, system, messages, controller.signal, {
+          raw = await complete(config, system, messages, controller.signal, {
             tools: true,
             onAdapt: (change) => {
               if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
@@ -1269,15 +1352,42 @@
             },
             onReply: (facts) => { reply = facts; },
           });
-          // What the model wrote, when it was not the agent's JSON: the one
-          // thing a "malformed JSON" report cannot say for itself.
-          try { turn = parseTurn(raw); }
-          catch (error) { error.reply = { ...reply, answer_head: raw.slice(0, EXCERPT_CHARS) }; throw error; }
         } catch (error) {
           const seen = error.reply || reply;
           transcript.turns.push({ turn: index, provider_error: error.message || String(error), ...(seen ? { provider_reply: seen } : {}) });
           transcript.stopped_because = "The provider call failed: " + (error.message || String(error));
           throw error;
+        }
+        let problem = null;
+        try { turn = parseTurn(raw); }
+        catch (error) {
+          problem = error;
+          const written = textCalls(raw, tools.toolNames());
+          if (written) {
+            try { turn = parseTurn(toolTurn(written)); reply = { ...reply, read_as_text_calls: written.length }; problem = null; }
+            catch (inner) { problem = inner; }
+          }
+        }
+        if (problem) {
+          // What the model wrote, when it was not the agent's JSON: the one
+          // thing a "malformed JSON" report cannot say for itself.
+          const facts = { ...reply, answer_head: raw.slice(0, EXCERPT_CHARS) };
+          if (used() < LIMITS.max_corrections && index + 1 < LIMITS.max_turns) {
+            unreadable++;
+            correcting = "unreadable";
+            transcript.format_corrections = unreadable;
+            const feedback = redactString(formatNotice(problem.problem || "it is not in the agent’s format"), config.api_key);
+            transcript.turns.push({ turn: index, protocol_error: problem.message, provider_reply: facts, correction: { attempt: used(), sent: feedback } });
+            const echoed = raw.length > MAX_ECHOED_REPLY_CHARS ? raw.slice(0, MAX_ECHOED_REPLY_CHARS) + "…" : raw;
+            messages.push({ role: "assistant", content: redactString(echoed.trim(), config.api_key) }, { role: "user", content: feedback });
+            progress("That reply was not in the agent’s format (" + (problem.problem || "unreadable") + "); asking " + providerLabel(config) + " to answer again, " + used() + " of " + LIMITS.max_corrections + "…");
+            continue;
+          }
+          transcript.turns.push({ turn: index, provider_error: problem.message, provider_reply: facts });
+          // The person is told it was already asked again, not only the transcript.
+          if (unreadable) problem.message += " It was still unreadable after " + unreadable + (unreadable === 1 ? " correction." : " corrections.");
+          transcript.stopped_because = "The provider call failed: " + problem.message;
+          throw problem;
         }
         checkSignal(controller.signal);
         const guard = tools.inspect([turn.reasoning, ...turn.questions].join("\n\n"));
@@ -1290,18 +1400,20 @@
           // (its tool calls are not run) but stays in the transcript, the model
           // is sent the guard's own findings, and whatever it answers is checked
           // from scratch. Every correction is counted and the caveat says so.
-          if (corrections < LIMITS.max_corrections && index + 1 < LIMITS.max_turns) {
+          if (used() < LIMITS.max_corrections && index + 1 < LIMITS.max_turns) {
             corrections++;
+            correcting = "refused";
             transcript.guard_corrections = corrections;
             const feedback = redactString(correctionNotice(guard), config.api_key);
-            entry.correction = { attempt: corrections, sent: feedback };
+            entry.correction = { attempt: used(), sent: feedback };
             messages.push({ role: "assistant", content: JSON.stringify(redact(turn, config.api_key)) }, { role: "user", content: feedback });
-            progress("The numeric guard refused that reply (" + guard.summary + "); asking " + providerLabel(config) + " to correct it, " + corrections + " of " + LIMITS.max_corrections + "…");
+            progress("The numeric guard refused that reply (" + guard.summary + "); asking " + providerLabel(config) + " to correct it, " + used() + " of " + LIMITS.max_corrections + "…");
             continue;
           }
           transcript.stopped_because = "The numeric guard refused the model’s output: " + guard.summary
             + (corrections ? "; it was still refused after " + corrections + (corrections === 1 ? " correction" : " corrections")
-              : index + 1 >= LIMITS.max_turns ? "; no turn was left to ask for a correction" : "");
+              : index + 1 >= LIMITS.max_turns ? "; no turn was left to ask for a correction"
+                : unreadable ? "; no correction was left after " + unreadable + (unreadable === 1 ? " unreadable reply" : " unreadable replies") : "");
           throw new Error(transcript.stopped_because);
         }
         if (!turn.tool_calls.length) {

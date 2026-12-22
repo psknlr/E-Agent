@@ -27,11 +27,13 @@ import urllib.error
 from typing import Any
 from unittest import mock
 
-from eagent.harness.llm import (EXCERPT_CHARS, AnthropicMessagesClient, LLMError,
-                                accumulate_stream, read_reply, reply_facts)
+from eagent.harness.llm import (EXCERPT_CHARS, AnthropicMessagesClient, CallbackClient, LLMError,
+                                NumericGuard, accumulate_stream, read_reply, reply_facts,
+                                text_tool_calls)
 from eagent.harness.providers import OpenAIChatClient
 from eagent.harness.request_client import RequestModelClient, RequestModelConfig
-from eagent.harness.toolloop import LoopLimits, ReadOnlyTool, ToolLoop
+from eagent.harness.toolloop import (MAX_ECHOED_REPLY_CHARS, LoopLimits, ReadOnlyTool, ToolLoop,
+                                     format_notice)
 from eagent.web import _JSONProtocolClient
 
 KEY = "reply-reading-secret-0123456789"
@@ -527,6 +529,161 @@ class TheTranscriptRecordsWhatTheProviderSent(EnvPatched):
         self.assertTrue(prose.startswith(head))
         self.assertEqual(len(head), EXCERPT_CHARS)
         self.assertEqual(caught.exception.reply["answer_chars"], len(prose))
+
+
+#: The reply from a report, MiniMax M4, offered no provider tools: its calls
+#: written out as a tool's name and then its arguments.
+TEXT_CALLS = 'reference_summary\n{}\nstructure_entry\n{"pdb_id": "6ZZO"}'
+NAMES = ("calculate", "reference_summary", "structure_entry")
+
+
+class CallsWrittenAsText(unittest.TestCase):
+    def test_the_whole_reply_of_calls_is_read(self) -> None:
+        for name, written, expected in (
+                ("as reported", 'calculate\n{"expression":"20/22*100"}\ncalculate\n{"expression":"22/22*100"}',
+                 [("calculate", {"expression": "20/22*100"}), ("calculate", {"expression": "22/22*100"})]),
+                ("one line", 'calculate {"expression":"1+1"}', [("calculate", {"expression": "1+1"})]),
+                ("no space", 'calculate{"expression":"1+1"}', [("calculate", {"expression": "1+1"})]),
+                ("fenced", '```\ncalculate\n{"expression":"1+1"}\n```', [("calculate", {"expression": "1+1"})]),
+                ("braces in a string", 'structure_entry\n{\n  "pdb_id": "a}{\\"b\\\\"\n}\nreference_summary\n{}',
+                 [("structure_entry", {"pdb_id": 'a}{"b\\'}), ("reference_summary", {})]),
+        ):
+            with self.subTest(name):
+                calls = text_tool_calls(written, NAMES)
+                self.assertEqual([(c["interface"], c["arguments"]) for c in calls], expected)
+                self.assertTrue(all(c["rationale"] == "" for c in calls))
+
+    def test_anything_else_is_not_guessed_at(self) -> None:
+        for name, written in (
+                ("prose before", 'I will work it out.\ncalculate\n{"expression":"1+1"}'),
+                ("prose after", 'calculate\n{"expression":"1+1"}\nThat is all.'),
+                ("prose between", 'calculate\n{"expression":"1"}\nthen\ncalculate\n{"expression":"2"}'),
+                ("not offered", 'align_sequences\n{"sequence_a":"MK"}'),
+                ("another spelling", 'Calculate\n{"expression":"1+1"}'),
+                ("not an object", 'calculate\n["1+1"]'),
+                ("cut off", 'calculate\n{"expression":"1+1"'),
+                ("not JSON", "calculate\n{expression: 1}"),
+                ("not JSON numbers", 'calculate\n{"expression": NaN}'),
+                ("a name alone", "calculate"),
+                ("nothing", ""),
+                ("the protocol itself", json.dumps({"tool_calls": []})),
+        ):
+            with self.subTest(name):
+                self.assertIsNone(text_tool_calls(written, NAMES))
+
+
+class TheLoopAndRepliesItCannotRead(EnvPatched):
+    def run_with(self, replies, *, wrapped=True, strict=False, **limits):
+        """The loop over scripted replies; the last one repeats."""
+        seen: list[list[dict[str, str]]] = []
+
+        def answer(system, messages, **kwargs):
+            seen.append([dict(m) for m in messages])
+            reply = replies[min(len(seen), len(replies)) - 1]
+            return reply if isinstance(reply, str) else json.dumps(reply)
+
+        client = CallbackClient(answer, name="scripted")
+        loop = ToolLoop(_JSONProtocolClient(client) if wrapped else client,
+                        limits=LoopLimits(**limits), guard=NumericGuard(strict=strict))
+        loop.register(ReadOnlyTool("reference_summary", "Counts of the reference set.", {},
+                                   lambda: {"records": 3}))
+        loop.register(ReadOnlyTool("structure_entry", "One audited entry.", {"pdb_id": "id"},
+                                   lambda pdb_id: {"pdb_id": pdb_id}))
+        return loop.run("Summarise the reference set."), seen
+
+    def test_written_calls_run_like_the_agents_own_and_the_run_says_so(self) -> None:
+        for wrapped in (True, False):
+            with self.subTest(web=wrapped):
+                transcript, seen = self.run_with([TEXT_CALLS, {"reasoning": "Done."}], wrapped=wrapped)
+                first = transcript["turns"][0]
+                self.assertEqual(first["requested"], ["reference_summary", "structure_entry"])
+                self.assertEqual([r["ok"] for r in first["results"]], [True, True])
+                self.assertEqual(first["provider_reply"]["read_as_text_calls"], 2)
+                self.assertEqual(transcript["answer"], "Done.")
+                self.assertNotIn("format_corrections", transcript)
+                self.assertIn("wrote 2 tool calls as plain text (a tool's name, then its arguments)",
+                              transcript["caveat"])
+                # What the model sees next is the protocol's own form.
+                sent_back = json.loads(seen[1][-2]["content"])
+                self.assertEqual([c["interface"] for c in sent_back["tool_calls"]],
+                                 ["reference_summary", "structure_entry"])
+
+    def test_a_native_call_is_said_in_the_caveat_too(self) -> None:
+        client = minimax(wire(*tool_call_chunks()), wire(chunk({"content": ANSWER}, "stop")))
+        loop = ToolLoop(_JSONProtocolClient(client))
+        loop.register(ReadOnlyTool("reference_summary", "Counts.", {}, lambda: {"records": 3}))
+        transcript = loop.run("Summarise the reference set.")
+        self.assertIn("the model called a tool through the provider's own tool-call channel instead "
+                      "of the agent's JSON reply; the agent read it as an ordinary tool call",
+                      transcript["caveat"])
+
+    def test_an_unreadable_reply_is_handed_back_and_the_answer_says_so(self) -> None:
+        prose = "Sure! " + "Here is prose instead of JSON. " * 300
+        transcript, seen = self.run_with([prose, {"reasoning": "Ready."}])
+        first = transcript["turns"][0]
+        self.assertIn("malformed JSON", first["protocol_error"])
+        self.assertEqual(first["provider_reply"]["answer_head"], prose[:EXCERPT_CHARS])
+        self.assertEqual(first["correction"], {"attempt": 1, "sent": format_notice("it is not valid JSON")})
+        self.assertEqual(transcript["format_corrections"], 1)
+        self.assertNotIn("guard_corrections", transcript)
+        self.assertEqual(transcript["answer"], "Ready.")
+        self.assertEqual(transcript["stopped_because"], "the model answered without asking for another tool")
+        echoed, notice = seen[1][-2:]
+        self.assertEqual(echoed, {"role": "assistant",
+                                  "content": prose[:MAX_ECHOED_REPLY_CHARS].strip() + "…"})
+        self.assertEqual(notice, {"role": "user", "content": first["correction"]["sent"]})
+        self.assertIn("could not read the model's reply once", transcript["caveat"])
+        self.assertIn("the unreadable reply was discarded; nothing in it was run", transcript["caveat"])
+
+    def test_each_kind_of_unreadable_reply_says_what_was_wrong(self) -> None:
+        for written, expected in (
+                ("plain text", "it is not valid JSON."),
+                ('{"answer": 1}', "made only of the fields reasoning, questions and tool_calls"),
+                ('{"reasoning": null}', '"reasoning" must be a string'),
+                ('{"questions": "which?"}', '"questions" must be an array of strings'),
+                ('{"tool_calls": [{"interface": "x", "arguments": []}]}', "a tool call in it is not"),
+        ):
+            with self.subTest(written=written):
+                transcript, _ = self.run_with([written, {"reasoning": "Ready."}])
+                self.assertIn(expected, transcript["turns"][0]["correction"]["sent"])
+
+    def test_it_is_asked_for_twice_and_then_the_run_stops(self) -> None:
+        transcript, seen = self.run_with(["first prose", "second prose", "third prose"])
+        self.assertEqual(len(seen), 3)
+        turns = transcript["turns"]
+        self.assertEqual([("protocol_error" in t, "provider_error" in t) for t in turns],
+                         [(True, False), (True, False), (False, True)])
+        self.assertEqual(turns[2]["provider_reply"]["answer_head"], "third prose")
+        self.assertEqual(transcript["stopped_because"],
+                         "the provider call failed: The provider returned malformed JSON in the agent "
+                         "protocol. It was still unreadable after 2 corrections.")
+        self.assertEqual(transcript["answer"], "")
+        self.assertIn("could not read the model's reply 2 times", transcript["caveat"])
+
+    def test_without_a_correction_to_give_it_stops_at_the_first(self) -> None:
+        for limits in ({"max_corrections": 0}, {"max_turns": 1}):
+            with self.subTest(limits=limits):
+                transcript, seen = self.run_with(["prose"], **limits)
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(transcript["stopped_because"],
+                                 "the provider call failed: The provider returned malformed JSON in the agent protocol.")
+                self.assertNotIn("format_corrections", transcript)
+
+    def test_the_format_and_the_guard_share_one_budget(self) -> None:
+        uncited = {"reasoning": "The kcat is 30 s-1."}
+        transcript, seen = self.run_with(["prose", uncited, uncited], strict=True)
+        self.assertEqual(len(seen), 3)
+        self.assertEqual([t.get("correction", {}).get("attempt") for t in transcript["turns"]], [1, 2, None])
+        self.assertTrue(transcript["stopped_because"].endswith("; it was still refused after 1 correction"),
+                        transcript["stopped_because"])
+        transcript, seen = self.run_with(["prose", "more prose", uncited], strict=True)
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(transcript["stopped_because"].endswith(
+            "; no correction was left after 2 unreadable replies"), transcript["stopped_because"])
+        transcript, seen = self.run_with([uncited, "prose", "more prose"], strict=True)
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(transcript["stopped_because"].endswith(
+            "It was still unreadable after 1 correction."), transcript["stopped_because"])
 
 
 if __name__ == "__main__":

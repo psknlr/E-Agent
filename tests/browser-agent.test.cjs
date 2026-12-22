@@ -1475,9 +1475,187 @@ test("a reply that is not the agent's JSON keeps the head of what the model wrot
   const prose = "Sure! Here is a plain-language answer instead of the JSON the protocol asks for. ".repeat(20);
   const { error, turn } = await failureOf(() => m4wire([m4({ content: prose }, "stop")]));
   assert.match(error.message, /malformed JSON in the agent protocol/);
-  assert.equal(turn.provider_reply.answer_head.length, 400);
-  assert.ok(prose.startsWith(turn.provider_reply.answer_head));
-  assert.equal(turn.provider_reply.answer_chars, prose.length);
+  for (const kept of [turn, error.data.transcript.turns.at(-1)]) {
+    assert.equal(kept.provider_reply.answer_head.length, 400);
+    assert.ok(prose.startsWith(kept.provider_reply.answer_head));
+    assert.equal(kept.provider_reply.answer_chars, prose.length);
+  }
+});
+
+// ---- replies that are not the agent's JSON --------------------------------
+// The reply from a report, MiniMax M4: offered no provider tools, it wrote its
+// calls out as a tool's name and then its arguments, and the run ended on it.
+const TEXT_CALLS = 'calculate\n{"expression":"20/22*100"}\ncalculate\n{"expression":"22/22*100"}';
+
+// Replies are given in order, the last one repeating; `requests` holds what was sent.
+function scripted(replies, options) {
+  const requests = [];
+  const { runtime } = harness((url, request) => {
+    requests.push(JSON.parse(request.body).messages);
+    const next = replies[Math.min(requests.length, replies.length) - 1];
+    return m4wire([m4({ reasoning_content: "Working it out." }), m4({ content: typeof next === "string" ? next : JSON.stringify(next) }, "stop")]);
+  }, options);
+  return { runtime, requests };
+}
+const rejected = (runtime) => ask(runtime).then(() => { throw new Error("The run should have failed."); }, (caught) => caught);
+
+test("tool calls written as text are run as the agent's own, and the run says so", async () => {
+  const { runtime, requests } = scripted([TEXT_CALLS, { reasoning: "Ready." }]);
+  const result = await ask(runtime);
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.transcript.tool_calls_made, 2);
+  const [first, second] = result.transcript.turns;
+  assert.deepEqual(plain(first.requested), ["calculate", "calculate"]);
+  assert.deepEqual(plain(first.results.map((one) => [one.tool, one.ok, one.arguments.expression])),
+    [["calculate", true, "20/22*100"], ["calculate", true, "22/22*100"]]);
+  assert.equal(first.provider_reply.read_as_text_calls, 2);
+  assert.equal(second.provider_reply.read_as_text_calls, undefined);
+  assert.equal(result.transcript.format_corrections, undefined, "reading them took no correction");
+  assert.match(result.transcript.caveat, /The model wrote 2 tool calls as plain text/);
+  assert.match(result.transcript.caveat, /same read-only registry, with the same argument checks/);
+  // What the model sees next is the protocol's own form, not what it wrote.
+  assert.deepEqual(plain(JSON.parse(requests[1].at(-2).content)), { reasoning: "", questions: [], tool_calls: [
+    { interface: "calculate", arguments: { expression: "20/22*100" }, rationale: "" },
+    { interface: "calculate", arguments: { expression: "22/22*100" }, rationale: "" },
+  ] });
+});
+
+test("the written form is read however it is laid out, with braces inside strings", async (parent) => {
+  for (const [name, written, expected] of [
+    ["one line", 'calculate {"expression":"1+1"}', [["calculate", { expression: "1+1" }]]],
+    ["no space", 'calculate{"expression":"1+1"}', [["calculate", { expression: "1+1" }]]],
+    ["fenced", '```\ncalculate\n{"expression":"1+1"}\n```', [["calculate", { expression: "1+1" }]]],
+    ["no arguments", "reference_summary\n{}", [["reference_summary", {}]]],
+    ["indented, with braces and quotes in a string", 'kinetic_record\n{\n  "label_id": "a}{\\"b\\\\"\n}\nreference_summary\n{}',
+      [["kinetic_record", { label_id: 'a}{"b\\' }], ["reference_summary", {}]]],
+    ["a nested object", 'calculate\n{"expression":"1+1","note":{"a":{}}}', [["calculate", { expression: "1+1", note: { a: {} } }]]],
+  ]) {
+    await parent.test(name, async () => {
+      const { runtime, requests } = scripted([written, { reasoning: "Ready." }]);
+      const result = await ask(runtime);
+      const [first] = result.transcript.turns;
+      const read = JSON.parse(requests[1].at(-2).content).tool_calls;
+      assert.deepEqual(plain(read.map((call) => [call.interface, call.arguments])), expected);
+      assert.equal(first.results.length, expected.length);
+      assert.equal(first.provider_reply.read_as_text_calls, expected.length);
+    });
+  }
+});
+
+test("a reply that is only partly calls, or names no offered tool, is not guessed at", async (parent) => {
+  for (const [name, written] of [
+    ["prose before", 'I will work it out.\ncalculate\n{"expression":"1+1"}'],
+    ["prose after", 'calculate\n{"expression":"1+1"}\nThat is all.'],
+    ["prose between", 'calculate\n{"expression":"1+1"}\nthen\ncalculate\n{"expression":"2"}'],
+    ["a tool that was not offered", 'align_sequences\n{"sequence_a":"MKT","sequence_b":"MKT"}'],
+    ["another spelling of a tool", 'Calculate\n{"expression":"1+1"}'],
+    ["arguments that are not an object", 'calculate\n["1+1"]'],
+    ["arguments that are cut off", 'calculate\n{"expression":"1+1"'],
+    ["arguments that are not JSON", "calculate\n{expression: 1}"],
+    ["a name with no arguments", "calculate"],
+    ["arguments too large to send", 'calculate\n{"expression":"' + "1+".repeat(5000) + '1"}'],
+  ]) {
+    await parent.test(name, async () => {
+      const { runtime } = scripted([written, { reasoning: "Ready." }]);
+      const result = await ask(runtime);
+      const [first] = result.transcript.turns;
+      // What is said is what was wrong with the reply itself, never that it came
+      // through a channel it did not use.
+      assert.match(first.protocol_error, name === "arguments too large to send" ? /invalid agent tool call/ : /malformed JSON/);
+      assert.equal(first.results, undefined);
+      assert.equal(result.transcript.tool_calls_made, 0);
+      assert.equal(result.transcript.format_corrections, 1);
+    });
+  }
+});
+
+test("an unreadable reply is handed back with what was wrong, and the answer that follows says so", async () => {
+  const prose = "Sure, the key is " + key + ". " + "Here is prose instead of JSON. ".repeat(300);
+  const progress = [];
+  const { runtime, requests } = scripted([prose, { reasoning: "Ready to inspect." }]);
+  const result = await runtime.chat({ message: "Summarise the reference set.", model_config: m4config(), onProgress: (line) => progress.push(line) });
+  assert.equal(result.answer, "Ready to inspect.");
+  assert.equal(result.transcript.format_corrections, 1);
+  assert.equal(result.transcript.guard_corrections, undefined);
+  const [first] = result.transcript.turns;
+  assert.match(first.protocol_error, /malformed JSON/);
+  assert.equal(first.correction.attempt, 1);
+  assert.match(first.correction.sent, /^The agent could not read your last reply: it is not valid JSON\. It was discarded/);
+  assert.match(first.correction.sent, /Write every tool call inside "tool_calls"/);
+  // The model is shown its own reply, cut short and without the key, then what was wrong.
+  const [echoed, notice] = requests[1].slice(-2);
+  assert.equal(echoed.role, "assistant");
+  assert.ok(echoed.content.length < 4100 && echoed.content.endsWith("…"), String(echoed.content.length));
+  assert.ok(!echoed.content.includes(key) && echoed.content.includes("[credential redacted]"));
+  assert.deepEqual(plain(notice), { role: "user", content: first.correction.sent });
+  assert.match(result.transcript.caveat, /The agent could not read the model’s reply once/);
+  assert.ok(progress.some((line) => /not in the agent’s format \(it is not valid JSON\); asking minimax_cn to answer again, 1 of 2/.test(line)), progress.join("\n"));
+  assert.ok(progress.includes("Calling minimax_cn · agent turn 2 · correcting the unreadable reply, 1 of 2…"), progress.join("\n"));
+});
+
+test("what was wrong is said in the model's terms, one kind at a time", async (parent) => {
+  for (const [written, expected] of [
+    ["plain text", /it is not valid JSON\./],
+    ['{"answer":"x"}', /a JSON object made only of the fields reasoning, questions and tool_calls/],
+    ['{"reasoning":null}', /"reasoning" must be a string/],
+    ['{"questions":"which?"}', /"questions" must be an array/],
+    ['{"tool_calls":[{"interface":"calculate","arguments":[]}]}', /a tool call in it is not \{"interface"/],
+  ]) {
+    await parent.test(written, async () => {
+      const { runtime } = scripted([written, { reasoning: "Ready." }]);
+      const result = await ask(runtime);
+      assert.match(result.transcript.turns[0].correction.sent, expected);
+    });
+  }
+});
+
+test("an unreadable reply is asked for again at most twice, then the run stops and says so", async () => {
+  const { runtime, requests } = scripted(["first prose", "second prose", "third prose"]);
+  const error = await rejected(runtime);
+  assert.equal(requests.length, 3);
+  assert.match(error.message, /malformed JSON/);
+  const turns = error.data.transcript.turns;
+  assert.deepEqual(plain(turns.map((one) => [Boolean(one.protocol_error), Boolean(one.provider_error), one.correction?.attempt ?? null])),
+    [[true, false, 1], [true, false, 2], [false, true, null]]);
+  assert.equal(turns[2].provider_reply.answer_head, "third prose");
+  assert.equal(error.data.transcript.stopped_because, "The provider call failed: The provider returned malformed JSON in the agent protocol. It was still unreadable after 2 corrections.");
+  assert.equal(error.data.completion_verified, false);
+  assert.match(error.data.transcript.caveat, /could not read the model’s reply 2 times.*unreadable replies were discarded; nothing in them was run/);
+});
+
+test("with no turn left there is no correction, and the run says only what failed", async () => {
+  const calls = { tool_calls: [{ interface: "reference_summary", arguments: {} }] };
+  const { runtime, requests } = scripted([calls, calls, calls, calls, calls, "prose at the last turn"]);
+  const error = await rejected(runtime);
+  assert.equal(requests.length, 6);
+  assert.equal(error.data.transcript.format_corrections, undefined);
+  assert.equal(error.data.transcript.stopped_because, "The provider call failed: The provider returned malformed JSON in the agent protocol.");
+});
+
+test("the format and the numeric guard share one budget of corrections", async (parent) => {
+  const uncited = { reasoning: "The kcat is 30 s-1." };
+  await parent.test("one of each, then nothing is left", async () => {
+    const { runtime, requests } = scripted(["prose", uncited, uncited]);
+    const error = await rejected(runtime);
+    assert.equal(requests.length, 3);
+    assert.deepEqual(plain(error.data.transcript.turns.map((one) => one.correction?.attempt ?? null)), [1, 2, null]);
+    assert.match(error.message, /still refused after 1 correction$/);
+    assert.equal(error.data.transcript.format_corrections, 1);
+    assert.equal(error.data.transcript.guard_corrections, 1);
+  });
+  await parent.test("two unreadable replies, then a refused one", async () => {
+    const { runtime, requests } = scripted(["prose", "more prose", uncited]);
+    const error = await rejected(runtime);
+    assert.equal(requests.length, 3);
+    assert.match(error.message, /no correction was left after 2 unreadable replies$/);
+  });
+  await parent.test("a refused reply, then two unreadable ones", async () => {
+    const { runtime, requests } = scripted([uncited, "prose", "more prose"]);
+    const error = await rejected(runtime);
+    assert.equal(requests.length, 3);
+    assert.match(error.message, /malformed JSON.*It was still unreadable after 1 correction\.$/);
+    assert.equal(error.data.transcript.stopped_because, "The provider call failed: " + error.message);
+  });
 });
 
 test("a request ended for silence says what had arrived before it went quiet", async () => {

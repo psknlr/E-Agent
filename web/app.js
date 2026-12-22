@@ -766,6 +766,10 @@
     let previous = null;
     for (const turn of turns) {
       if (turn.provider_error) notices.push("Provider error on turn " + turn.turn + ": " + (typeof turn.provider_error === "string" ? turn.provider_error : safeJson(turn.provider_error)) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) : ""));
+      // A reply that was not in the agent's format and was asked for again is shown,
+      // so the answer after it is not read as a first try.
+      if (turn.protocol_error) notices.push("Unreadable reply on turn " + turn.turn + ": " + String(turn.protocol_error) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) : "")
+        + (turn.correction ? "\nThe agent discarded that reply and asked the model to answer again in the agent’s format (correction " + turn.correction.attempt + (transcript.limits?.max_corrections ? " of " + transcript.limits.max_corrections : "") + ")." : ""));
       const guard = turn.guard;
       if (guard && (guard.clean === false || guard.refused)) {
         const findings = JSON.stringify([guard.uncited_quantities || [], guard.broken_citations || []]);
@@ -959,7 +963,12 @@
       // The model answered and the guard would not accept the answer: the connection
       // and the settings are not the trouble, so the page does not send anyone to them.
       const refusedByGuard = error.data?.transcript?.turns?.some?.((turn) => turn?.guard?.refused === true) === true;
-      if (refusedByGuard) {
+      // Likewise a reply that arrived and was not in the agent's format: the head of
+      // it is kept on the failed turn, and only there.
+      const notReadable = error.data?.transcript?.turns?.some?.((turn) => turn?.provider_error && typeof turn?.provider_reply?.answer_head === "string") === true;
+      if (notReadable) {
+        status("Reply not readable", error.message + " The model answered, so the connection and settings work. The question can be sent again.", "error");
+      } else if (refusedByGuard) {
         status("Reply not accepted", error.message + " The model answered, so the connection and settings work. The message above lists the numbers or citations that could not be checked, and the question can be sent again.", "error");
       } else if (state.execution === "browser") {
         status(error.message.startsWith("Request cancelled") ? "Request cancelled" : "Model request failed", error.message + " Browser tools remain loaded. Check Model settings and retry.", "error");

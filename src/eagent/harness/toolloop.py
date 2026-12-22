@@ -57,7 +57,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
 from ..errors import EAgentError
-from .llm import GuardReport, LLMClient, ModelTurn, NumericGuard, ToolCall
+from .llm import (GuardReport, LLMClient, ModelTurn, NumericGuard, ToolCall, UnreadableReply,
+                  text_tool_calls)
 
 __all__ = [
     "ToolLoopError",
@@ -67,6 +68,7 @@ __all__ = [
     "LoopLimits",
     "ToolLoop",
     "correction_notice",
+    "format_notice",
     "reference_tools",
     "SYSTEM_PROMPT",
 ]
@@ -134,11 +136,11 @@ class LoopLimits:
     #: takes its time. The browser port uses the same number
     #: (``web/browser-agent.js``, ``LIMITS.max_wall_seconds``).
     max_wall_seconds: float = 900.0
-    #: How many times a reply the numeric guard refused may be handed back to
-    #: the model with what was wrong. Each is a turn of the run, so it never
-    #: lengthens it; 0 stops a refused run at the first refusal. The browser
-    #: port holds the same number (``web/browser-agent.js``,
-    #: ``LIMITS.max_corrections``).
+    #: How many times a reply the agent could not use -- not in its format, or
+    #: refused by the numeric guard -- may be handed back to the model with what
+    #: was wrong. Each is a turn of the run, so it never lengthens it; 0 stops
+    #: a run at the first such reply. The browser port holds the same number
+    #: (``web/browser-agent.js``, ``LIMITS.max_corrections``).
     max_corrections: int = 2
 
     def __post_init__(self) -> None:
@@ -193,6 +195,60 @@ def correction_notice(report: GuardReport) -> str:
         "",
         *lines,
     ])
+
+
+#: How much of an unreadable reply the model is shown back.
+MAX_ECHOED_REPLY_CHARS = 4000
+
+
+def format_notice(problem: str) -> str:
+    """What the model is told when its reply was not in the agent's format.
+
+    The same wording is in the browser (``web/browser-agent.js``,
+    ``formatNotice``).
+    """
+    return "\n".join([
+        f"The agent could not read your last reply: {problem}. It was discarded: "
+        "nothing in it was run, shown or kept as an answer.",
+        "Answer again with one JSON object and nothing around it, containing any "
+        "of \"reasoning\", \"questions\" and \"tool_calls\". Write every tool call "
+        "inside \"tool_calls\", as {\"interface\": <tool name>, \"arguments\": {…}, "
+        "\"rationale\": <why>}. Call tools until you can answer, then reply with "
+        "\"reasoning\" and no tool_calls.",
+    ])
+
+
+def _format_note(count: int) -> str:
+    """Said whenever a reply could not be read and was asked for again."""
+    if count <= 0:
+        return ""
+    once = count == 1
+    return ("; the agent could not read the model's reply "
+            + ("once" if once else f"{count} times")
+            + ": it told the model why and asked it to answer again, and the unreadable "
+            + ("reply was" if once else "replies were")
+            + " discarded; nothing in " + ("it" if once else "them") + " was run")
+
+
+def _read_note(turns: Sequence[Mapping[str, Any]]) -> str:
+    """Said whenever a call was read from outside the agent's JSON reply."""
+    def total(key: str) -> int:
+        return sum((turn.get("provider_reply") or {}).get(key, 0) for turn in turns)
+
+    note = ""
+    for count, one_call, many_calls, where in (
+            (total("read_as_tool_calls"), "called a tool", "called {} tools",
+             "through the provider's own tool-call channel"),
+            (total("read_as_text_calls"), "wrote a tool call", "wrote {} tool calls",
+             "as plain text (a tool's name, then its arguments)")):
+        if count:
+            one = count == 1
+            note += ("; the model " + (one_call if one else many_calls.format(count))
+                     + " " + where + " instead of the agent's JSON reply; the agent read "
+                     + ("it as an ordinary tool call" if one else "them as ordinary tool calls")
+                     + " and ran " + ("it" if one else "them")
+                     + " through the same read-only registry, with the same argument checks")
+    return note
 
 
 def _correction_note(count: int) -> str:
@@ -361,7 +417,10 @@ class ToolLoop:
         stopped = "the model answered without asking for another tool"
         started = time.monotonic()
         answer = ""
+        # Replies handed back to the model: refused by the guard, or not in the
+        # agent's format. They share one budget (max_corrections).
         corrections = 0
+        unreadable = 0
 
         for turn_index in range(self.limits.max_turns):
             if time.monotonic() - started > self.limits.max_wall_seconds:
@@ -371,6 +430,27 @@ class ToolLoop:
             try:
                 raw = self.client.complete(self.system, messages,
                                            tools=self.schemas(), temperature=0.0)
+            except UnreadableReply as exc:
+                facts = dict(exc.reply or {})
+                if (corrections + unreadable < self.limits.max_corrections
+                        and turn_index + 1 < self.limits.max_turns):
+                    unreadable += 1
+                    feedback = format_notice(exc.problem)
+                    transcript.append({
+                        "turn": turn_index, "protocol_error": str(exc),
+                        **({"provider_reply": facts} if facts else {}),
+                        "correction": {"attempt": corrections + unreadable, "sent": feedback}})
+                    echoed = (exc.text if len(exc.text) <= MAX_ECHOED_REPLY_CHARS
+                              else exc.text[:MAX_ECHOED_REPLY_CHARS] + "…")
+                    messages.append({"role": "assistant", "content": echoed.strip()})
+                    messages.append({"role": "user", "content": feedback})
+                    continue
+                stopped = f"the provider call failed: {exc}" + (
+                    f" It was still unreadable after {unreadable} "
+                    f"correction{'' if unreadable == 1 else 's'}." if unreadable else "")
+                transcript.append({"turn": turn_index, "provider_error": str(exc),
+                                   **({"provider_reply": facts} if facts else {})})
+                break
             except EAgentError as exc:
                 stopped = f"the provider call failed: {exc}"
                 failed_turn: dict[str, Any] = {"turn": turn_index, "provider_error": str(exc)}
@@ -384,6 +464,10 @@ class ToolLoop:
                 for change in getattr(self.client, "adaptations", ()) or ():
                     if change not in adapted:
                         adapted.append(change)
+            # Calls written out as text become the protocol's own form.
+            written = text_tool_calls(raw, self._tools)
+            if written is not None:
+                raw = json.dumps({"tool_calls": written}, ensure_ascii=False)
             report = self.guard.inspect(raw)
             turn = _parse(raw)
             entry: dict[str, Any] = {
@@ -397,6 +481,8 @@ class ToolLoop:
             reply = getattr(self.client, "last_reply", None)
             if reply:
                 entry["provider_reply"] = dict(reply)
+            if written is not None:
+                entry.setdefault("provider_reply", {})["read_as_text_calls"] = len(written)
             if turn.reasoning:
                 answer = turn.reasoning
             messages.append({"role": "assistant", "content": raw})
@@ -413,11 +499,11 @@ class ToolLoop:
                 # discarded (its tool calls are not run) but stays in the
                 # transcript, the model is sent the guard's own findings, and
                 # whatever it answers is checked from scratch.
-                if (corrections < self.limits.max_corrections
+                if (corrections + unreadable < self.limits.max_corrections
                         and turn_index + 1 < self.limits.max_turns):
                     corrections += 1
                     feedback = correction_notice(report)
-                    entry["correction"] = {"attempt": corrections, "sent": feedback}
+                    entry["correction"] = {"attempt": corrections + unreadable, "sent": feedback}
                     messages.append({"role": "user", "content": feedback})
                     continue
                 stopped = ("the numeric guard refused the model's output: "
@@ -426,7 +512,10 @@ class ToolLoop:
                               f"correction{'' if corrections == 1 else 's'}"
                               if corrections else
                               "; no turn was left to ask for a correction"
-                              if turn_index + 1 >= self.limits.max_turns else ""))
+                              if turn_index + 1 >= self.limits.max_turns else
+                              f"; no correction was left after {unreadable} unreadable "
+                              f"{'reply' if unreadable == 1 else 'replies'}"
+                              if unreadable else ""))
                 break
 
             if not turn.tool_calls:
@@ -481,6 +570,7 @@ class ToolLoop:
             "answer": answer,
             "provider_adaptations": list(adapted),
             **({"guard_corrections": corrections} if corrections else {}),
+            **({"format_corrections": unreadable} if unreadable else {}),
             "caveat": ("the model read the project's loaders and said this; "
                        "nothing here was measured by the model, nothing was "
                        "written, and a quantity without a citation naming its "
@@ -488,6 +578,8 @@ class ToolLoop:
                        + ("; the provider refused a request and named what to "
                           "change, so the agent " + ", then ".join(adapted)
                           + ", and sent it again" if adapted else "")
+                       + _read_note(transcript)
+                       + _format_note(unreadable)
                        + _correction_note(corrections)),
         }
 

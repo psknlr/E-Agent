@@ -563,7 +563,8 @@ prose, a truncated object or unknown fields. While a turn is left, it is
 discarded (nothing in it is run or shown) and the model is told what was wrong,
 shown its own reply (the first 4,000 characters) and asked to answer again.
 This shares one budget of two corrections per run with the numeric guard (next
-section). The transcript keeps the failed turn (`turns[].protocol_error`, with
+section). Each correction is one more request to the model, so it counts against
+your 道乃久 or API quota. The transcript keeps the failed turn (`turns[].protocol_error`, with
 `provider_reply.answer_head` and what was sent in `turns[].correction`), counts
 them in `format_corrections`, and the caveat says so. A run that ends this way
 is reported as *Reply not readable*, not as a problem with the settings: the

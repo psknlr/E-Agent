@@ -1,6 +1,22 @@
 # Chat with E-Agent
 
-Open **[E-Agent chat](https://psknlr.github.io/E-Agent/)**.
+Open **[E-Agent with Tao-R1](https://enzyme.impf.ai/)**. On this site,
+**Browser + API** defaults to **道乃久 · Tao-R1**. Sign in at
+[道乃久](https://chat.impf.ai/) in the same browser profile, return to
+E-Agent and select **Model → Test connection**. This checks your session
+and the service status without sending a question. Try **Ask without
+evidence** with “What is 8 + 9?” to verify a real response.
+
+Your 道乃久 quota applies. Questions, recent conversation and relevant
+results go to the existing model service. The sign-in page handles your
+session on the chat origin. E-Agent receives only response data and
+status, and never needs a developer key for Tao-R1. If a session expires,
+sign in again and retry. A quota error requires remaining account capacity.
+
+The [GitHub Pages copy](https://psknlr.github.io/E-Agent/) and local
+copies use manual provider settings. The 道乃久 integration is restricted
+to the official HTTPS origin. Switching to Python mode uses separate
+backend credentials.
 
 The default **Browser + API** mode runs a bounded agent loop in your browser.
 Your selected model is the **controller**: it chooses which agents to call. The
@@ -17,7 +33,7 @@ model at all, and **Ask without evidence** asks the model with no bundle — a
 clearly labelled open answer for questions the evidence cannot reach.
 See [`ENGINE.md`](ENGINE.md) for how the compute agents work.
 
-## Run directly in your browser
+## Use a different API provider in your browser
 
 1. Open the chat page and leave **Browser + API** selected. The page loads its
    local reference tools without contacting a model or requiring a backend.

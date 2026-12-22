@@ -76,8 +76,8 @@ async function harness(options = {}) {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
   };
-  ui("model-provider").options = ["minimax", "minimax_cn", "openai", "anthropic", "custom", "server_default"].map((value) => ({ value, text: value }));
-  ui("model-provider").value = "minimax";
+  ui("model-provider").options = ["tao", "minimax", "minimax_cn", "openai", "anthropic", "custom", "server_default"].map((value) => ({ value, text: value }));
+  ui("model-provider").value = "tao";
   ui("reasoning-effort").options = ["", ...effortSettings.levels].map((value) => ({ value, text: value || "Provider default" }));
   const storage = new Map(options.seed || []);
   const exports = [];
@@ -149,7 +149,7 @@ async function harness(options = {}) {
   };
   const context = vm.createContext({
     document: { getElementById: ui, createElement: (tag) => new Element(tag), createTextNode: (text) => ({ textContent: text }), querySelectorAll: (selector) => (selector === ".starter-card" ? options.starters || [] : []) },
-    window: { EAgentBrowserRuntime: runtime, matchMedia: () => ({ matches: false }), location: { hostname: "example.org", protocol: "https:", origin: "https://example.org" } },
+    window: { EAgentBrowserRuntime: runtime, matchMedia: () => ({ matches: false }), location: { hostname: options.host || "example.org", protocol: "https:", origin: "https://" + (options.host || "example.org") } },
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     URL: TestURL, Blob, TextEncoder, TextDecoder, AbortController, crypto: webcrypto, fetch,
     setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame: (fn) => fn(),
@@ -1037,7 +1037,7 @@ const chatEcho = async (args) => ({ answer: "2 * 3 + 4 = 10", completion_verifie
 
 test("the setting is offered for both MiniMax hosts and for no other provider", async () => {
   const h = await harness();
-  assert.equal(h.ui("reasoning-effort-field").hidden, false, "the default provider is MiniMax");
+  assert.equal(h.ui("reasoning-effort-field").hidden, false, "portable copies start with MiniMax");
   for (const [provider, shown] of [["minimax_cn", true], ["openai", false], ["anthropic", false], ["custom", false], ["minimax", true]]) {
     chooseProvider(h, provider);
     assert.equal(h.ui("reasoning-effort-field").hidden, !shown, provider);
@@ -1306,4 +1306,46 @@ test("every script and stylesheet shares one cache-buster, so a new build is fet
   const versions = [...html.matchAll(/(?:src|href)="[^"]+\?v=([^"]+)"/g)].map((match) => match[1]);
   assert.ok(versions.length >= 10, "the page's own files are versioned");
   assert.equal(new Set(versions).size, 1, "one value on every tag");
+});
+
+test("Tao-R1 on the official site works without a key and is isolated from other providers and Python", async () => {
+  const h = await harness({ host: "enzyme.impf.ai", realRuntime: true });
+  assert.equal(h.ui("model-provider").value, "tao");
+  assert.equal(h.ui("model-name").value, "Tao-R1");
+  assert.equal(h.ui("api-url").value, "https://chat-api.impf.ai/v1/chat/completions");
+  assert.equal(h.ui("provider-fields").hidden, true);
+  assert.equal(h.ui("reasoning-effort-field").hidden, true);
+  assert.equal(h.ui("tao-account").hidden, false);
+  h.input("message", "Hello");
+  assert.equal(h.ui("send-button").disabled, false);
+  assert.equal(h.ui("ask-open").disabled, false);
+  assert.ok(!h.requests.some(x => x.url.includes("impf.ai")), "no automatic model requests");
+  h.ui("save-template").click();
+  const [profile] = JSON.parse(h.storage.get("eagent.model_templates.v1"));
+  assert.equal(profile.provider, "tao");
+  assert.equal(Object.hasOwn(profile, "api_key"), false);
+  chooseProvider(h, "custom");
+  h.input("provider-key", "private-key-for-tests");
+  chooseProvider(h, "tao");
+  assert.equal(h.ui("provider-key").value, "");
+  await h.chooseMode("backend");
+  assert.equal(h.ui("model-provider").value, "server_default");
+  assert.equal(h.ui("tao-account").hidden, true);
+  await h.chooseMode("browser");
+  assert.equal(h.ui("model-provider").value, "tao");
+  chooseProvider(h, "openai");
+  for (const change of [{ model: "not-Tao" }, { api_url: "https://example.org/v1/chat/completions" }, { execution_mode: "backend" }]) {
+    await importFile(h, { ...profile, ...change });
+    assert.equal(h.ui("model-provider").value, "openai");
+    assert.match(h.ui("model-feedback").textContent, /official browser/);
+  }
+  await importFile(h, profile);
+  assert.equal(h.ui("model-provider").value, "tao");
+});
+
+test("Tao-R1 is unavailable on untrusted copies and lookalike sites", async () => {
+  const h = await harness({ host: "enzyme.impf.ai.example.net", realRuntime: true });
+  assert.equal(h.ui("model-provider").value, "minimax");
+  assert.equal(h.ui("model-provider").options.find(opt => opt.value === "tao").disabled, true);
+  assert.equal(h.ui("tao-account").hidden, true);
 });

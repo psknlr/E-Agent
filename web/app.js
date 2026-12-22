@@ -3,6 +3,7 @@
 (() => {
   const byId = (id) => document.getElementById(id);
   const ui = {
+    providerHelp: byId("provider-help"), tao: byId("tao-account"), badge: byId("model-badge"), fields: byId("provider-fields"), testHelp: byId("connection-test-help"),
     url: byId("backend-url"), token: byId("access-token"), settings: byId("connection-settings"),
     toggle: byId("settings-toggle"), connect: byId("connect-button"), error: byId("connection-error"),
     dot: byId("status-dot"), label: byId("status-label"), detail: byId("status-detail"), meta: byId("backend-meta"),
@@ -27,7 +28,14 @@
   const state = { execution: "browser", backend: "", token: "", health: null, history: [], verified: false, busy: false, connecting: false, controller: null, generation: 0, computeHint: false };
   const storageKey = "eagent.backend_url";
   const templatesKey = "eagent.model_templates.v1";
+  // Only the production HTTPS origin can use the account bridge. Portable
+  // copies keep their direct-provider default and never load the account page.
+  const tao = window.EAgentBrowserRuntime?.tao;
+  const hasTao = Boolean(tao && window.location.origin === "https://enzyme.impf.ai");
+  const browserDefault = hasTao ? "tao" : "minimax";
+  const directTestHelp = ui.testHelp.textContent;
   const presets = {
+    ...(hasTao ? { tao } : {}),
     // Model names are MiniMax's own, read from their OpenAPI documents on
     // 2026-12-18; both hosts list the same set. A preset that names a model the
     // service has retired fails on the first question, so this field is filled
@@ -158,6 +166,10 @@
     if (!Object.hasOwn(presets, provider)) throw new Error("Choose a supported provider preset.");
     const protocol = provider === "custom" ? ui.protocol.value : presets[provider].protocol;
     if (!["openai_chat", "anthropic_messages"].includes(protocol)) throw new Error("Choose a supported API format.");
+    if (provider === "tao") {
+      if (!hasTao || state.execution !== "browser" || ui.apiUrl.value !== tao.api_url || ui.model.value !== tao.model) throw new Error("Choose the official Tao-R1 preset on enzyme.impf.ai.");
+      return { ...tao };
+    }
     if (provider === "server_default") {
       if (state.execution === "browser") throw new Error("Server default requires Python backend mode. Choose your API provider for browser mode.");
       return { provider, protocol, model: "", api_url: "" };
@@ -172,6 +184,7 @@
   function modelConfig() {
     const profile = publicProfile();
     if (profile.provider === "server_default") return null;
+    if (profile.provider === "tao") return profile;
     const apiKey = ui.apiKey.value.trim();
     if (!apiKey || apiKey.length > 4096 || /[\x00-\x1f\x7f]/.test(apiKey)) throw new Error("Enter your provider API key in Model settings.");
     return { ...profile, api_key: apiKey };
@@ -199,9 +212,10 @@
     const issue = configurationIssue();
     const manual = ui.provider.value !== "server_default";
     ui.meta.hidden = false;
-    ui.meta.textContent = manual ? [ui.provider.options[ui.provider.selectedIndex].text, ui.model.value.trim(), effortTag(effortChoice())].filter(Boolean).join(" · ") : [state.health.provider, state.health.model].filter(Boolean).join(" · ");
+    ui.meta.textContent = ui.provider.value === "tao" ? "道乃久 · Tao-R1" : manual ? [ui.provider.options[ui.provider.selectedIndex].text, ui.model.value.trim(), effortTag(effortChoice())].filter(Boolean).join(" · ") : [state.health.provider, state.health.model].filter(Boolean).join(" · ");
     if (issue) status(state.execution === "browser" ? "Browser tools loaded" : "Needs configuration", issue, state.execution === "browser" ? "configured" : "error");
     else if (state.verified) status("Chat ready", "A successful response verified the selected model in this conversation.", "ready");
+    else if (ui.provider.value === "tao") status("Tao-R1", "Use your 道乃久 sign-in. No API key needed.", "configured");
     else status("Ready to verify", state.execution === "browser" ? "Browser tools loaded. Send a question to verify your selected model API." : "Backend connected. Send a question to verify the selected model and its API settings.", "configured");
   }
 
@@ -248,6 +262,7 @@
     if (state.busy) ui.notice.textContent = "A model request is running. Its tool trace will appear with the response. You can cancel at any time.";
     else if (!configured) ui.notice.textContent = issue + (localReady ? " Run in browser needs no API key." : "");
     else if (!hasToken) ui.notice.textContent = "Enter your backend access token in Agent connection to send a question.";
+    else if (!state.verified && ui.provider.value === "tao") ui.notice.textContent = "Tao-R1 · Send a question using your 道乃久 account. Sign in at chat.impf.ai if needed.";
     else if (!state.verified) ui.notice.textContent = "Model settings complete. The first successful response will verify chat readiness.";
     else ui.notice.textContent = state.execution === "browser" ? "Chat ready · The selected model API can call the tools running in this browser." : "Chat ready · Questions run through the connected backend and its registered Python tools.";
     if (!state.busy && configured && hasToken && computeOption()) ui.notice.textContent += " Compute agents are on: Python runs on this device’s CPU.";
@@ -289,6 +304,7 @@
     ui.testBox.hidden = !browserMode;
     ui.prepare.hidden = !browserMode || state.health?.runtime_ready === true;
     for (const option of ui.provider.options) if (option.value === "server_default") { option.disabled = browserMode; option.hidden = browserMode; }
+    for (const option of ui.provider.options) if (option.value === "tao") option.disabled = option.hidden = !browserMode || !hasTao;
     ui.executionHelp.textContent = browserMode ? "Computations run in this browser. Your model API decides which tools to use." : "Run the Python reference agent through your own connected E-Agent backend.";
     ui.keyHelp.textContent = browserMode ? "Kept only in this tab and sent directly to your selected API URL. Save and export exclude keys." : "Kept only in this tab. Each request sends it to your E-Agent backend, which calls the API URL below. Trust both endpoints. Remote connections use HTTPS; local connections may use HTTP.";
     ui.apiHelp.textContent = browserMode ? "Use the full endpoint and selected API format. Browser mode requires the endpoint to allow cross-origin requests (CORS)." : "Include the full request path. Use HTTPS and the selected API format. HTTP is allowed for a local endpoint.";
@@ -351,11 +367,12 @@
     // Whether a level can be sent depends on where the request runs, so a change
     // of run mode starts again from the provider's default like the rest.
     ui.effort.value = "";
-    if (mode === "browser" && ui.provider.value === "server_default") {
-      ui.provider.value = "minimax";
-      ui.protocol.value = presets.minimax.protocol;
-      ui.model.value = presets.minimax.model;
-      ui.apiUrl.value = presets.minimax.api_url;
+    if ((mode === "browser" && ui.provider.value === "server_default") || (mode === "backend" && ui.provider.value === "tao")) {
+      const target = mode === "browser" ? browserDefault : "server_default";
+      ui.provider.value = target;
+      ui.protocol.value = presets[target].protocol;
+      ui.model.value = presets[target].model;
+      ui.apiUrl.value = presets[target].api_url;
     }
     updateExecutionFields();
     updateModelFields();
@@ -367,6 +384,12 @@
 
   function updateModelFields() {
     const manual = ui.provider.value !== "server_default";
+    const account = ui.provider.value === "tao";
+    ui.providerHelp.textContent = account ? "Tao-R1 uses the official endpoint. Choose another provider to customize your connection." : "Presets fill the API URL. You can edit the model and URL.";
+    ui.fields.hidden = account;
+    ui.tao.hidden = !account;
+    ui.badge.textContent = account ? "Tao-R1" : manual ? "DIY CONFIG" : "Server";
+    ui.testHelp.textContent = account ? "Checks sign-in and Tao-R1 availability without spending a question." : directTestHelp;
     ui.manual.hidden = !manual;
     ui.serverHelp.hidden = manual;
     ui.protocolField.hidden = ui.provider.value !== "custom";
@@ -448,6 +471,9 @@
     if (!["openai_chat", "anthropic_messages"].includes(value.protocol)) throw new Error("This API format is not supported.");
     if (value.provider !== "custom" && value.protocol !== presets[value.provider].protocol) throw new Error("The template’s API format does not match its provider preset. Use Custom endpoint for another format.");
     if (typeof value.model !== "string" || typeof value.api_url !== "string") throw new Error("Model name and API URL must be text.");
+    if (value.provider === "tao" && (executionMode !== "browser" || value.model !== tao.model || value.api_url !== tao.api_url)) {
+      throw new Error("A Tao-R1 template must use the official browser endpoint and model.");
+    }
     if (value.provider === "server_default") {
       if (value.model !== "" || value.api_url !== "") throw new Error("Server default templates must leave model and API URL empty.");
     } else {
@@ -502,7 +528,7 @@
     clearTestResult();
     syncComposer();
     try {
-      const result = await window.EAgentBrowserRuntime.testConnection({ api_url: profile.api_url, protocol: profile.protocol, signal: controller.signal });
+      const result = await window.EAgentBrowserRuntime.testConnection({ ...(profile.provider === "tao" ? { provider: "tao" } : {}), api_url: profile.api_url, protocol: profile.protocol, signal: controller.signal });
       if (controller.signal.aborted || generation !== state.generation) return;
       showTestResult(verdictKind[result.verdict] || "warn", result.summary, result.advice);
     } catch (error) {
@@ -566,7 +592,7 @@
       if (state.busy || state.connecting) return;
       await applyProfile(profile);
       ui.savedTemplate.value = "";
-      templateFeedback("Template loaded. Enter your API key again; Save keeps a copy on this browser.");
+      templateFeedback(profile.provider === "tao" ? "Tao-R1 template loaded." : "Template loaded. Enter your API key again; Save keeps a copy on this browser.");
     } catch (error) { templateFeedback(error instanceof SyntaxError ? "This file is not valid JSON." : error.message, true); }
   }
 
@@ -913,7 +939,7 @@
       addTrace(article, data.transcript, data);
       state.history.push({ role: "user", content: message }, { role: "assistant", content: data.answer });
       state.verified = data.completion_verified === true;
-      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = [data.model_config.provider, data.model_config.model, effortTag(data.model_config.reasoning_effort)].filter((value) => typeof value === "string" && value).join(" · ");
+      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = data.model_config.provider === "tao" ? "道乃久 · Tao-R1" : [data.model_config.provider, data.model_config.model, effortTag(data.model_config.reasoning_effort)].filter((value) => typeof value === "string" && value).join(" · ");
       if (state.verified) status("Chat ready", state.execution === "browser" ? "A real response completed through your selected API and E-Agent’s browser tool loop." : "A real model response completed through the connected E-Agent backend.", "ready");
       else status("Ready to verify", "A response was returned, but model completion was not verified. Review the trace.", "configured");
     } catch (error) {
@@ -1042,7 +1068,7 @@
       const mark = window.EAgentBrowserRuntime.OPEN_HISTORY_MARK || "";
       state.history.push({ role: "user", content: message }, { role: "assistant", content: mark + data.answer });
       state.verified = data.completion_verified === true;
-      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = [data.model_config.provider, data.model_config.model, effortTag(data.model_config.reasoning_effort)].filter((value) => typeof value === "string" && value).join(" · ");
+      if (data.model_config && typeof data.model_config === "object") ui.meta.textContent = data.model_config.provider === "tao" ? "道乃久 · Tao-R1" : [data.model_config.provider, data.model_config.model, effortTag(data.model_config.reasoning_effort)].filter((value) => typeof value === "string" && value).join(" · ");
       if (state.verified) status("Chat ready", "Your selected model API answered. This answer used no E-Agent tool and cites no evidence; send the same question with Send question for an answer built from the bundle.", "ready");
       else status("Ready to verify", "A response was returned, but model completion was not verified. Review the trace.", "configured");
     } catch (error) {
@@ -1147,7 +1173,7 @@
     const template = templates[Number(ui.savedTemplate.value)];
     if (ui.savedTemplate.value !== "" && template) {
       await applyProfile(template);
-      templateFeedback("Template loaded. Enter your API key again.");
+      templateFeedback(template.provider === "tao" ? "Tao-R1 template loaded." : "Template loaded. Enter your API key again.");
     }
   });
   ui.testButton.addEventListener("click", testConnection);
@@ -1198,7 +1224,7 @@
 
   async function initialize() {
     setupStructures();
-    applyProfile({ provider: "minimax", ...presets.minimax });
+    applyProfile({ provider: browserDefault, ...presets[browserDefault] });
     updateExecutionFields();
     ui.feedback.textContent = "";
     loadTemplates();

@@ -102,7 +102,72 @@
     return asked;
   }
 
+  // Each call owns its hidden frame and a one-use message port. The frame handles
+  // sign-in on the chat origin. It only returns status codes and response bytes.
+  // No capability, cookie, credential or proxy URL ever comes from a template.
+  const TAO = Object.freeze({ provider: "tao", protocol: "openai_chat", model: "Tao-R1", api_url: "https://chat-api.impf.ai/v1/chat/completions" });
+  function taoError(status) {
+    if (status === 401) return "Sign in to 道乃久 at chat.impf.ai, then return here and retry.";
+    if (status === 403) return "Access denied. Check your 道乃久 sign-in and browser settings.";
+    if (status === 429) return "Tao-R1 rate or account limit reached. Check your quota on chat.impf.ai.";
+    return "Tao-R1 could not complete this request. Check your connection and retry.";
+  }
+  function taoRequest(op, { body, turn, signal } = {}) {
+    if (root.location?.origin !== "https://enzyme.impf.ai") throw new Error("Use Tao-R1 on https://enzyme.impf.ai.");
+    checkSignal(signal);
+    return new Promise((resolve) => {
+      const origin = "https://chat.impf.ai";
+      const frame = document.createElement("iframe");
+      frame.title = "道乃久 · Tao-R1";
+      frame.hidden = true;
+      const { port1, port2 } = new MessageChannel();
+      let stream, closed = false;
+      const timer = setTimeout(() => finish(504), op === "chat" ? SILENCE_MS : 25000);
+      function abort() { finish(499); }
+      function finish(status) {
+        if (closed) return;
+        closed = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        if (status !== 200) port1.postMessage("cancel");
+        port1.close();
+        frame.remove();
+        if (stream) {
+          if (status === 200) stream.close();
+          else stream.error(new Error(taoError(status)));
+        } else resolve(new Response(status === 200 ? "" : taoError(status), { status }));
+      }
+      signal?.addEventListener("abort", abort, { once: true });
+      port1.onmessageerror = () => finish(502);
+      port1.onmessage = ({ data }) => {
+        if (closed) return;
+        if (data?.stream === true && data.status === 200 && op === "chat" && !stream) {
+          clearTimeout(timer);
+          resolve(new Response(new ReadableStream({
+            start(controller) { stream = controller; },
+            cancel() { stream = null; finish(499); },
+          }), { headers: { "Content-Type": "text/event-stream" } }));
+        } else if (stream && data?.chunk instanceof Uint8Array) stream.enqueue(data.chunk);
+        else if (stream && data?.done) finish(200);
+        else if (op === "check" && data?.status === 200) finish(200);
+        else finish(Number.isInteger(data?.status) && data.status >= 400 && data.status < 600 ? data.status : 502);
+      };
+      frame.addEventListener("load", () => {
+        if (!closed) frame.contentWindow.postMessage({ type: "eagent.tao.v1", op, body, turn }, origin, [port2]);
+      }, { once: true });
+      frame.addEventListener("error", () => finish(503), { once: true });
+      frame.src = origin + "/api/eagent";
+      document.body.append(frame);
+    });
+  }
+
   function modelConfiguration(value) {
+    if (value?.provider === TAO.provider) {
+      if (root.location?.origin !== "https://enzyme.impf.ai" || Object.keys(value).length !== 4 ||
+          !Object.entries(TAO).every(([k, v]) => value[k] === v)) throw new Error("Invalid Tao-R1 account configuration.");
+      // One user message can require more than one model request.
+      return { ...TAO, turn: crypto.randomUUID() };
+    }
     const fields = ["provider", "protocol", "api_key", "model", "api_url"];
     const extra = object(value) ? Object.keys(value).filter((name) => !fields.includes(name)) : [];
     if (!object(value) || extra.some((name) => name !== "reasoning_effort") || fields.some((name) => !Object.hasOwn(value, name) || typeof value[name] !== "string" || !value[name].trim())) throw new Error("Model settings require provider, API format, API key, model name and full API URL.");
@@ -221,7 +286,7 @@
   // arrives, so a provider that is still sending keeps its request alive
   // however long the whole answer takes. `onStream`, when given, receives each
   // decoded piece of a streamed body.
-  async function readRequest(url, options, { signal, timeout = SILENCE_MS, limit = MAX_RESPONSE_BYTES, reference = false, onStream } = {}) {
+  async function readRequest(url, options, { signal, taoTurn, timeout = SILENCE_MS, limit = MAX_RESPONSE_BYTES, reference = false, onStream } = {}) {
     checkSignal(signal);
     const controller = new AbortController();
     let timedOut = false;
@@ -247,7 +312,11 @@
     try {
       return await Promise.race([abortPromise, (async () => {
         let response;
-        try { response = await fetch(url, { ...options, signal: controller.signal, credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer", mode: reference ? "same-origin" : "cors" }); }
+        try {
+          response = taoTurn
+            ? await taoRequest("chat", { body: options.body, turn: taoTurn, signal: controller.signal })
+            : await fetch(url, { ...options, signal: controller.signal, credentials: "omit", cache: "no-store", redirect: "error", referrerPolicy: "no-referrer", mode: reference ? "same-origin" : "cors" });
+        }
         catch (error) {
           if (controller.signal.aborted) { checkSignal(signal); throw timedOut ? silent() : cancelled(); }
           throw new Error(reference ? "Could not load the local reference bundle. Reload the page and check its published files." : "The browser could not reach this model API. Its CORS policy, a blocked redirect, network access, or browser restrictions may prevent direct requests. Use a CORS-enabled API URL or choose Backend mode.");
@@ -808,7 +877,7 @@
       // conversation.
       Object.assign(body, { system, max_tokens: OPENING_OUTPUT_LIMIT, stream: true });
     } else {
-      headers.Authorization = "Bearer " + config.api_key;
+      if (config.provider !== TAO.provider) headers.Authorization = "Bearer " + config.api_key;
       body.messages.unshift({ role: "system", content: system });
       // No output limit is sent here, and that is the point: in the
       // chat-completions format the field is optional, so leaving it out lets
@@ -845,7 +914,7 @@
       }) : null;
       try {
         ({ response, text } = await readRequest(config.api_url, { method: "POST", headers, body: serialized },
-          { signal, limit: body.stream ? MAX_STREAM_BYTES : MAX_RESPONSE_BYTES, onStream: stream ? (piece) => stream.push(piece) : undefined }));
+          { signal, taoTurn: config.turn, limit: body.stream ? MAX_STREAM_BYTES : MAX_RESPONSE_BYTES, onStream: stream ? (piece) => stream.push(piece) : undefined }));
       } catch (error) { throw arrived(error, stream, started, config); }
       if (response.ok) break;
       stream = null;
@@ -954,7 +1023,13 @@
     return found ? found.trim().slice(0, 200) : "";
   }
 
-  async function testConnection({ api_url, protocol, signal } = {}) {
+  async function testConnection({ api_url, protocol, signal, provider } = {}) {
+    if (provider === TAO.provider) {
+      const { status } = await taoRequest("check", { signal });
+      return { status, verdict: status === 200 ? "reachable" : "blocked",
+        summary: status === 200 ? "Signed in · Tao-R1 is available." : taoError(status),
+        advice: "Only the session and model availability were checked. No question was sent." };
+    }
     checkSignal(signal);
     if (!["openai_chat", "anthropic_messages"].includes(protocol)) throw new Error("Choose a supported API format.");
     const endpoint = resolveEndpoint(checkedUrl(api_url).href, protocol);
@@ -1326,5 +1401,5 @@
     documented: tunable,
   });
 
-  root.EAgentBrowserRuntime = Object.freeze({ prepare, chat, openChat, testConnection, local, OPEN_HISTORY_MARK, reasoningEffort: effortSettings });
+  root.EAgentBrowserRuntime = Object.freeze({ tao: TAO, prepare, chat, openChat, testConnection, local, OPEN_HISTORY_MARK, reasoningEffort: effortSettings });
 })();

@@ -1422,6 +1422,165 @@ test("text beside a native call is the reply, and the call is not added to it", 
   assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, undefined);
 });
 
+// ---- native calls beside text ---------------------------------------------------
+// A model that is offered tools often says what it is about to do and then
+// calls them, in the one reply: a sentence of text and the model's own tool
+// calls, finish_reason tool_calls. The sentence is not the agent's JSON, and it
+// is not an answer either, because the model is waiting for the results. This
+// is the reply that arrived as "malformed JSON in the agent protocol" for
+// 帮我挖掘一下能够选择性实现单端代谢产物的3位羟基糖苷化的糖基转移酶 -- 3,668
+// characters of reasoning, 94 of text, four calls through the provider's own
+// channel, finish reason tool_calls and no end-of-stream marker -- because the
+// text was taken for the reply and the calls were dropped.
+const PREFACE = "我来帮您挖掘能够选择性实现单端代谢产物3位羟基糖苷化的糖基转移酶。先查看参考数据库的概况、动力学记录、结构条目和活性构建体，再逐项核对证据，最后列出有依据的候选酶及其局限和下一步实验建议。";
+const FOUR = ["reference_summary", "list_kinetic_records", "list_structure_entries", "list_activity_constructs"];
+const besideText = (text, { names = FOUR, done = false, arguments: args = "{}" } = {}) => m4wire([
+  ...slices("权衡".repeat(1834), 400).map((part) => m4({ reasoning_content: part })),
+  ...slices(text, 24).map((part) => m4({ content: part })),
+  ...names.flatMap((name, index) => [
+    m4({ tool_calls: [{ index, id: "call_function_x_" + (index + 1), type: "function", function: { name, arguments: "" } }] }),
+    m4({ tool_calls: [{ index, function: { arguments: args } }] }),
+  ]),
+  m4({}, "tool_calls"),
+], { done });
+
+test("native calls beside a sentence of text are the model's tool calls, and the sentence is that turn's reasoning", async () => {
+  assert.equal(PREFACE.length, 94, "the length the failing report gave");
+  let turn = 0;
+  const { runtime, calls } = harness(() => (turn++ === 0 ? besideText(PREFACE) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(sent(calls).length, 2, "one request for the calls and one for the answer: nothing was asked again");
+  assert.equal(result.transcript.format_corrections, undefined);
+  assert.equal(result.transcript.tool_calls_made, 4);
+  const [first, second] = result.transcript.turns;
+  assert.deepEqual(plain(first.requested), FOUR);
+  assert.deepEqual(plain(first.results.map((entry) => entry.ok)), [true, true, true, true], JSON.stringify(first.results.map((entry) => entry.refusal)));
+  assert.equal(first.reasoning, PREFACE, "the model's own sentence, word for word");
+  assert.equal(first.provider_reply.read_as_tool_calls, 4);
+  assert.equal(first.provider_reply.text_beside_calls, 94, "the run says text came with the calls, and how much");
+  assert.equal(first.provider_reply.answer_chars, 94);
+  assert.equal(first.provider_reply.thinking_chars, 3668);
+  assert.equal(first.provider_reply.finish_reason, "tool_calls");
+  assert.equal(first.provider_reply.end_marker, false);
+  assert.equal(second.provider_reply.read_as_tool_calls, undefined);
+  assert.match(result.transcript.caveat, /called 4 tools through the provider’s own tool-call channel/);
+  assert.match(result.transcript.caveat, /text it wrote beside the calls is kept as that turn’s reasoning and was not taken for the answer/);
+  // What the model sees next is the agent's own format: its sentence and its calls.
+  const next = JSON.parse(sent(calls)[1].messages.at(-2).content);
+  assert.equal(next.reasoning, PREFACE);
+  assert.deepEqual(plain(next.tool_calls.map((call) => call.interface)), FOUR);
+  assert.match(sent(calls)[1].messages.at(-1).content, /^Tool results:/);
+});
+
+test("the calls are the reply whichever way the provider sent them: one JSON body, and the text of any length", async () => {
+  const documented = (content) => ({ ...M4, object: "chat.completion", choices: [{ finish_reason: "tool_calls", index: 0, message: {
+    content, reasoning_content: "The user is asking for the summary.", role: "assistant", name: "MiniMax AI", audio_content: "",
+    tool_calls: [{ id: "call_function_a1_1", type: "function", function: { name: "reference_summary", arguments: "{}" }, index: 0 }] } }] });
+  for (const text of ["先看摘要。", "Let me start with the summary of the reference set.\n\nThen I will check the records.", "x".repeat(5000)]) {
+    let turn = 0;
+    const { runtime } = harness(() => (turn++ === 0 ? json(documented(text), 200) : m4wire([m4({ content: READY }, "stop")])));
+    const result = await ask(runtime);
+    assert.equal(result.transcript.tool_calls_made, 1, text.slice(0, 20));
+    assert.equal(result.transcript.turns[0].reasoning, text);
+    assert.equal(result.transcript.turns[0].provider_reply.streamed, false);
+    assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, text.length);
+  }
+});
+
+test("whitespace around the sentence beside the calls is not part of it", async () => {
+  const sentence = "先查看摘要。";
+  let turn = 0;
+  const { runtime } = harness(() => (turn++ === 0 ? besideText("\n\n  " + sentence + "  \n", { names: ["reference_summary"] }) : m4wire([m4({ content: READY }, "stop")])));
+  // MiniMax's own text is already trimmed where its thinking is cut out of it;
+  // another provider's is not, so this is the one that proves the trim here.
+  for (const provider of ["minimax_cn", "openai"]) {
+    turn = 0;
+    const result = await ask(runtime, { provider });
+    assert.equal(result.transcript.turns[0].reasoning, sentence, provider);
+    assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, sentence.length, provider);
+  }
+});
+
+test("an Anthropic text block beside tool_use blocks is read the same way", async () => {
+  const events = [
+    { type: "message_start", message: { content: [] } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "I will start with the reference summary." } },
+    { type: "content_block_stop", index: 0 },
+    { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_01", name: "reference_summary", input: {} } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{}" } },
+    { type: "message_delta", delta: { stop_reason: "tool_use" } },
+    { type: "message_stop" },
+  ];
+  let turn = 0;
+  const { runtime } = harness(() => (turn++ === 0 ? sse(events) : sse(messageChunks(READY))));
+  const result = await runtime.chat({ message: "Summarise the reference set.", model_config: config({ provider: "anthropic", protocol: "anthropic_messages", api_url: "https://api.anthropic.com/v1/messages" }) });
+  assert.equal(result.transcript.tool_calls_made, 1);
+  assert.equal(result.transcript.turns[0].reasoning, "I will start with the reference summary.");
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, 1);
+  assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, "I will start with the reference summary.".length);
+});
+
+test("text that is the agent's own reply still wins over a call beside it, however it is written", async () => {
+  // The agent's JSON, fenced JSON, and calls written out as text are replies in
+  // the agent's own formats. A native call beside one of them is not added.
+  const written = 'reference_summary\n{}';
+  for (const text of [READY, "```json\n" + READY + "\n```", JSON.stringify({ tool_calls: [{ interface: "reference_summary", arguments: {}, rationale: "" }] }), written]) {
+    let turn = 0;
+    const { runtime, calls } = harness(() => (turn++ === 0 ? besideText(text, { names: ["list_kinetic_records"] }) : m4wire([m4({ content: READY }, "stop")])));
+    const result = await ask(runtime);
+    const first = result.transcript.turns[0];
+    assert.deepEqual(plain(first.requested), text === READY || text.startsWith("```") ? [] : ["reference_summary"], text.slice(0, 30));
+    assert.equal(first.provider_reply.read_as_tool_calls, undefined, "the native call was not read: " + text.slice(0, 30));
+    assert.equal(first.provider_reply.text_beside_calls, undefined);
+    assert.ok(!result.transcript.turns.some((entry) => (entry.requested || []).includes("list_kinetic_records")), "and was not run");
+    assert.ok(sent(calls).length <= 2);
+  }
+});
+
+test("the sentence kept as reasoning meets the numeric guard like any reasoning, and its calls are not run until it passes", async () => {
+  // Reading the calls must not be a way round the guard: the same words in the
+  // agent's own JSON would be refused, and are refused here.
+  const claim = "The measured kcat is 30 s-1 for this enzyme, so I will look it up now.";
+  let turn = 0;
+  const { runtime, calls } = harness(() => (turn++ === 0 ? besideText(claim, { names: ["reference_summary"] }) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.transcript.guard_corrections, 1, "the guard refused it once and the model was told why");
+  assert.equal(result.transcript.tool_calls_made, 0, "the refused reply's calls were not run");
+  assert.equal(result.transcript.turns[0].guard.refused, true);
+  assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, claim.length);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(sent(calls).length, 2);
+});
+
+test("calls beside text whose arguments are not a JSON object stop the run by name, without saying the model wrote no answer", async () => {
+  for (const bad of ['{"enzyme_id": ', "[1, 2]", '"text"']) {
+    const { error, turn: failed } = await failureOf(() => besideText("先查询这条动力学记录。", { names: ["kinetic_record"], arguments: bad }));
+    assert.match(error.message, /called “kinetic_record” through the provider’s own channel beside text that was not in the agent’s format, but its arguments are not a JSON object, so nothing was run/, bad);
+    assert.doesNotMatch(error.message, /wrote no answer/);
+    assert.equal(failed.provider_reply.tool_calls, 1);
+  }
+});
+
+test("a sentence of text with no call is still not read as a reply, and is asked for again", async () => {
+  let turn = 0;
+  const { runtime, calls } = harness(() => (turn++ === 0 ? m4wire([m4({ content: PREFACE }, "stop")]) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.transcript.format_corrections, 1);
+  assert.equal(result.transcript.turns[0].protocol_error, "The provider returned malformed JSON in the agent protocol.");
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, undefined);
+  assert.equal(result.transcript.tool_calls_made, 0);
+  assert.equal(sent(calls).length, 2);
+});
+
+test("open mode keeps the text of a reply that also called a tool: it has no tool to run", async () => {
+  const { runtime } = harness(() => besideText("Here is my answer, written as text."));
+  const result = await runtime.openChat({ message: "Where would you start?", model_config: m4config() });
+  assert.match(result.answer, /Here is my answer, written as text\./);
+});
+
 test("open mode runs no tool: a native call there is refused in words, and the reply is still described", async () => {
   const { runtime, calls } = harness(() => m4wire(m4call()));
   const error = await runtime.openChat({ message: "Where would you start?", model_config: m4config() }).then(() => { throw new Error("must fail"); }, (caught) => caught);

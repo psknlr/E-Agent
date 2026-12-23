@@ -791,12 +791,17 @@
   // turn and goes through the same registry and the same argument checks as
   // any other. Nothing is filled in: an empty argument string is no arguments,
   // and arguments that are not a JSON object stop the run, naming the tool.
-  function toolTurn(calls) {
-    return JSON.stringify({ tool_calls: calls.map((call) => {
-      if (!call.name) throw new Error("The model called a tool through the provider’s own channel without naming it, and wrote no answer, so nothing was run.");
+  //
+  // A model that is offered tools often says what it is about to do and then
+  // calls them, in the one reply. That sentence is not an answer, because the
+  // model is waiting for the results; it is the turn's own reasoning, word for
+  // word, and is checked by the numeric guard like any other reasoning.
+  function toolTurn(calls, reasoning = "") {
+    return JSON.stringify({ ...(reasoning ? { reasoning } : {}), tool_calls: calls.map((call) => {
+      if (!call.name) throw new Error("The model called a tool through the provider’s own channel without naming it" + (reasoning ? "" : ", and wrote no answer") + ", so nothing was run.");
       let args = {};
       if (call.arguments.trim()) { try { args = JSON.parse(call.arguments); } catch (_) { args = null; } }
-      if (!object(args)) throw new Error("The model called “" + call.name + "” through the provider’s own channel and wrote no answer, but its arguments are not a JSON object, so nothing was run.");
+      if (!object(args)) throw new Error("The model called “" + call.name + "” through the provider’s own channel" + (reasoning ? " beside text that was not in the agent’s format" : " and wrote no answer") + ", but its arguments are not a JSON object, so nothing was run.");
       return { interface: call.name, arguments: args, rationale: "" };
     }) });
   }
@@ -842,10 +847,15 @@
         }
       }
     }
-    if (typeof content === "string" && content.trim()) return content;
+    const written = typeof content === "string" ? content.trim() : "";
+    // Text in the agent's own format is the reply, whatever else came with it: a
+    // call beside it is not added to it. Any other text beside the model's own
+    // calls is not an answer, so the calls are the reply and the text is kept.
+    if (written && !(calls.length && tools && !agentFormat(written, tools))) return content;
     if (calls.length && tools) {
-      const turn = toolTurn(calls);
+      const turn = toolTurn(calls, written);
       facts.read_as_tool_calls = calls.length;
+      if (written) facts.text_beside_calls = written.length;
       return turn;
     }
     throw new Error(emptyReply(config, facts, unclosed, tools));
@@ -879,9 +889,11 @@
     return error;
   }
 
-  // `hooks.tools` says whether a tool call the model makes through the
-  // provider's own channel may be read as the agent's own: true when tools were
-  // offered, false for the open answer, which has none to run.
+  // `hooks.tools` is the names of the tools this request offers, or false for
+  // the open answer, which has none to run. A tool call the model makes
+  // through the provider's own channel may be read as the agent's own only when
+  // tools were offered, and `names` tell a reply in the agent's own format from
+  // text that is not one.
   async function complete(config, system, messages, signal, hooks = {}) {
     const { onAdapt, onStream, onReply, tools = false } = hooks;
     const started = Date.now();
@@ -1036,6 +1048,12 @@
       at = end;
     }
     return calls.length ? calls : null;
+  }
+
+  // Whether `text` is already a reply in one of the agent's own formats: its
+  // JSON, or calls written out as text. `names` are the tools this run offers.
+  function agentFormat(text, names) {
+    try { parseTurn(text); return true; } catch (_) { return textCalls(text, names) !== null; }
   }
 
   function boundedResult(result, call) {
@@ -1230,7 +1248,9 @@
   // of the reply that the model did not write in so many words.
   function nativeCallNote(turns) {
     const read = turns.reduce((sum, turn) => sum + (Number.isInteger(turn.provider_reply?.read_as_tool_calls) ? turn.provider_reply.read_as_tool_calls : 0), 0);
-    return read ? " The model called " + (read === 1 ? "a tool" : read + " tools") + " through the provider’s own tool-call channel instead of writing the agent’s JSON reply; the agent read " + (read === 1 ? "that call" : "those calls") + " as ordinary tool calls and ran " + (read === 1 ? "it" : "them") + " through the same read-only registry, with the same argument checks." : "";
+    const text = turns.some((turn) => Number.isInteger(turn.provider_reply?.text_beside_calls) && turn.provider_reply.text_beside_calls > 0);
+    return read ? " The model called " + (read === 1 ? "a tool" : read + " tools") + " through the provider’s own tool-call channel instead of writing the agent’s JSON reply; the agent read " + (read === 1 ? "that call" : "those calls") + " as ordinary tool calls and ran " + (read === 1 ? "it" : "them") + " through the same read-only registry, with the same argument checks."
+      + (text ? " The text it wrote beside the calls is kept as that turn’s reasoning and was not taken for the answer." : "") : "";
   }
   // Likewise a tool call the model wrote out as text.
   function textCallNote(turns) {
@@ -1335,7 +1355,7 @@
         try {
           progress("Calling " + providerLabel(config) + " · agent turn " + (index + 1) + retried() + "…");
           raw = await complete(config, system, messages, controller.signal, {
-            tools: true,
+            tools: tools.toolNames(),
             onAdapt: (change) => {
               if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
               progress(providerLabel(config) + " refused that request and asked for a change; the agent " + change + " and sent it again…");

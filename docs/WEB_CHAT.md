@@ -525,12 +525,26 @@ is the case this matters most for.
 **A model that calls a tool the provider's way.** The agent describes its tools
 in the system prompt as `name`, `description` and `parameters` — which is
 exactly how a function definition looks — so a model trained to call functions
-may answer with a native tool call (`finish_reason: "tool_calls"`, an empty
-`content`) instead of the agent's JSON. When a reply carries **no answer text**
-and does carry such a call, the page reads the call as the agent's own tool-call
+may answer with a native tool call (`finish_reason: "tool_calls"`) instead of
+the agent's JSON, often after a sentence saying what it is about to do. When a
+reply carries such a call, the page reads the call as the agent's own tool-call
 turn and runs it through the same registry with the same argument checks:
 
-- text beside a call always wins; a call is read only when there is no answer;
+- **text in the agent's own format wins.** If the text is the agent's JSON, JSON
+  in a code fence, or calls written out as text (below), it is the reply and a
+  native call beside it is not added to it;
+- **any other text beside a call is not an answer**, because the model is
+  waiting for the call's result. The call is the reply, and the text is kept,
+  word for word, as that turn's `reasoning`. It meets the numeric guard like any
+  reasoning, and a refused reply's calls are not run. The turn records
+  `provider_reply.text_beside_calls` (how many characters), and the run's notice
+  says the text was kept and not taken for the answer. Before this, such a reply
+  was read as the text alone and failed as *malformed JSON in the agent protocol*
+  while its calls were thrown away — a question in Chinese about
+  glycosyltransferases did exactly that, with a 94-character preface, four calls
+  and 3,668 characters of reasoning;
+- a request that offers no tools (the open answer) has no call to read, so its
+  text is the reply as before;
 - an unknown tool is refused by the registry like any other;
 - arguments that are not a JSON object, or a call without a name, stop the run
   and name the tool — nothing is filled in, and an empty argument string means

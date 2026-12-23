@@ -248,6 +248,9 @@ def _read_note(turns: Sequence[Mapping[str, Any]]) -> str:
                      + ("it as an ordinary tool call" if one else "them as ordinary tool calls")
                      + " and ran " + ("it" if one else "them")
                      + " through the same read-only registry, with the same argument checks")
+    if total("text_beside_calls"):
+        note += ("; the text it wrote beside the calls is kept as that turn's reasoning "
+                 "and was not taken for the answer")
     return note
 
 

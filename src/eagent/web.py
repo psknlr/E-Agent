@@ -15,7 +15,6 @@ import json
 import mimetypes
 import os
 from pathlib import Path
-import re
 import socket
 import threading
 from dataclasses import dataclass
@@ -24,7 +23,7 @@ from typing import Any, Iterable, Sequence
 from urllib.parse import unquote, urlsplit
 
 from .harness.llm import (EXCERPT_CHARS, REASONING_EFFORTS, LLMClient, LLMError, NumericGuard,
-                         UnreadableReply, text_tool_calls)
+                         UnreadableReply, protocol_problem, tool_names)
 from .harness.providers import PROVIDERS, build_client
 from .harness.request_client import RequestModelClient, RequestModelConfig, redact_credentials
 from .harness.toolloop import LoopLimits, SYSTEM_PROMPT, ToolLoop, reference_tools
@@ -171,42 +170,11 @@ class _JSONProtocolClient(LLMClient):
             raise LLMError(f"The provider request failed: {exc}") from exc
         if not isinstance(raw, str):
             raise LLMError("The provider returned no text in the agent's JSON protocol.")
-        text = raw.strip()
-        fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-        if fence:
-            text = fence.group(1).strip()
-        try:
-            turn = json.loads(text)
-        except (ValueError, RecursionError) as exc:
-            # Calls written out as text are the loop's to read (text_tool_calls).
-            if text_tool_calls(raw, [tool["name"] for tool in tools or ()]) is not None:
-                return raw
-            raise self._unreadable("The provider returned malformed JSON in the agent protocol.",
-                                   "it is not valid JSON", raw, exc) from exc
-        fields = {"reasoning", "questions", "tool_calls"}
-        unsupported = ("it is not a JSON object made only of the fields reasoning, "
-                       "questions and tool_calls")
-        if not isinstance(turn, dict) or not set(turn).intersection(fields):
-            raise self._unreadable("The provider returned no recognized agent JSON fields.",
-                                   unsupported, raw)
-        if set(turn) - fields:
-            raise self._unreadable("The provider returned unsupported agent JSON fields.",
-                                   unsupported, raw)
-        if "reasoning" in turn and not isinstance(turn["reasoning"], str):
-            raise self._unreadable("The provider's agent reasoning must be a string.",
-                                   '"reasoning" must be a string', raw)
-        questions = turn.get("questions", [])
-        if not isinstance(questions, list) or any(not isinstance(q, str) for q in questions):
-            raise self._unreadable("The provider's agent questions must be an array of strings.",
-                                   '"questions" must be an array of strings', raw)
-        calls = turn.get("tool_calls", [])
-        if not isinstance(calls, list) or any(
-                not isinstance(call, dict) or not isinstance(call.get("interface"), str)
-                or not call["interface"] or not isinstance(call.get("arguments", {}), dict)
-                or not isinstance(call.get("rationale", ""), str) for call in calls):
-            raise self._unreadable("The provider returned an invalid agent tool call.",
-                                   'a tool call in it is not {"interface": <tool name>, '
-                                   '"arguments": {…}, "rationale": <text>}', raw)
+        # The one definition of a reply in the agent's protocol, which the
+        # provider clients also use to tell it from text beside a tool call.
+        problem = protocol_problem(raw, tool_names(tools) or ())
+        if problem is not None:
+            raise self._unreadable(problem.message, problem.problem, raw, problem.cause) from problem.cause
         return raw
 
 

@@ -246,17 +246,26 @@ was; the browser port does the same
 - **Reasoning is never the answer**, and an empty reply is **not retried
   silently**: the contract is unchanged, and a second long request is the
   caller's decision.
-- **A native tool call is the agent's own call, when there is no answer.** The
-  system prompt lists the tools as `name`, `description` and `parameters`,
-  which is how a function definition looks, so a model trained to call
-  functions may answer with `tool_calls` (OpenAI wire format, streamed by index
-  or whole) or a `tool_use` block (Anthropic) and an empty `content`. That call
-  becomes the agent's `{"tool_calls": [...]}` turn and runs through the same
-  registry and argument checks, and the transcript says it arrived that way.
-  Text beside the call wins, an unknown tool is refused by the registry,
+- **A native tool call is the agent's own call.** The system prompt lists the
+  tools as `name`, `description` and `parameters`, which is how a function
+  definition looks, so a model trained to call functions may answer with
+  `tool_calls` (OpenAI wire format, streamed by index or whole) or a `tool_use`
+  block (Anthropic), often after a sentence saying what it is about to do. That
+  call becomes the agent's `{"tool_calls": [...]}` turn and runs through the
+  same registry and argument checks, and the transcript says it arrived that
+  way. Text in the agent's own format — its JSON, JSON in a fence, or calls
+  written out as text — is the reply, and a native call beside it is not added.
+  Any other text beside a call is not an answer (the model is waiting for the
+  result), so it is kept, word for word, as that turn's `reasoning`, meets the
+  numeric guard like any reasoning, and is recorded as
+  `provider_reply.text_beside_calls`. This applies whenever the request offered
+  tools (`llm.text_or_calls`); a request that offered none has no call to read,
+  so its text is the reply. An unknown tool is refused by the registry,
   arguments that are not a JSON object or a call with no name stop the run and
   name the tool, and an empty argument string is *no arguments* — nothing is
-  filled in.
+  filled in. `llm.protocol_problem` is the one definition of a reply in the
+  agent's JSON protocol, shared by the web wrapper that refuses a reply that is
+  not one and the clients that tell it from text beside a call.
 - **Other fixes in the same reader.** Content given as an array of typed parts
   is joined (thinking parts are reasoning); a closing whole-message event that
   repeats the deltas is not counted twice; and the stream is split at CRLF, CR

@@ -584,6 +584,12 @@ them in `format_corrections`, and the caveat says so. A run that ends this way
 is reported as *Reply not readable*, not as a problem with the settings: the
 model did answer. The Python backend does the same, with the same wording.
 
+**What the notice shows.** The failure notice quotes how that reply began — the
+first 240 characters of the 400 the transcript keeps on the failed turn
+(`provider_reply.answer_head`) — so a pasted notice says what the model wrote
+without the transcript. A model that is asked again and writes the same thing is
+quoted once, and the later turns say they began the same way.
+
 **What else the reader does.** It reads the last line of a stream even when the
 service sends no trailing newline; it does not count a closing whole-message
 summary on top of the deltas it repeats; and it reads `content` given as an
@@ -947,6 +953,34 @@ export (`scripts/check_live_site.py`). The exact steps for each way, including
 the two repository secrets that one needs and the per-host DNS steps for the
 others, are in [`DEPLOY_ENZYME_IMPF.md`](DEPLOY_ENZYME_IMPF.md). Browser + API mode
 needs no backend; provider CORS still applies from the new origin.
+
+## A tab that is older than the site
+
+The page is one long-lived tab: its scripts are loaded once and run until the tab
+is closed. A tab opened before a fix was deployed therefore keeps running the code
+that had the bug, and what it reports — an error, a transcript — describes a build
+that is no longer served. A report of the same failure, minutes after the fix went
+live, looks exactly like the fix not working. Every script is loaded with a `?v=`
+token that changes with the build, and the page uses it three ways:
+
+- **Every transcript names the build that showed it**: `page_build`, right after
+  `question` and `provider`, in the *Full transcript* view and in the download. A
+  report can say which code it came from.
+- **A tab that is older than the site says so.** When a tab comes to the front
+  (at most once in five minutes), and a few seconds after it loads, the page asks
+  the site for its own page — same origin, uncached, no credentials, no query — and
+  reads the token of `app.js`. If it differs from the one this tab was loaded with,
+  a banner above the message box names both builds and offers **Reload**. Nothing
+  reloads on its own, so a question being typed is never lost.
+- **A failed request looks at once**, not from an earlier check, and when the tab
+  is older it says so under the failure message: *this tab is running build X of the
+  page, and the site now serves build Y; what failed above may already be fixed in
+  it: reload the page and send the question again.*
+
+A site the page cannot read — offline, or a copy of the page with no tokens — says
+nothing either way, and nothing waits on the check for more than three seconds.
+The comparison is by token, so it says the builds are *different*, not which is
+newer. Python-backend mode serves the same page and behaves the same.
 
 ## Status comes from the active runtime
 

@@ -2783,8 +2783,13 @@ def model_providers(probe: bool, allow_network: bool) -> None:
 @click.option("--allow-network/--no-network", default=False,
               help="Required. The question and every tool result are sent to "
                    "the provider.")
-@click.option("--max-turns", default=6, show_default=True, type=int)
-@click.option("--max-calls", default=20, show_default=True, type=int)
+@click.option("--max-turns", default=None, type=click.IntRange(min=1),
+              help="Stop running tools after this many model turns, and ask the model "
+                   "to answer from what it gathered. No limit unless given; a run "
+                   "still ends after 900 s.")
+@click.option("--max-calls", default=None, type=click.IntRange(min=1),
+              help="Stop running tools after this many tool calls, and ask the model "
+                   "to answer from what it gathered. No limit unless given.")
 @click.option("--reasoning-effort", "reasoning_effort", default=None,
               help="MiniMax only: how long the model thinks before it answers -- "
                    "low, medium, high, xhigh or max. Thinking cannot be turned "
@@ -2798,12 +2803,12 @@ def model_providers(probe: bool, allow_network: bool) -> None:
               type=click.IntRange(min=0),
               help="With --strict-citations: how many times a reply the guard "
                    "refuses is handed back to the model, with what was wrong, "
-                   "before the run stops. Each uses one of the turns. 0 stops "
+                   "before the run stops. Each is one more request. 0 stops "
                    "at the first refusal.")
 @click.option("--out", "out_path", type=click.Path(path_type=Path), default=None,
               help="Write the full transcript as JSON.")
 def model_ask(question: str, provider: str, model_id: str, allow_network: bool,
-              max_turns: int, max_calls: int, reasoning_effort: str | None,
+              max_turns: int | None, max_calls: int | None, reasoning_effort: str | None,
               strict_citations: bool, max_corrections: int,
               out_path: Path | None) -> None:
     """Ask a model a question about the reference set, through read-only tools.

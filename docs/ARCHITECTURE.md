@@ -156,13 +156,20 @@ sentence: the same value, to no more digits than the sentence gives, in the unit
 it was written with, and never a zero. A refusal names the citation it is about
 and the nearest names that exist; it never repairs the answer.
 
-A refused reply is not the end of a run while a turn is left. `ToolLoop` (and
-its browser port) discards the reply, runs none of its tool calls, sends the
+A refused reply is not the end of a run while a correction is left. `ToolLoop`
+(and its browser port) discards the reply, runs none of its tool calls, sends the
 model the guard's own findings and checks the next reply from scratch, at most
 `LoopLimits.max_corrections` (2) times. The refused replies stay in the
 transcript, `guard_corrections` counts them and the caveat says that the answer
 shown was corrected. A model still refused after that ends the run, and the
 refused reply is never served as the answer.
+
+The number of turns and of tool calls in a run is not limited unless a caller
+sets a limit. What bounds a run is its time, the size of a request, and a model
+that only repeats itself; a bound that is reached stops the *tools*, not the
+run: the model is sent one more request, to answer from what it gathered, and no
+tool is run for that reply (`wrapped_up` in the transcript;
+[`WEB_CHAT.md`](WEB_CHAT.md#how-many-turns-and-tool-calls-a-run-may-take)).
 
 **`ModelTurn`** restricts a response to three shapes and nothing else:
 `tool_calls` (only against registered interfaces), `hypotheses` (each needing

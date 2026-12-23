@@ -368,8 +368,10 @@ So the page bounds **silence, not duration**:
   arrived is discarded rather than shown as if it were a complete answer. For a
   MiniMax model whose thinking can be shortened, the notice ends with a sentence
   naming [Reasoning effort](#reasoning-effort-for-minimax-models).
-- **900 s for a whole run** of up to six turns. This is a bound on a runaway
-  loop, not on a model that takes its time.
+- **900 s for the tools in a run.** This is a bound on a runaway loop, not on a
+  model that takes its time. When it is reached the agent stops running tools
+  and asks the model for its answer, which may take up to 300 s more; see
+  [How many turns and tool calls a run may take](#how-many-turns-and-tool-calls-a-run-may-take).
 
 While a request is in flight the page says what is actually arriving — *The
 model is thinking… 4,210 characters so far*, then *Receiving the answer from
@@ -388,13 +390,126 @@ page therefore reads a stream up to **16 MiB** and an unstreamed body up to
 Backend mode is bounded the same way. The Python clients stream too, and
 because `urllib` applies its timeout to each socket read, streaming turns
 their timeout into the same silence bound (`PROVIDER_SILENCE_SECONDS`, 120 s);
-the backend tool loop allows a whole run of 900 s
+the backend tool loop asks for the answer after 900 s
 ([`MODELS.md`](MODELS.md#how-long-a-call-may-take)).
 
 > Earlier versions waited 60 s for a whole, unstreamed reply and then reported
 > *The model API request timed out; no completion was verified* with an empty
 > answer and no tool calls. A reasoning model answering an open-ended design
 > question exceeds 60 s routinely, so that ceiling ended runs that were working.
+
+## How many turns and tool calls a run may take
+
+**There is no number.** Earlier versions stopped a question after six model
+turns, four tool calls in a turn and twenty in all. A question that needed a
+twenty-first call ended with an empty answer: the tools had run, the model had
+never been asked to answer from them, and the page reported *The total limit of
+20 tool calls was reached*. The model now asks for as many tool calls, over as
+many turns, as the question takes (a long glycosyltransferase search, a
+structure and conservation survey), and the page shows each of them.
+
+What bounds a run instead:
+
+| Bound | Value | When it is reached |
+| --- | --- | --- |
+| Time | 900 s for the run, checked between requests and between tool calls, never in the middle of one | The agent stops running tools and asks for the answer. That request may take up to 300 s more; a request still open then is ended, and the message says so. |
+| Request size | 256 KiB of JSON per request | The oldest tool results are left out of what is sent ([below](#when-a-conversation-is-longer-than-a-request-may-be)). |
+| A model that repeats itself | three turns in a row asking only for calls already made, with the same arguments | The agent stops running tools and asks for the answer. |
+| A limit that is set | none unless a caller sets one | The agent stops running tools and asks for the answer. |
+
+The page's own timer for a whole run is 1,500 s, longer than the 900 s and the
+300 s the agent allows itself, so a run that runs out of time reports the
+agent's own message and not a bare timeout.
+
+**A run that is stopped still ends with an answer.** When a bound stops the
+tools, the agent does not end the run. It sends the model one more request:
+the tool results already gathered, then *The agent cannot run any more tool
+calls in this run: <the reason>. Do not request tools. Answer now, from the tool
+results above and nothing else: say what they establish, what they do not, and
+what would settle the rest.* No tool is run for that reply.
+
+- The reply is checked by the same numeric guard as any other, and corrected
+  the same way.
+- A model that asks for tools anyway has the reply discarded (nothing in it is
+  run), is told again, and shares the two corrections the run has. When none is
+  left, what it wrote beside the calls is its answer; if it wrote nothing, the
+  run ends and says *The model asked for tool calls instead of answering, after
+  it was told that none could run*. The page reports that as **Reply not
+  accepted**, not as a failed model request: the model did answer, so the
+  connection and the settings are not what to check. A run is never ended with
+  a stale draft shown as its answer.
+- The answer carries the reason beside it: *Run ended: the agent stopped running
+  tools (the run reached its 900 s time limit) and the model answered from the
+  evidence gathered up to then*, and the caveat says the answer was written from
+  the results gathered up to then, that no further call was run for it, and that
+  whatever it leaves open was not settled. Before any tool has run the model is
+  told so, and is asked to say plainly that no evidence was gathered.
+- The trace says which calls did not run: *Only the first 3 of 5 tool calls
+  were executed: the total limit of 20 tool calls was reached.* (when a limit
+  was set), and the transcript has them in `turns[].clipped`, the reason in
+  `wrapped_up`, the refused replies in `turns[].not_run` and
+  `wrap_up_refusals`.
+
+**A model that only repeats itself.** A turn is a repeat when every call in it
+was made in an earlier turn with the same arguments (the order the arguments are
+written in does not matter). The calls still run, the model is told they were
+repeats and that asking again returns the same, and the trace says so
+(`turns[].repeated`). After three repeats in a row the tools stop and the model
+is asked to answer. A single new call ends the streak.
+
+### When a conversation is longer than a request may be
+
+Every request carries the whole conversation, and the tool results are most of
+it. The agent keeps each request to 256 KiB of JSON, and a run that is free to
+go on reaches that: it used to end with *The accumulated agent context exceeded
+the provider request size limit. Ask a narrower question.* and no answer. So
+when the conversation would no longer fit, the agent leaves the **values** of
+the oldest tool results out of what it *sends*:
+
+- Each is replaced by a stub that keeps what was called, with which arguments,
+  whether it worked, how large the value was, its claim kind and its citation,
+  and says *This was left out of the conversation to keep each request inside
+  the provider's size limit… Call the tool again, with narrower arguments, if
+  you need it.* Nothing is summarised or rewritten: a value is either there, or
+  named as absent.
+- If that is still not enough, the model's own older turns are replaced the same
+  way, and the newest turn is touched last.
+- **The record keeps everything.** `turns[].results` holds every value in full,
+  `turns[].left_out` names the turns whose results or text were left out of what
+  was sent, `context_compacted` counts them, and the caveat says that, and that
+  the model was told.
+
+### Setting a limit anyway
+
+A page or a script that embeds the agent can ask for a limit. The browser's
+`chat()` takes `limits`: `max_turns`, `max_calls_per_turn` and `max_calls_total`,
+each a positive whole number or `null` for none. A name it does not know, or a
+value that is not a positive whole number, is refused before any request is
+made. The Python backend takes the same three in `LoopLimits`, and `eagent model
+ask` takes `--max-turns` and `--max-calls`. A limit that is set ends the tools
+like any other bound: the model is asked to answer from what it gathered. The
+limits in force are recorded in `limits` (a count with no limit is `null`).
+
+### When a call is refused because an argument is not a string
+
+Every tool argument is a string. A model that wrote `"size": 25` or
+`"reviewed_only": false` has the call refused, and the trace used to show a
+refused call with **no arguments**, because the executor never accepted any.
+Now:
+
+- the model is told in its instructions that every argument value is a string,
+  a number or a flag included (*write `"size": "25"`, never `25`*);
+- a refused call keeps what the model sent (`arguments_sent`, at most twenty
+  keys, long strings clipped) and the trace shows it under *Arguments the model
+  sent (refused, so not run with these)*;
+- the refusal names each argument and how to write it (*Tool arguments must be
+  strings. “size” was sent as a number (25). Send every argument as a JSON
+  string, for example "size": "25".*), and for an argument the tool does not
+  take, which ones it does (*“limit” is not an argument of reference_summary,
+  which takes no arguments.*).
+
+Nothing is converted on the model's behalf: a call that is refused stays
+refused, and the model fixes it in its next turn.
 
 ## Reasoning effort for MiniMax models
 
@@ -633,14 +748,15 @@ has (*did you mean “ligands.0.residue”?*), the digest that belongs to the ro
 the rows an artifact has. A suggestion is only ever words in a message. The
 agent never rewrites an answer on a guess about what was meant.
 
-**A refused reply is handed back, twice at most.** While a turn is left, the
-agent does not stop at a refusal (replies it cannot read share this budget, see
-above). It discards the reply (a tool call in it is
+**A refused reply is handed back, twice at most.** The agent does not stop at a
+refusal while a correction is left (replies it cannot read, and replies that ask
+for tools after the agent said none could run, share this budget, see above and
+[below](#how-many-turns-and-tool-calls-a-run-may-take)). It discards the reply (a tool call in it is
 not run, and nothing in it is shown or kept as the answer), sends the model the
 guard's own findings (at most twelve, each at most 400 characters, with a count
 of the rest) and asks it to answer again. The new reply is checked from
-scratch. A correction uses one of the run's six turns, so it never lengthens the
-run, and there are at most two per run. A model still refused after that ends the run
+scratch. A correction is one more request to the model, and there are at most
+two per run. A model still refused after that ends the run
 with the guard's findings and the number of corrections made; the refused
 reply is never served as the answer. Your API key is never part of what is
 sent back.

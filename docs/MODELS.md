@@ -35,7 +35,7 @@ A model given the CSV would have read `5400` and reported a Michaelis constant.
 | rule | how it is enforced |
 |---|---|
 | read-only | `ToolLoop.register` refuses any tool declaring `writes` or `reaches_network`. The shipped tools are closures over data loaded before the loop starts. |
-| bounded | turns, calls per turn, calls in total, bytes per result, wall-clock. Each is a field of `LoopLimits` and each has a test that stops the loop. |
+| bounded | by time (`max_wall_seconds`, 900 s), by request size (`max_request_bytes`, 256 KiB: the oldest tool results are left out of what is sent, and the record keeps them), by bytes per result, and by a model that only repeats itself. The counts of turns and tool calls are `None` (no limit) unless a caller sets them. A bound that stops the tools does not end the run: the model is asked to answer from what it gathered and no tool runs for that reply. Each is a field of `LoopLimits` and each has a test. See [`WEB_CHAT.md`](WEB_CHAT.md#how-many-turns-and-tool-calls-a-run-may-take). |
 | the model decides nothing | nothing in the module writes to the repository. The output is a transcript. |
 | quantities stay sourced | the same `NumericGuard` the planner uses. With `--strict-citations` a reply containing an uncited or unbacked number is not served: the model is first told what the guard found and asked to answer again (`LoopLimits.max_corrections`, 2 by default, `--max-corrections` on the command; 0 stops at the first refusal), and a model still refused after that ends the run with the findings. Every refusal and correction is in the transcript. Every tool result carries the artifact key, data digest and row, so a model *can* cite properly. |
 | the question leaves the machine | `--allow-network` is required, and the refusal says what is sent. |
@@ -152,8 +152,9 @@ parsed as before. A service that refuses `stream` says so in a 400, and
 `adapt_request` drops the field like any other extra and says what it cost.
 
 The tool loop's own whole-run budget (`LoopLimits.max_wall_seconds`) is 900 s,
-a bound on a runaway loop rather than on a model that takes its time. The
-browser port uses the same two numbers for the same reasons
+a bound on a runaway loop rather than on a model that takes its time. Past it
+the loop stops running tools and asks the model for its answer. The browser port
+uses the same two numbers for the same reasons
 ([`WEB_CHAT.md`](WEB_CHAT.md#how-long-a-request-may-take)).
 
 ### How long a model thinks

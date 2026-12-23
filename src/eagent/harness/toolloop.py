@@ -25,10 +25,17 @@ WHAT THE FENCE IS
   shipped set (:func:`reference_tools`) are closures over data loaded before
   the loop starts; none of them can write a calibration record, edit a
   template, or open a socket.
-* **Bounded.** A maximum number of turns, a maximum number of tool calls per
-  turn and overall, and a cap on the bytes a result may add to the
-  conversation. A loop that can run forever on somebody's metered key is not a
-  tool, it is a bill.
+* **Bounded, but not by a guess at how many calls a question needs.** The
+  number of turns and of tool calls is not limited unless a caller sets a limit
+  (:class:`LoopLimits`): a cap of 20 calls ended a question that needed a
+  twenty-first with no answer at all. What bounds a run is its time
+  (``max_wall_seconds``), the size of what is sent to the model
+  (``max_request_bytes``), a cap on the bytes one result may add to the
+  conversation, and the check for a model that only repeats itself. A loop that
+  can run forever on somebody's metered key is not a tool, it is a bill, so each
+  of those that ends a run first asks the model for its answer from what it
+  gathered, with no further tool call run: no run ends empty-handed because it
+  was long.
 * **The model proposes and reads. It decides nothing.** Nothing in this module
   writes to the repository, and the loop's output is a transcript plus whatever
   the model said, with the numeric guard applied to it exactly as in the
@@ -67,8 +74,12 @@ __all__ = [
     "ToolResult",
     "LoopLimits",
     "ToolLoop",
+    "NORMAL_STOP",
+    "answered",
     "correction_notice",
     "format_notice",
+    "wrap_up_notice",
+    "wrap_up_refusal",
     "reference_tools",
     "SYSTEM_PROMPT",
 ]
@@ -123,31 +134,49 @@ class ToolResult:
 
 @dataclass(frozen=True)
 class LoopLimits:
-    """Every way the loop can be made to stop."""
+    """Every way the loop can be made to stop.
 
-    max_turns: int = 6
-    max_calls_per_turn: int = 4
-    max_calls_total: int = 20
+    The three counts are ``None`` -- no limit -- unless a caller sets one. They
+    were 6, 4 and 20. A limit that is set is handled like any other reason to
+    stop running tools: the model is asked for its answer from what it gathered
+    (see :func:`wrap_up_notice`), and the run does not end empty-handed.
+    """
+
+    #: Model requests, corrections included.
+    max_turns: int | None = None
+    max_calls_per_turn: int | None = None
+    max_calls_total: int | None = None
     max_result_bytes: int = 8_000
-    #: A whole run of up to ``max_turns`` turns. A reasoning model can think
-    #: for minutes on one hard question, so a budget in the low hundreds of
-    #: seconds ends runs that are working; with every provider request
-    #: streamed this is a bound on a runaway loop rather than on a model that
-    #: takes its time. The browser port uses the same number
-    #: (``web/browser-agent.js``, ``LIMITS.max_wall_seconds``).
+    #: After this long the agent stops running tools and asks for the answer. A
+    #: reasoning model can think for minutes on one hard question, so a budget
+    #: in the low hundreds of seconds ends runs that are working; with every
+    #: provider request streamed this is a bound on a runaway loop rather than
+    #: on a model that takes its time. It is checked between requests and
+    #: between tool calls, never in the middle of one. The browser port uses the
+    #: same number (``web/browser-agent.js``, ``LIMITS.max_wall_seconds``).
     max_wall_seconds: float = 900.0
     #: How many times a reply the agent could not use -- not in its format, or
-    #: refused by the numeric guard -- may be handed back to the model with what
-    #: was wrong. Each is a turn of the run, so it never lengthens it; 0 stops
-    #: a run at the first such reply. The browser port holds the same number
+    #: refused by the numeric guard, or asking for tools after it was told none
+    #: could run -- may be handed back to the model with what was wrong. Each is
+    #: a turn of the run, so it never lengthens it; 0 stops a run at the first
+    #: such reply. The browser port holds the same number
     #: (``web/browser-agent.js``, ``LIMITS.max_corrections``).
     max_corrections: int = 2
+    #: The most one request to the model may carry, in bytes of its JSON. When
+    #: the conversation would outgrow it, older tool results are left out of
+    #: what is SENT (the transcript keeps them in full) and the model is told
+    #: so; see :meth:`ToolLoop._sendable`. The browser port has the same number
+    #: (``web/browser-agent.js``, ``MAX_REQUEST_BYTES``).
+    max_request_bytes: int = 262_144
 
     def __post_init__(self) -> None:
         for name, value in (("max_turns", self.max_turns),
                             ("max_calls_per_turn", self.max_calls_per_turn),
-                            ("max_calls_total", self.max_calls_total),
-                            ("max_result_bytes", self.max_result_bytes)):
+                            ("max_calls_total", self.max_calls_total)):
+            if value is not None and value < 1:
+                raise ToolLoopError(f"{name} must be at least 1, or None for no limit, got {value}")
+        for name, value in (("max_result_bytes", self.max_result_bytes),
+                            ("max_request_bytes", self.max_request_bytes)):
             if value < 1:
                 raise ToolLoopError(f"{name} must be at least 1, got {value}")
         if self.max_wall_seconds <= 0:
@@ -270,6 +299,156 @@ def _correction_note(count: int) -> str:
             + ("reply is" if once else "replies are") + " in the transcript")
 
 
+#: What ``stopped_because`` says when the model ended the run itself.
+NORMAL_STOP = "the model answered without asking for another tool"
+#: What it starts with when the agent stopped running tools and the model then
+#: answered from what it had gathered.
+_WRAP_STOP = "the agent stopped running tools ("
+
+#: Turns in a row that only repeat calls already made, after which the model is
+#: asked for its answer instead of being handed the same results again.
+STALL_TURNS = 3
+#: Bytes kept free in a request for everything that is not a message.
+REQUEST_HEADROOM_BYTES = 8_192
+_LEFT_OUT = ("This was left out of the conversation to keep each request inside the "
+             "provider's size limit. It is in the run's record. Call the tool again, "
+             "with narrower arguments, if you need it.")
+
+
+def answered(stopped: str) -> bool:
+    """Whether a run ended with an answer: the model gave it unasked, or the
+    agent stopped running tools and the model gave it when told to."""
+    return stopped == NORMAL_STOP or stopped.startswith(_WRAP_STOP)
+
+
+def wrap_up_notice(reason: str, ran: int) -> str:
+    """What the model is told when the agent stops running tools. The same
+    wording is in the browser (``web/browser-agent.js``, ``wrapUpNotice``)."""
+    return (f"The agent cannot run any more tool calls in this run: {reason}. "
+            "Do not request tools. "
+            + ("Answer now, from the tool results above and nothing else: say what "
+               "they establish, what they do not, and what would settle the rest. "
+               if ran else
+               "No tool has run yet, so there are no results: answer only what needs "
+               "none, say plainly that no evidence was gathered, and say what would "
+               "have to be looked up. ")
+            + "Reply with one JSON object with \"reasoning\" (your answer, citing the "
+              "rows it rests on) and, only if the data cannot settle something you "
+              "need, \"questions\", and no \"tool_calls\".")
+
+
+def wrap_up_refusal(reason: str) -> str:
+    """And when it asked for tools anyway, in the reply that was to be its
+    answer. The same wording is in the browser (``wrapUpRefusal``)."""
+    return (f"No tool call can run in this run: {reason}. Your last reply asked for "
+            "tools and held no answer, so it was discarded: nothing in it was run. "
+            "Answer now from the tool results already above, in one JSON object "
+            "with \"reasoning\" and no \"tool_calls\".")
+
+
+def repeat_note(count: int) -> str:
+    one = count == 1
+    return ("Note: " + ("the call" if one else f"all {count} calls")
+            + " in your last turn repeated " + ("a call" if one else "calls")
+            + " you had already made, with the same arguments, so "
+            + ("it returned" if one else "they returned") + " what "
+            + ("it" if one else "they") + " returned before. Asking again will not "
+            "give more: use the results you have, make a different call, or answer.")
+
+
+def clip_note(done: int, asked: int, why: str) -> str:
+    if not done:
+        return f"Note: none of your {asked} tool calls was run, because {why}."
+    return (f"Note: only the first {done} of your {asked} tool calls "
+            + ("was" if done == 1 else "were") + f" run, because {why}. The others were "
+            "not run and are not in the results above; ask for them again if you still "
+            "need them.")
+
+
+def _wrap_note(wrapped_up: str, answered_: bool, ran: int) -> str:
+    """Said when a run was stopped and the model was asked to answer from what it had."""
+    if not wrapped_up:
+        return ""
+    gathered = (f"the {ran} tool result{'' if ran == 1 else 's'} gathered up to then" if ran
+                else "what had been gathered up to then (no tool result)")
+    if answered_:
+        return (f"; the run was stopped before the model chose to answer ({wrapped_up}), "
+                f"so the answer was written from {gathered}, and no further tool call was "
+                "run for it; whatever it leaves open was not settled")
+    return (f"; the run was stopped before the model chose to answer ({wrapped_up}), and "
+            f"the request for its answer from {gathered} did not produce one")
+
+
+def _unanswered_note(count: int) -> str:
+    """Said when the model answered a request for its answer by asking for tools."""
+    if count <= 0:
+        return ""
+    once = count == 1
+    return ("; after the agent told the model that no more tool calls could run, the model "
+            "asked for tools " + ("once" if once else f"{count} times")
+            + " instead of answering; the agent told it again and discarded "
+            + ("that reply" if once else "those replies") + ", and nothing in "
+            + ("it" if once else "them") + " was run")
+
+
+def _compact_note(record: Mapping[str, Any]) -> str:
+    """Said when older results were left out of what the model was sent."""
+    if not record:
+        return ""
+    results, turns = record["results"], record["turns"]
+    parts = [part for part in (
+        f"the value{'' if results == 1 else 's'} of {results} older tool "
+        f"result{'' if results == 1 else 's'}" if results else "",
+        f"{turns} older turn{'' if turns == 1 else 's'} of the model's own" if turns else "")
+        if part]
+    return (f"; to keep each request inside the size limit ({record['request_limit_bytes'] // 1024} KiB), "
+            + " and ".join(parts) + (" was" if results + turns == 1 else " were")
+            + " left out of what the model was sent on later turns, and it was told so; "
+              "the transcript keeps every value in full")
+
+
+def _call_key(call: ToolCall) -> str:
+    """Calls are the same when the tool and its arguments are, whatever order the keys were written in."""
+    return call.interface + "\n" + json.dumps(dict(call.arguments or {}), sort_keys=True,
+                                              ensure_ascii=False, default=str)
+
+
+def _left_out(result: Mapping[str, Any]) -> dict[str, Any]:
+    """A tool result as it is sent once its value has been left out."""
+    value = result.get("value")
+    stub = {name: result[name] for name in ("tool", "arguments", "rationale", "ok",
+                                           "refusal", "truncated", "elapsed_ms") if name in result}
+    stub["value"] = {
+        "left_out": _LEFT_OUT,
+        "bytes": len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")),
+        **({"claim_kind": value["claim_kind"]}
+           if isinstance(value, Mapping) and isinstance(value.get("claim_kind"), str) else {}),
+        **({"cite": value["cite"]}
+           if isinstance(value, Mapping) and isinstance(value.get("cite"), Mapping) else {}),
+    }
+    return stub
+
+
+@dataclass
+class _Slot:
+    """One message of the conversation. A tool turn and its results carry the
+    shorter form they take when left out (``shorter``); ``notes`` are said after them."""
+
+    role: str
+    content: str
+    shorter: Callable[[], str] | None = None
+    tier: str = ""
+    turn: int = -1
+    count: int = 0
+    record: dict[str, Any] | None = None
+    notes: list[str] = field(default_factory=list)
+    compact: bool = False
+
+    def text(self) -> str:
+        body = self.shorter() if self.compact and self.shorter else self.content
+        return body + "".join("\n\n" + note for note in self.notes)
+
+
 SYSTEM_PROMPT = """\
 You are reading a curated reference set of enzyme structures and kinetic
 measurements through the project's own loaders. Answer the question you are
@@ -314,7 +493,7 @@ Call tools until you can answer, then reply with "reasoning" and no tool_calls.
 
 
 class ToolLoop:
-    """A bounded read-only agent loop over registered tools."""
+    """A read-only agent loop over registered tools, bounded by time and size."""
 
     def __init__(self, client: LLMClient, *, limits: LoopLimits | None = None,
                  guard: NumericGuard | None = None,
@@ -399,17 +578,66 @@ class ToolLoop:
         return ToolResult(call, ok=True, value=value, truncated=truncated,
                           elapsed_ms=int((time.monotonic() - started) * 1000))
 
+    def _sendable(self, slots: Sequence[_Slot], record: dict[str, Any]) -> list[dict[str, str]]:
+        """The conversation as it is sent, kept inside ``max_request_bytes``.
+
+        Tool results are what grows in a long run. Once the conversation would no
+        longer fit, older results are replaced, in what is SENT, by a stub that
+        keeps what the call was and whether it worked and says that the value was
+        left out and why; then, if that is still not enough, older turns of the
+        model's own are replaced by a line naming what it asked for. The newest
+        turn is touched last. The transcript keeps every result and turn in full
+        and says which were left out. Nothing is summarised or rewritten: a value
+        is either there, or named as absent. The same rule is in the browser
+        (``web/browser-agent.js``, ``sendable``).
+        """
+        def size(slot: _Slot) -> int:
+            # The size of what is sent: requests are serialised with ASCII escapes.
+            return len(json.dumps(slot.text()).encode("utf-8")) + 40
+
+        budget = (self.limits.max_request_bytes - len(json.dumps(self.system).encode("utf-8"))
+                  - REQUEST_HEADROOM_BYTES)
+        total = sum(size(slot) for slot in slots)
+        if total > budget:
+            newest = max((slot.turn for slot in slots if slot.tier), default=-1)
+            for tier, newest_too in (("results", False), ("turn", False),
+                                     ("results", True), ("turn", True)):
+                for slot in slots:
+                    if total <= budget:
+                        break
+                    if (slot.tier != tier or slot.compact
+                            or (slot.turn == newest) != newest_too):
+                        continue
+                    total -= size(slot)
+                    slot.compact = True
+                    total += size(slot)
+                    marked = slot.record.setdefault("left_out", []) if slot.record is not None else []
+                    if tier not in marked:
+                        marked.append(tier)
+        left = [slot for slot in slots if slot.compact]
+        if left:
+            record.update(results=sum(slot.count for slot in left if slot.tier == "results"),
+                          turns=sum(1 for slot in left if slot.tier == "turn"),
+                          request_limit_bytes=self.limits.max_request_bytes)
+        return [{"role": slot.role, "content": slot.text()} for slot in slots]
+
     def run(self, question: str) -> dict[str, Any]:
         """Answer one question, recording everything. Never raises on a refusal.
 
         Returns the transcript: the turns, every tool call with its result or
         refusal, the guard's report on each model message, and why the loop
         stopped. A caller reads the record; it is not asked to trust a summary.
+
+        A run that is stopped before the model chose to answer -- by a limit a
+        caller set, by its time, or because the model only repeated itself -- is
+        not ended there. The model is asked, in one more request, to answer from
+        the tool results gathered so far, and no tool call is run for it.
         """
         if not self._tools:
             raise ToolLoopError("no tools are registered, so there is nothing "
                                 "for the model to read")
-        messages: list[dict[str, str]] = [{"role": "user", "content": question}]
+        limits = self.limits
+        slots: list[_Slot] = [_Slot("user", question)]
         transcript: list[dict[str, Any]] = []
         calls_made = 0
         # What the provider refused and asked to have changed, over the whole
@@ -417,36 +645,65 @@ class ToolLoop:
         # the next call overwrites it: a retry nobody is told about would
         # break the boundary's contract.
         adapted: list[str] = []
-        stopped = "the model answered without asking for another tool"
+        stopped = NORMAL_STOP
         started = time.monotonic()
         answer = ""
-        # Replies handed back to the model: refused by the guard, or not in the
-        # agent's format. They share one budget (max_corrections).
+        # Replies handed back to the model: refused by the guard, not in the
+        # agent's format, or asking for tools after it was told none could run.
+        # They share one budget (max_corrections).
         corrections = 0
         unreadable = 0
+        unanswered = 0
+        # Why the agent stopped running tools, once it has. From then on every
+        # request asks the model for its answer, and none runs a tool.
+        wrap = ""
+        # Turns in a row that asked for nothing new, and what has been asked.
+        stalled = 0
+        asked: set[str] = set()
+        # Set once older results had to be left out of what was sent.
+        compacted: dict[str, Any] = {}
 
-        for turn_index in range(self.limits.max_turns):
-            if time.monotonic() - started > self.limits.max_wall_seconds:
-                stopped = (f"the wall-clock limit of "
-                           f"{self.limits.max_wall_seconds:g} s was reached")
-                break
+        def used() -> int:
+            return corrections + unreadable + unanswered
+
+        def stop_reason(index: int) -> str:
+            if limits.max_turns is not None and index >= limits.max_turns:
+                return f"the turn limit of {limits.max_turns} was reached"
+            if limits.max_calls_total is not None and calls_made >= limits.max_calls_total:
+                return f"the total limit of {limits.max_calls_total} tool calls was reached"
+            if time.monotonic() - started > limits.max_wall_seconds:
+                return f"the run reached its {limits.max_wall_seconds:g} s time limit"
+            if stalled >= STALL_TURNS:
+                return f"the model asked for the same tool calls again, {stalled} turns in a row"
+            return ""
+
+        def add(*entries: _Slot) -> None:
+            slots.extend(entries)
+            if wrap:
+                entries[-1].notes.append(wrap_up_notice(wrap, calls_made))
+
+        turn_index = -1
+        while True:
+            turn_index += 1
+            if not wrap:
+                wrap = stop_reason(turn_index)
+                if wrap:
+                    slots[-1].notes.append(wrap_up_notice(wrap, calls_made))
             try:
-                raw = self.client.complete(self.system, messages,
+                raw = self.client.complete(self.system, self._sendable(slots, compacted),
                                            tools=self.schemas(), temperature=0.0)
             except UnreadableReply as exc:
                 facts = dict(exc.reply or {})
-                if (corrections + unreadable < self.limits.max_corrections
-                        and turn_index + 1 < self.limits.max_turns):
+                if used() < limits.max_corrections:
                     unreadable += 1
                     feedback = format_notice(exc.problem)
                     transcript.append({
                         "turn": turn_index, "protocol_error": str(exc),
                         **({"provider_reply": facts} if facts else {}),
-                        "correction": {"attempt": corrections + unreadable, "sent": feedback}})
+                        "correction": {"attempt": used(), "sent": feedback}})
                     echoed = (exc.text if len(exc.text) <= MAX_ECHOED_REPLY_CHARS
                               else exc.text[:MAX_ECHOED_REPLY_CHARS] + "…")
-                    messages.append({"role": "assistant", "content": echoed.strip()})
-                    messages.append({"role": "user", "content": feedback})
+                    add(_Slot("assistant", echoed.strip()), _Slot("user", feedback))
                     continue
                 stopped = f"the provider call failed: {exc}" + (
                     f" It was still unreadable after {unreadable} "
@@ -488,68 +745,111 @@ class ToolLoop:
                 entry.setdefault("provider_reply", {})["read_as_text_calls"] = len(written)
             if turn.reasoning:
                 answer = turn.reasoning
-            messages.append({"role": "assistant", "content": raw})
+            transcript.append(entry)
 
             if self.guard.strict and not report.clean:
                 # The guard raises in strict mode. Here that is recorded rather
                 # than propagated: the transcript is the output, and a refused
                 # answer is a result worth reading.
                 entry["guard"]["refused"] = True
-                transcript.append(entry)
                 answer = ""
                 # A refusal is not the end while the model can still be told what
-                # was wrong and a turn is left to do it in. The refused reply is
-                # discarded (its tool calls are not run) but stays in the
-                # transcript, the model is sent the guard's own findings, and
-                # whatever it answers is checked from scratch.
-                if (corrections + unreadable < self.limits.max_corrections
-                        and turn_index + 1 < self.limits.max_turns):
+                # was wrong. The refused reply is discarded (its tool calls are
+                # not run) but stays in the transcript, the model is sent the
+                # guard's own findings, and whatever it answers is checked from
+                # scratch.
+                if used() < limits.max_corrections:
                     corrections += 1
                     feedback = correction_notice(report)
-                    entry["correction"] = {"attempt": corrections + unreadable, "sent": feedback}
-                    messages.append({"role": "user", "content": feedback})
+                    entry["correction"] = {"attempt": used(), "sent": feedback}
+                    add(_Slot("assistant", raw), _Slot("user", feedback))
                     continue
                 stopped = ("the numeric guard refused the model's output: "
                            + report.summary()
                            + (f"; it was still refused after {corrections} "
                               f"correction{'' if corrections == 1 else 's'}"
                               if corrections else
-                              "; no turn was left to ask for a correction"
-                              if turn_index + 1 >= self.limits.max_turns else
                               f"; no correction was left after {unreadable} unreadable "
                               f"{'reply' if unreadable == 1 else 'replies'}"
-                              if unreadable else ""))
+                              if unreadable else
+                              f"; no correction was left after {unanswered} "
+                              f"{'reply' if unanswered == 1 else 'replies'} that asked for tools"
+                              if unanswered else ""))
                 break
 
-            if not turn.tool_calls:
-                transcript.append(entry)
+            # Asked for its answer, the model asked for tools. None can run. It is
+            # told so and asked again while a correction is left; when none is,
+            # what it wrote beside the calls is its answer, if it wrote any.
+            if wrap and turn.tool_calls:
+                entry["not_run"] = [c.interface for c in turn.tool_calls]
+                if used() < limits.max_corrections:
+                    unanswered += 1
+                    feedback = wrap_up_refusal(wrap)
+                    entry["correction"] = {"attempt": used(), "sent": feedback}
+                    add(_Slot("assistant", raw), _Slot("user", feedback))
+                    continue
+            if not turn.tool_calls or wrap:
+                if wrap:
+                    if not (turn.reasoning.strip() or any(q.strip() for q in turn.questions)):
+                        # What an earlier turn wrote beside its calls is not an answer.
+                        answer = ""
+                        stopped = ("the model asked for tool calls instead of answering, after it "
+                                   f"was told that none could run ({wrap})"
+                                   if turn.tool_calls else
+                                   "the provider returned no answer or clarification in the "
+                                   "agent's JSON protocol")
+                    else:
+                        stopped = (f"{_WRAP_STOP}{wrap}) and the model answered from the "
+                                   "evidence gathered up to then")
                 break
-            if len(turn.tool_calls) > self.limits.max_calls_per_turn:
-                entry["clipped"] = (
-                    f"{len(turn.tool_calls)} tools requested; "
-                    f"{self.limits.max_calls_per_turn} is the per-turn limit")
+
+            # The calls this turn runs. Each is checked just before it starts, so
+            # a limit that is reached in the middle of a turn stops the rest of it.
             results: list[ToolResult] = []
-            for call in turn.tool_calls[:self.limits.max_calls_per_turn]:
-                if calls_made >= self.limits.max_calls_total:
-                    entry["clipped"] = (f"the total limit of "
-                                        f"{self.limits.max_calls_total} tool "
-                                        f"calls was reached")
+            why = ""
+            for call in turn.tool_calls:
+                if limits.max_calls_per_turn is not None and len(results) >= limits.max_calls_per_turn:
+                    why = f"the per-turn limit of {limits.max_calls_per_turn} tool calls was reached"
+                elif limits.max_calls_total is not None and calls_made >= limits.max_calls_total:
+                    why = f"the total limit of {limits.max_calls_total} tool calls was reached"
+                elif time.monotonic() - started > limits.max_wall_seconds:
+                    why = f"the run reached its {limits.max_wall_seconds:g} s time limit"
+                if why:
                     break
                 results.append(self._execute(call))
                 calls_made += 1
+            notes: list[str] = []
+            if why:
+                done, requested = len(results), len(turn.tool_calls)
+                entry["clipped"] = (f"Only the first {done} of {requested} tool calls were executed: {why}."
+                                    if done else
+                                    f"None of the {requested} tool calls was executed: {why}.")
+                notes.append(clip_note(done, requested, why))
+            # A turn whose every call has been made before, with the same
+            # arguments, adds nothing. It still ran, and the model is told it was
+            # a repeat.
+            keys = [_call_key(call) for call in turn.tool_calls[:len(results)]]
+            repeated = bool(keys) and all(key in asked for key in keys)
+            asked.update(keys)
+            stalled = stalled + 1 if repeated else 0
+            if repeated:
+                entry["repeated"] = True
+                notes.append(repeat_note(len(results)))
             entry["results"] = [r.to_dict() for r in results]
-            transcript.append(entry)
-            if calls_made >= self.limits.max_calls_total:
-                stopped = (f"the total limit of {self.limits.max_calls_total} "
-                           f"tool calls was reached")
-                break
-            messages.append({
-                "role": "user",
-                "content": "Tool results:\n" + json.dumps(
-                    [r.to_dict() for r in results], ensure_ascii=False,
-                    indent=1, default=str)})
-        else:
-            stopped = f"the turn limit of {self.limits.max_turns} was reached"
+            sent_results = [r.to_dict() for r in results]
+            asked_for = [c.interface for c in turn.tool_calls]
+            slots.extend([
+                _Slot("assistant", raw, tier="turn", turn=turn_index, record=entry,
+                      shorter=lambda names=asked_for: json.dumps(
+                          {"left_out": _LEFT_OUT, "asked_for": names})),
+                _Slot("user", "Tool results:\n" + json.dumps(sent_results, ensure_ascii=False,
+                                                              indent=1, default=str),
+                      tier="results", turn=turn_index, record=entry, count=len(sent_results),
+                      shorter=lambda held=sent_results: "Tool results:\n" + json.dumps(
+                          [_left_out(r) for r in held], ensure_ascii=False, indent=1,
+                          default=str)),
+            ])
+            slots[-1].notes.extend(notes)
 
         # The depth the model was asked to think at is part of what answered, as
         # the model is. Named only when one was chosen, so a run at the
@@ -560,12 +860,12 @@ class ToolLoop:
             "provider": getattr(self.client, "name", "unknown"),
             **({"reasoning_effort": effort} if effort else {}),
             "runs_remotely": getattr(self.client, "runs_remotely", True),
-            "limits": {"max_turns": self.limits.max_turns,
-                       "max_calls_per_turn": self.limits.max_calls_per_turn,
-                       "max_calls_total": self.limits.max_calls_total,
-                       "max_result_bytes": self.limits.max_result_bytes,
-                       "max_wall_seconds": self.limits.max_wall_seconds,
-                       "max_corrections": self.limits.max_corrections},
+            "limits": {"max_turns": limits.max_turns,
+                       "max_calls_per_turn": limits.max_calls_per_turn,
+                       "max_calls_total": limits.max_calls_total,
+                       "max_result_bytes": limits.max_result_bytes,
+                       "max_wall_seconds": limits.max_wall_seconds,
+                       "max_corrections": limits.max_corrections},
             "tools_offered": self.tool_names,
             "turns": transcript,
             "tool_calls_made": calls_made,
@@ -574,6 +874,9 @@ class ToolLoop:
             "provider_adaptations": list(adapted),
             **({"guard_corrections": corrections} if corrections else {}),
             **({"format_corrections": unreadable} if unreadable else {}),
+            **({"wrap_up_refusals": unanswered} if unanswered else {}),
+            **({"wrapped_up": wrap} if wrap else {}),
+            **({"context_compacted": dict(compacted)} if compacted else {}),
             "caveat": ("the model read the project's loaders and said this; "
                        "nothing here was measured by the model, nothing was "
                        "written, and a quantity without a citation naming its "
@@ -583,7 +886,10 @@ class ToolLoop:
                           + ", and sent it again" if adapted else "")
                        + _read_note(transcript)
                        + _format_note(unreadable)
-                       + _correction_note(corrections)),
+                       + _correction_note(corrections)
+                       + _unanswered_note(unanswered)
+                       + _wrap_note(wrap, answered(stopped), calls_made)
+                       + _compact_note(compacted)),
         }
 
 

@@ -33,7 +33,7 @@ from eagent.harness.llm import (EXCERPT_CHARS, AnthropicMessagesClient, Callback
 from eagent.harness.providers import OpenAIChatClient
 from eagent.harness.request_client import RequestModelClient, RequestModelConfig
 from eagent.harness.toolloop import (MAX_ECHOED_REPLY_CHARS, LoopLimits, ReadOnlyTool, ToolLoop,
-                                     format_notice)
+                                     answered, format_notice, wrap_up_notice)
 from eagent.web import _JSONProtocolClient
 
 KEY = "reply-reading-secret-0123456789"
@@ -896,13 +896,32 @@ class TheLoopAndRepliesItCannotRead(EnvPatched):
         self.assertIn("could not read the model's reply 2 times", transcript["caveat"])
 
     def test_without_a_correction_to_give_it_stops_at_the_first(self) -> None:
-        for limits in ({"max_corrections": 0}, {"max_turns": 1}):
-            with self.subTest(limits=limits):
-                transcript, seen = self.run_with(["prose"], **limits)
-                self.assertEqual(len(seen), 1)
-                self.assertEqual(transcript["stopped_because"],
-                                 "the provider call failed: The provider returned malformed JSON in the agent protocol.")
-                self.assertNotIn("format_corrections", transcript)
+        transcript, seen = self.run_with(["prose"], max_corrections=0)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(transcript["stopped_because"],
+                         "the provider call failed: The provider returned malformed JSON in the agent protocol.")
+        self.assertNotIn("format_corrections", transcript)
+
+    def test_a_turn_limit_does_not_take_the_corrections_away(self) -> None:
+        # Asking again is a request of its own; the limit only decides that it is also the request for the answer.
+        transcript, seen = self.run_with(["prose", "more prose", "third prose"], max_turns=1)
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(transcript["format_corrections"], 2)
+        self.assertTrue(seen[1][-1]["content"].endswith("and no \"tool_calls\"."))
+        self.assertEqual(transcript["stopped_because"],
+                         "the provider call failed: The provider returned malformed JSON in the agent "
+                         "protocol. It was still unreadable after 2 corrections.")
+
+    def test_a_readable_answer_after_an_unreadable_one_at_the_limit_ends_the_run_with_it(self) -> None:
+        transcript, seen = self.run_with(["prose", {"reasoning": "Readable."}], max_turns=1)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(transcript["format_corrections"], 1)
+        self.assertEqual(transcript["answer"], "Readable.")
+        self.assertEqual(transcript["wrapped_up"], "the turn limit of 1 was reached")
+        self.assertTrue(seen[1][-1]["content"].endswith(
+            wrap_up_notice("the turn limit of 1 was reached", 0)), "the correction is the request for the answer")
+        self.assertTrue(answered(transcript["stopped_because"]))
+        self.assertIn("No tool has run yet", seen[1][-1]["content"])
 
     def test_the_format_and_the_guard_share_one_budget(self) -> None:
         uncited = {"reasoning": "The kcat is 30 s-1."}

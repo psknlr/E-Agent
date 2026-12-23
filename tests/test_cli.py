@@ -936,6 +936,50 @@ class ModelTests(CLICase):
                               "--allow-network", "--max-corrections", "-1"], offline=False)
         self.assertEqual(result.exit_code, EXIT_USAGE)
 
+    def _ask_scripted(self, replies: list[dict], *extra: str):
+        import json as _json
+
+        from eagent.harness.llm import EchoClient
+
+        scripted = EchoClient([_json.dumps(reply) for reply in replies])
+        out_path = self.tmp / "transcript.json"
+        with mock.patch("eagent.harness.providers.build_client", return_value=scripted):
+            result = self.invoke(["model", "ask", "how many lineages?", "--provider", "openai",
+                                  "--model", "gpt-4o", "--allow-network", "--out", str(out_path), *extra],
+                                 offline=False)
+        return result, _json.loads(out_path.read_text(encoding="utf-8")), scripted
+
+    def test_there_is_no_limit_on_turns_or_calls_unless_one_is_given(self) -> None:
+        asking = [{"tool_calls": [{"interface": "kinetic_record", "arguments": {"label_id": f"L{n}"}}]}
+                  for n in range(9)]
+        result, transcript, scripted = self._ask_scripted(asking + [{"reasoning": "Nine records were asked for."}])
+        self.assertEqual(result.exit_code, EXIT_OK, result.output)
+        self.assertEqual(transcript["tool_calls_made"], 9, "more than the 6 turns and 20 calls it once stopped at, in turns")
+        self.assertIsNone(transcript["limits"]["max_turns"])
+        self.assertIsNone(transcript["limits"]["max_calls_total"])
+        self.assertNotIn("wrapped_up", transcript)
+        self.assertIn("Nine records were asked for.", result.output)
+
+    def test_a_limit_that_is_given_stops_the_tools_and_the_model_still_answers(self) -> None:
+        asking = {"tool_calls": [{"interface": "reference_summary", "arguments": {}}]}
+        result, transcript, scripted = self._ask_scripted(
+            [asking, {"reasoning": "From the one summary."}], "--max-turns", "1")
+        self.assertEqual(result.exit_code, EXIT_OK, result.output)
+        self.assertEqual(transcript["limits"]["max_turns"], 1)
+        self.assertEqual(transcript["wrapped_up"], "the turn limit of 1 was reached")
+        self.assertIn("From the one summary.", result.output)
+        self.assertIn("the agent stopped running tools (the turn limit of 1 was reached)", result.output)
+        self.assertEqual(len(scripted.calls), 2)
+        result, transcript, _ = self._ask_scripted(
+            [asking, asking, {"reasoning": "Answer."}], "--max-calls", "1")
+        self.assertEqual(transcript["wrapped_up"], "the total limit of 1 tool calls was reached")
+
+    def test_a_limit_of_zero_is_a_usage_error(self) -> None:
+        for option in ("--max-turns", "--max-calls"):
+            result = self.invoke(["model", "ask", "q", "--provider", "openai", "--model", "gpt-4o",
+                                  "--allow-network", option, "0"], offline=False)
+            self.assertEqual(result.exit_code, EXIT_USAGE, option)
+
 
 # ---------------------------------------------------------------------------
 # the package surface

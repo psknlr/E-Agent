@@ -102,11 +102,14 @@
   // Counts cleared conversations: a browser run started before a reset does not
   // answer into the conversation that follows it.
   let conversation = 0;
-  // Backend mode waits on the server’s own bounded tool loop, which allows a
-  // whole run of 900 s (harness LoopLimits.max_wall_seconds). This only has to
-  // outlast it, so a long run ends with the backend’s own explanation rather
-  // than with this blunt abort. It was 245 s, which cut the loop short.
-  const BACKEND_CHAT_TIMEOUT_MS = 960000;
+  // Backend mode waits on the server’s own tool loop. It runs tools for up to
+  // 900 s (harness LoopLimits.max_wall_seconds), then asks the model for its
+  // answer from what it gathered, which can take a request more. This only has to
+  // outlast all of that, so a long run ends with the backend’s own explanation
+  // rather than with this blunt abort. It was 245 s, which cut the loop short,
+  // and then 960 s, which would have cut that last request short.
+  const BACKEND_CHAT_TIMEOUT_MS = 1500000;
+  const BROWSER_CHAT_TIMEOUT_MS = 1500000;
   const verdictKind = { reachable: "ok", wrong_path: "warn", provider_error: "warn", blocked: "bad", unreachable: "bad", timeout: "bad" };
   const localHost = (hostname) => ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
   const make = (tag, className, text) => {
@@ -836,6 +839,11 @@
       // so the answer after it is not read as a first try.
       if (turn.protocol_error) notices.push("Unreadable reply on turn " + turn.turn + ": " + String(turn.protocol_error) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) + replyHead(turn.provider_reply, turn.turn, quoted) : "")
         + (turn.correction ? "\nThe agent discarded that reply and asked the model to answer again in the agent’s format (correction " + turn.correction.attempt + (transcript.limits?.max_corrections ? " of " + transcript.limits.max_corrections : "") + ")." : ""));
+      // Calls the agent did not run, and why. The model was told the same.
+      if (typeof turn.clipped === "string" && turn.clipped) notices.push("Turn " + turn.turn + ": " + turn.clipped);
+      if (turn.repeated) notices.push("Turn " + turn.turn + " asked only for calls the model had already made, with the same arguments. They were run again and the model was told they were repeats.");
+      if (Array.isArray(turn.not_run) && turn.not_run.length) notices.push("On turn " + turn.turn + " the model asked for tools (" + turn.not_run.join(", ") + ") after the agent told it that no more tool calls could run. None was run"
+        + (turn.correction ? "; the agent discarded that reply and asked again (correction " + turn.correction.attempt + (transcript.limits?.max_corrections ? " of " + transcript.limits.max_corrections : "") + ")." : "; what it wrote beside them is its answer."));
       const guard = turn.guard;
       if (guard && (guard.clean === false || guard.refused)) {
         const findings = JSON.stringify([guard.uncited_quantities || [], guard.broken_citations || []]);
@@ -894,6 +902,9 @@
         if (result.refusal) item.append(make("p", "field-error", typeof result.refusal === "string" ? result.refusal : safeJson(result.refusal)));
         if (result.truncated) item.append(make("p", "field-error", "The tool result was truncated. The visible output is incomplete."));
         addDetail(item, "Arguments", result.arguments);
+        // A call refused for its arguments is recorded with none; what the model
+        // sent is kept apart, so the refusal above can be read against it.
+        addDetail(item, "Arguments the model sent (refused, so not run with these)", result.arguments_sent);
         addDetail(item, "Returned evidence", result.value, expanded);
         body.append(item);
       }
@@ -945,11 +956,12 @@
     state.controller = controller;
     let timedOut = false;
     // A last resort, deliberately longer than the runtime's own wall clock
-    // (LIMITS.max_wall_seconds) so that a run which overruns is ended by the
-    // runtime, with a transcript and a sentence saying what happened, rather
-    // than by this blunt abort. Before streaming this was 245 s and cut off
-    // reasoning models that were still working.
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 960000);
+    // (LIMITS.max_wall_seconds, then the WRAP_UP_GRACE_MS it allows for an answer
+    // after it) so that a run which overruns is ended by the runtime, with a
+    // transcript and a sentence saying what happened, rather than by this blunt
+    // abort. Before streaming this was 245 s and cut off reasoning models that
+    // were still working.
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, BROWSER_CHAT_TIMEOUT_MS);
     try {
       return await window.EAgentBrowserRuntime.chat({
         message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...frameworkArgument(), ...(onResult ? { onResult } : {}),
@@ -1041,8 +1053,14 @@
       // Likewise a reply that arrived and was not in the agent's format: the head of
       // it is kept on the failed turn, and only there.
       const notReadable = error.data?.transcript?.turns?.some?.((turn) => turn?.provider_error && typeof turn?.provider_reply?.answer_head === "string") === true;
+      // And a model that kept asking for tools after the agent told it none could run:
+      // it answered, with something the agent could not use, so the connection and the
+      // settings are not the trouble either.
+      const askedForTools = /^The model asked for tool calls instead of answering/.test(error.data?.transcript?.stopped_because || "");
       if (notReadable) {
         status("Reply not readable", error.message + " The model answered, so the connection and settings work. The question can be sent again.", "error");
+      } else if (askedForTools) {
+        status("Reply not accepted", error.message + " The model answered, so the connection and settings work. The agent had stopped running tools and asked for an answer from what was gathered; the notices above list the replies that asked for tools again, and the question can be sent again.", "error");
       } else if (refusedByGuard) {
         status("Reply not accepted", error.message + " The model answered, so the connection and settings work. The message above lists the numbers or citations that could not be checked, and the question can be sent again.", "error");
       } else if (state.execution === "browser") {

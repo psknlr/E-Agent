@@ -192,6 +192,18 @@ test("the addendum names every claim kind and forbids promoting one", () => {
   assert.match(F.ADDENDUM, /Never supply a record/);
 });
 
+test("the addendum says what the stored reference tools cover, so a question about another enzyme class does not start there", () => {
+  const flat = F.ADDENDUM.replace(/\s+/g, " ");
+  assert.match(flat, /read one set: ketoreductase \(KRED\) structures and kinetics/);
+  assert.match(flat, /They hold nothing about any other enzyme class/);
+  assert.match(flat, /begin with uniprot_search rather than spending calls on them/);
+  // The names are the stored tools' own: none is invented, and none is left out (the list_* tools are one name).
+  const stored = require("../web/reference-data.json").schemas.map((schema) => schema.name);
+  assert.ok(stored.length >= 11);
+  for (const name of stored.filter((name) => !name.startsWith("list_"))) assert.ok(flat.includes(name), `${name} is a stored tool the sentence leaves out`);
+  assert.match(flat, /the list_\* tools/);
+});
+
 test("composing adds every tool and shadows none", () => {
   const { client } = stubClient({});
   const tools = F.compose({ tools: baseTools(), client });

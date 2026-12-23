@@ -91,6 +91,7 @@ async function harness(options = {}) {
   // (or null for a site that cannot be reached, "" for a page with no token).
   const pageUrl = "https://" + (options.host || "example.org") + "/E-Agent/";
   const documentListeners = {};
+  const delays = [];
   const reloads = [];
   const runtime = {
     local: async (args) => {
@@ -164,7 +165,7 @@ async function harness(options = {}) {
       ...(options.build ? { href: pageUrl + "?q=1#top", reload: () => reloads.push(1) } : {}) } },
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     URL: TestURL, Blob, TextEncoder, TextDecoder, AbortController, crypto: webcrypto, fetch,
-    setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame: (fn) => fn(),
+    setTimeout: (callback, delay) => { delays.push(delay); return 1; }, clearTimeout() {}, requestAnimationFrame: (fn) => fn(),
   });
   // In a real page, window and globalThis address the same browser global.
   Object.assign(context, context.window);
@@ -181,7 +182,7 @@ async function harness(options = {}) {
   const chooseMode = async (value) => { ui("execution-mode").value = value; await ui("execution-mode").listeners.change(event); await flush(); };
   const send = async (message) => { input("message", message); await ui("chat-form").listeners.submit(event); };
   const askOpen = async (message) => { input("message", message); await ui("ask-open").click(); await flush(); };
-  return { ui, storage, exports, browserCalls, testCalls, localCalls, openCalls, requests, backend, input, chooseMode, send, askOpen, workers, documentListeners, reloads, pageUrl };
+  return { ui, storage, exports, browserCalls, testCalls, localCalls, openCalls, requests, backend, input, chooseMode, send, askOpen, workers, documentListeners, reloads, pageUrl, delays };
 }
 
 test("default Browser + API prepares local tools and chats without a backend connection", async () => {
@@ -668,14 +669,14 @@ test("a failed request from a tab older than the site is told so under its messa
 test("a failure that is not about reaching the API gets no connection hint, and a different stop reason still shows", async () => {
   const h = await harness({ chat: async () => {
     const error = new Error("The provider returned malformed JSON in the agent protocol.");
-    error.data = { transcript: { turns: [{ turn: 0, provider_error: "The provider returned malformed JSON in the agent protocol." }], tool_calls_made: 0, stopped_because: "The turn limit of 6 was reached." } };
+    error.data = { transcript: { turns: [{ turn: 0, provider_error: "The provider returned malformed JSON in the agent protocol." }], tool_calls_made: 0, stopped_because: "The agent’s 900 s wall-clock limit was reached, and the 300 s allowed after it for an answer ran out; no completion was verified." } };
     throw error;
   } });
   h.input("provider-key", "test-provider-key");
   await h.send("Anything");
   const shown = [...withClass(h.ui("messages"), "message-body"), ...withClass(h.ui("messages"), "run-notice")].map((node) => node.textContent).join("\n");
   assert.equal(/Press Test connection/.test(shown), false);
-  assert.match(shown, /Run ended: The turn limit of 6 was reached\./);
+  assert.match(shown, /Run ended: The agent’s 900 s wall-clock limit was reached, and the 300 s allowed after it for an answer ran out/);
 });
 
 test("provider failure retains browser tools and permits retry without a backend token", async () => {
@@ -1005,6 +1006,29 @@ const refusedGuard = (broken) => ({ clean: false, refused: true, fully_verified:
   uncited_quantities: [], broken_citations: broken, declared_quantities: [] });
 const refusal = (turns, message = "The numeric guard refused the model’s output: 1 verified, 0 declared but unchecked, 0 uncited, 2 broken citation(s); it was still refused after 2 corrections") =>
   Object.assign(new Error(message), { data: { completion_verified: false, transcript: { limits: { max_corrections: 2 }, guard_corrections: 2, turns, tool_calls_made: 1 } } });
+
+test("a model that kept asking for tools after being told none could run is not reported as a failed model request either", async () => {
+  const turns = [{ turn: 3, results: [] },
+    { turn: 4, not_run: ["calculate"], correction: { attempt: 1, sent: "No tool call can run in this run." } },
+    { turn: 5, not_run: ["calculate"] }];
+  const stopped = "The model asked for tool calls instead of answering, after it was told that none could run (the model asked for the same tool calls again, 3 turns in a row).";
+  const h = await harness({ chat: async () => { throw Object.assign(new Error(stopped), { data: { completion_verified: false, transcript: { limits: { max_corrections: 2 }, wrap_up_refusals: 2, wrapped_up: "the model asked for the same tool calls again, 3 turns in a row", stopped_because: stopped, turns, tool_calls_made: 4 } } }); } });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Check the sum.");
+  assert.equal(h.ui("status-label").textContent, "Reply not accepted");
+  const detail = h.ui("status-detail").textContent;
+  assert.match(detail, /The model asked for tool calls instead of answering/);
+  assert.match(detail, /The model answered, so the connection and settings work/);
+  assert.match(detail, /asked for tools again, and the question can be sent again/);
+  assert.doesNotMatch(detail, /Check Model settings|Check your settings/);
+  assert.match(visibleText(h.ui("messages")), /On turn 4 the model asked for tools \(calculate\) after the agent told it that no more tool calls could run\. None was run; the agent discarded that reply and asked again \(correction 1 of 2\)/);
+  assert.equal(h.ui("message").value, "Check the sum.", "the question is still in the box");
+  // The same words with some other cause are not this: a cancelled or failed request is still one.
+  const other = await harness({ chat: async () => { throw Object.assign(new Error("Request cancelled."), { data: { transcript: { stopped_because: "Request cancelled.", wrap_up_refusals: 1, turns: [] } } }); } });
+  other.input("provider-key", "test-provider-key");
+  await other.send("Anything");
+  assert.equal(other.ui("status-label").textContent, "Request cancelled");
+});
 
 test("a reply the guard would not accept is not reported as a failed model request, and does not send anyone to their settings", async () => {
   const guard = refusedGuard(["a: there is no field “x”", "b: there is no field “y”"]);
@@ -1522,4 +1546,81 @@ test("Tao-R1 is unavailable on untrusted copies and lookalike sites", async () =
   assert.equal(h.ui("model-provider").value, "minimax");
   assert.equal(h.ui("model-provider").options.find(opt => opt.value === "tao").disabled, true);
   assert.equal(h.ui("tao-account").hidden, true);
+});
+
+// ---------------------------------------------------------------------------
+// A run with no count limits is a long one, and one that is stopped is answered.
+// The page waits longer than the runtime does, and says what happened when the
+// model was asked for its answer, which calls were not run, and what a refused
+// call had been sent with.
+// ---------------------------------------------------------------------------
+test("the page waits longer than the runtime's time and the time it allows for an answer after it", async () => {
+  // The runtime stops running tools after 900 s and then allows 300 s for an answer.
+  const runtimeEnds = (900 + 300) * 1000;
+  const browser = await harness();
+  browser.input("provider-key", "test-provider-key");
+  await browser.send("Anything");
+  const waits = browser.delays.filter((delay) => delay >= 900000);
+  assert.ok(waits.length > 0 && waits.every((delay) => delay > runtimeEnds), "the page's own limit on a browser run comes after the runtime's: " + JSON.stringify(waits));
+  const backend = await harness();
+  await backend.chooseMode("backend");
+  backend.ui("model-provider").value = "server_default";
+  backend.ui("model-provider").listeners.change(event);
+  backend.input("access-token", "test-backend-token");
+  await backend.ui("connection-settings").listeners.submit(event);
+  await backend.send("Ask the Python agent");
+  const patient = backend.delays.filter((delay) => delay >= 900000);
+  assert.ok(patient.length > 0 && patient.every((delay) => delay > runtimeEnds), "and so is its limit on a backend run: " + JSON.stringify(patient));
+});
+
+const WRAPPED = "the agent stopped running tools (the total limit of 20 tool calls was reached) and the model answered from the evidence gathered up to then";
+test("a run that was stopped and answered from what it had shows its answer, with a warning that it was stopped and which calls were not run", async () => {
+  const caveat = "The model used a browser port of E-Agent’s read-only reference tools. The run was stopped before the model chose to answer (the total limit of 20 tool calls was reached), so the answer was written from the 20 tool results gathered up to then.";
+  const turns = [
+    { turn: 0, results: [{ tool: "calculate", ok: true, value: 3 }], clipped: "Only the first 1 of 4 tool calls were executed: the per-turn limit of 1 tool calls was reached." },
+    { turn: 1, results: [{ tool: "calculate", ok: true, value: 3 }], repeated: true },
+    { turn: 2, requested: ["calculate"], not_run: ["calculate"], correction: { attempt: 1, sent: "…" } },
+    { turn: 3, reasoning: "From what was gathered, nothing here settles it." },
+  ];
+  const h = await harness({ chat: async () => ({ answer: "From what was gathered, nothing here settles it.", completion_verified: true,
+    transcript: { limits: { max_corrections: 2 }, turns, tool_calls_made: 2, wrapped_up: "the total limit of 20 tool calls was reached", stopped_because: WRAPPED, caveat } }) });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Anything");
+  assert.match(withClass(h.ui("messages"), "message-body").map((node) => node.textContent).join("\n"), /From what was gathered, nothing here settles it\./);
+  const notices = withClass(h.ui("messages"), "run-notice");
+  const text = notices.map((node) => node.textContent).join("\n");
+  assert.match(text, /Turn 0: Only the first 1 of 4 tool calls were executed: the per-turn limit of 1 tool calls was reached\./);
+  assert.match(text, /Turn 1 asked only for calls the model had already made, with the same arguments\. They were run again and the model was told they were repeats\./);
+  assert.match(text, /On turn 2 the model asked for tools \(calculate\) after the agent told it that no more tool calls could run\. None was run; the agent discarded that reply and asked again \(correction 1 of 2\)\./);
+  const ended = notices.find((node) => node.textContent === "Run ended: " + WRAPPED);
+  assert.ok(ended, "how the run ended is said");
+  assert.equal(ended.className, "run-notice", "and it is a warning, not background: the answer is not the model's own choice to stop");
+  const said = notices.find((node) => node.textContent === caveat);
+  assert.equal(said.className, "run-notice neutral");
+});
+
+test("a run the model ended itself is still quiet about how it ended", async () => {
+  const h = await harness({ chat: async () => ({ answer: "Done.", completion_verified: true, transcript: { turns: [{ turn: 0, results: [{ tool: "calculate", ok: true, value: 3 }] }, { turn: 1 }], tool_calls_made: 1, stopped_because: "the model answered without asking for another tool" } }) });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Anything");
+  const notices = withClass(h.ui("messages"), "run-notice");
+  assert.equal(notices.find((node) => node.textContent.startsWith("Run ended:")).className, "run-notice neutral");
+  assert.doesNotMatch(notices.map((node) => node.textContent).join("\n"), /Only the first|asked only for calls|after the agent told it/);
+});
+
+test("a call refused for its arguments shows what the model sent beside the refusal", async () => {
+  const results = [
+    { tool: "calculate", ok: false, arguments: {}, arguments_sent: { expression: 5 }, refusal: "Tool arguments must be strings. “expression” was sent as a number (5). Send every argument as a JSON string, for example \"expression\": \"5\".", elapsed_ms: 0 },
+    { tool: "calculate", ok: true, arguments: { expression: "2+2" }, value: 4, elapsed_ms: 1 },
+  ];
+  const h = await harness({ chat: async () => ({ answer: "Done.", completion_verified: true, transcript: { turns: [{ turn: 0, results }], tool_calls_made: 2 } }) });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Anything");
+  const sections = withClass(h.ui("messages"), "tool-result");
+  assert.equal(sections.length, 2);
+  const titles = (section) => descendants(section).filter((node) => node.tagName === "SUMMARY" || node.tagName === "summary").map((node) => node.textContent);
+  assert.ok(titles(sections[0]).includes("Arguments the model sent (refused, so not run with these)"), JSON.stringify(titles(sections[0])));
+  assert.match(visibleText(sections[0]), /“expression” was sent as a number \(5\)/);
+  assert.match(visibleText(sections[0]), /"expression": 5/);
+  assert.ok(!titles(sections[1]).some((title) => title.startsWith("Arguments the model sent")), "a call that ran has no such section");
 });

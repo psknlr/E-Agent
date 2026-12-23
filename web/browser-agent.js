@@ -3,18 +3,28 @@
 // Runs the reference agent locally; credentials go only to the selected API.
 (() => {
   const root = typeof window === "object" ? window : globalThis;
-  // max_wall_seconds bounds a whole run of up to max_turns turns. A reasoning
-  // model can think for minutes on one hard question, so 180 s here used to
-  // end runs that were working; the request is streamed now, so a long wait is
-  // visible and cancellable rather than a frozen spinner, and this is a bound
-  // on a runaway loop rather than on a model that takes its time.
+  // The number of model turns, of tool calls in one turn and of tool calls in
+  // all is not limited: null is "no limit". They were 6, 4 and 20, and a
+  // question that needed a twenty-first call ended with no answer at all. What
+  // bounds a run now is its time, the size of what is sent to the model, the
+  // check for a model that only repeats itself, and the person's Stop -- and
+  // each of those that ends a run first asks the model for its answer from the
+  // evidence gathered so far (see wrapUpNotice), so no run ends empty-handed
+  // because it was long. A caller that wants a count limit can still name one
+  // (chat's `limits`), and it is then handled the same way.
+  //
+  // max_wall_seconds is the time after which the agent stops running tools and
+  // asks for the answer; a reasoning model can think for minutes on one hard
+  // question, so 180 s here used to end runs that were working. The request is
+  // streamed, so a long wait is visible and cancellable rather than a frozen
+  // spinner. WRAP_UP_GRACE_MS is the extra time that request is given.
   //
   // max_corrections is how many times a reply the agent could not use -- not in
   // its format, or refused by the numeric guard -- may be handed back to the
   // model with what was wrong. Each one is a turn of the run, so it never
   // lengthens it; the Python backend holds the same number
   // (toolloop.LoopLimits.max_corrections).
-  const LIMITS = Object.freeze({ max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900, max_corrections: 2 });
+  const LIMITS = Object.freeze({ max_turns: null, max_calls_per_turn: null, max_calls_total: null, max_result_bytes: 8000, max_wall_seconds: 900, max_corrections: 2 });
   // How long one provider request may stay SILENT, not how long it may take.
   // A stalled connection and a thinking model both take a long time; only the
   // stalled one stops sending bytes, so silence is what is bounded, and the
@@ -1297,17 +1307,186 @@
     return { answer, notes: planned.notes, transcript, completion_verified: false, execution: "browser-local" };
   }
 
-  async function chat({ message, history = [], model_config, signal, onProgress, onResult, compute, structures, frameworks } = {}) {
+  // ---- limits, and what a run does when it reaches one ----
+  // A caller may still name a count limit (chat's `limits`): a positive whole
+  // number, or null for none. Nothing else can be set, so a typo is an error and
+  // not a limit that silently does not apply.
+  const COUNT_LIMITS = ["max_turns", "max_calls_per_turn", "max_calls_total"];
+  const cap = (value) => (Number.isInteger(value) && value > 0 ? value : Infinity);
+  function chosenLimits(given) {
+    const chosen = { ...LIMITS };
+    if (given === undefined || given === null) return chosen;
+    if (!object(given)) throw new Error("limits must be an object.");
+    for (const [name, value] of Object.entries(given)) {
+      if (!COUNT_LIMITS.includes(name)) throw new Error("“" + name + "” is not a limit that can be set. These can: " + COUNT_LIMITS.join(", ") + ".");
+      if (value !== null && !(Number.isInteger(value) && value > 0)) throw new Error(name + " must be a positive whole number, or null for no limit.");
+      chosen[name] = value;
+    }
+    return chosen;
+  }
+  // How long past max_wall_seconds a run has to get its answer: the turn that is
+  // in flight may finish and one request is made for the answer. Only when that
+  // too runs out is the request ended.
+  const WRAP_UP_GRACE_MS = 300000;
+  // Turns in a row that only repeat calls already made, after which the model is
+  // asked for its answer instead of being handed the same results again.
+  const STALL_TURNS = 3;
+  // What the model is told when the agent stops running tools. The same words are
+  // in the Python backend (toolloop.wrap_up_notice).
+  const wrapUpNotice = (reason, ran) => "The agent cannot run any more tool calls in this run: " + reason + ". Do not request tools. "
+    + (ran
+      ? "Answer now, from the tool results above and nothing else: say what they establish, what they do not, and what would settle the rest. "
+      : "No tool has run yet, so there are no results: answer only what needs none, say plainly that no evidence was gathered, and say what would have to be looked up. ")
+    + "Reply with one JSON object with \"reasoning\" (your answer, citing the rows it rests on) and, only if the data cannot settle something you need, \"questions\", and no \"tool_calls\".";
+  // And when it asked for tools anyway, in the reply that was to be its answer.
+  const wrapUpRefusal = (reason) => "No tool call can run in this run: " + reason + ". Your last reply asked for tools and held no answer, so it was discarded: nothing in it was run. Answer now from the tool results already above, in one JSON object with \"reasoning\" and no \"tool_calls\".";
+  // Said when a run was stopped and the model was asked to answer from what it had.
+  function wrapNote(transcript) {
+    if (!transcript.wrapped_up) return "";
+    const ran = transcript.tool_calls_made;
+    const gathered = ran ? "the " + ran + " tool result" + (ran === 1 ? "" : "s") + " gathered up to then" : "what had been gathered up to then (no tool result)";
+    return transcript.answer
+      ? " The run was stopped before the model chose to answer (" + transcript.wrapped_up + "), so the answer was written from " + gathered + ", and no further tool call was run for it. Whatever it leaves open was not settled."
+      : " The run was stopped before the model chose to answer (" + transcript.wrapped_up + "), and the request for its answer from " + gathered + " did not produce one.";
+  }
+  // Said when the model answered a request for its answer by asking for tools.
+  const unansweredNote = (count) => (count > 0
+    ? " After the agent told the model that no more tool calls could run, the model asked for tools " + (count === 1 ? "once" : count + " times") + " instead of answering; the agent told it again and discarded " + (count === 1 ? "that reply" : "those replies") + ", and nothing in " + (count === 1 ? "it" : "them") + " was run."
+    : "");
+  // Calls are the same when the tool and its arguments are, whatever order the keys were written in.
+  function stableJson(value) {
+    if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
+    if (object(value)) return "{" + Object.keys(value).sort().map((key) => JSON.stringify(key) + ":" + stableJson(value[key])).join(",") + "}";
+    return JSON.stringify(value) ?? "null";
+  }
+  const callKey = (call) => call.interface + "\n" + stableJson(call.arguments ?? {});
+  const repeatNote = (count) => "Note: " + (count === 1 ? "the call" : "all " + count + " calls") + " in your last turn repeated " + (count === 1 ? "a call" : "calls") + " you had already made, with the same arguments, so " + (count === 1 ? "it returned" : "they returned") + " what " + (count === 1 ? "it" : "they") + " returned before. Asking again will not give more: use the results you have, make a different call, or answer.";
+  const clipNote = (done, asked, why) => "Note: only the first " + done + " of your " + asked + " tool calls " + (done === 1 ? "was" : "were") + " run, because " + why + ". The others were not run and are not in the results above; ask for them again if you still need them.";
+
+  // ---- what is sent, kept inside the provider's size limit ----
+  // Tool results are what grows in a long run, and a request over MAX_REQUEST_BYTES
+  // is refused before it is sent. Once the conversation would no longer fit, older
+  // results are replaced, in what is SENT, by a stub that keeps what the call was
+  // and whether it worked and says that the value was left out and why; then, if
+  // that is still not enough, older turns of the model's own are replaced by a line
+  // naming what it asked for. The newest turn is touched last. The run's record
+  // keeps every result and turn in full and says which were left out, and the
+  // caveat says how many. Nothing is summarised or rewritten: a value is either
+  // there, or named as absent.
+  const REQUEST_HEADROOM_BYTES = 8192;
+  const STUB_KEEP = ["tool", "arguments", "arguments_sent", "rationale", "ok", "refusal", "refusal_kind", "truncated", "elapsed_ms", "executor"];
+  const LEFT_OUT = "This was left out of the conversation to keep each request inside the provider’s size limit. It is in the run’s record. Call the tool again, with narrower arguments, if you need it.";
+  function leftOut(result) {
+    const value = result.value;
+    const stub = Object.fromEntries(STUB_KEEP.filter((name) => Object.hasOwn(result, name)).map((name) => [name, result[name]]));
+    stub.value = {
+      left_out: LEFT_OUT,
+      bytes: bytes(JSON.stringify(value ?? null)),
+      ...(object(value) && typeof value.claim_kind === "string" ? { claim_kind: value.claim_kind } : {}),
+      ...(object(value) && object(value.cite) ? { cite: value.cite } : {}),
+    };
+    return stub;
+  }
+  // One message of the conversation. A tool turn and its results carry the shorter
+  // form they take when left out (`shorter`), and `notes` are said after them.
+  const slot = (role, content, extra = {}) => ({ role, content, notes: [], ...extra });
+  const rendered = (entry) => (entry.compact ? entry.shorter() : entry.content) + entry.notes.map((note) => "\n\n" + note).join("");
+  function sendable(items, system, transcript) {
+    const size = (entry) => bytes(JSON.stringify(rendered(entry))) + 40;
+    const budget = MAX_REQUEST_BYTES - bytes(JSON.stringify(system)) - REQUEST_HEADROOM_BYTES;
+    let total = items.reduce((sum, entry) => sum + size(entry), 0);
+    if (total > budget) {
+      const newest = Math.max(-1, ...items.filter((entry) => entry.tier).map((entry) => entry.turn));
+      for (const [tier, newestToo] of [["results", false], ["turn", false], ["results", true], ["turn", true]]) {
+        for (const entry of items) {
+          if (total <= budget) break;
+          if (entry.tier !== tier || entry.compact || (entry.turn === newest) !== newestToo) continue;
+          total -= size(entry);
+          entry.compact = true;
+          total += size(entry);
+          const marked = entry.record.left_out || (entry.record.left_out = []);
+          if (!marked.includes(tier)) marked.push(tier);
+        }
+      }
+    }
+    const left = items.filter((entry) => entry.compact);
+    if (left.length) transcript.context_compacted = { results: left.filter((entry) => entry.tier === "results").reduce((sum, entry) => sum + entry.count, 0), turns: left.filter((entry) => entry.tier === "turn").length, request_limit_bytes: MAX_REQUEST_BYTES };
+    return items.map((entry) => ({ role: entry.role, content: rendered(entry) }));
+  }
+  const compactNote = (transcript) => {
+    const left = transcript.context_compacted;
+    if (!left) return "";
+    const parts = [
+      left.results ? "the value" + (left.results === 1 ? "" : "s") + " of " + left.results + " older tool result" + (left.results === 1 ? "" : "s") : "",
+      left.turns ? left.turns + " older turn" + (left.turns === 1 ? "" : "s") + " of the model’s own" : "",
+    ].filter(Boolean);
+    return " To keep each request inside the provider’s size limit (" + MAX_REQUEST_BYTES / 1024 + " KiB), " + parts.join(" and ") + (left.results + left.turns === 1 ? " was" : " were")
+      + " left out of what the model was sent on later turns, and it was told so. The trace keeps every value in full.";
+  };
+
+  // ---- a call refused for its arguments ----
+  // The executors record a refused call with no arguments, and say only that
+  // "Tool arguments must be strings". The model then cannot tell which of its calls
+  // was refused or why, and writes the same numbers again. This keeps what it sent
+  // and names what was wrong. Nothing is converted: a value of the wrong type is
+  // still refused, and the model is told how to write it.
+  const MAX_SENT_KEYS = 20;
+  const MAX_SENT_CHARS = 512;
+  const STRINGS_ONLY = "Tool arguments must be strings.";
+  const UNSUPPORTED = "The tool received an unsupported argument.";
+  const kindOf = (value) => (value === null ? "null" : Array.isArray(value) ? "an array" : object(value) ? "an object" : typeof value === "number" ? "a number" : typeof value === "boolean" ? "a boolean" : "a " + typeof value);
+  const clipped = (text, limit) => (text.length > limit ? text.slice(0, limit - 1) + "…" : text);
+  const shown = (value) => clipped(JSON.stringify(value) ?? String(value), 40);
+  const sentValue = (value) => (typeof value === "string" ? clipped(value, MAX_SENT_CHARS) : value === null || typeof value === "number" || typeof value === "boolean" ? value : clipped(JSON.stringify(value) ?? String(value), MAX_SENT_CHARS));
+  // `schemas` are the tool descriptions the model was given, which name every
+  // argument a tool takes.
+  function describeRefusal(call, result, schemas) {
+    if (!object(result) || result.ok !== false || !object(call.arguments)) return result;
+    const sent = Object.entries(call.arguments);
+    if (!sent.length) return result;
+    if (!object(result.arguments) || !Object.keys(result.arguments).length) {
+      result.arguments_sent = Object.fromEntries(sent.slice(0, MAX_SENT_KEYS).map(([name, value]) => [clipped(name, 80), sentValue(value)]));
+      if (sent.length > MAX_SENT_KEYS) result.arguments_sent_not_listed = sent.length - MAX_SENT_KEYS;
+    }
+    if (result.refusal === STRINGS_ONLY) {
+      const wrong = sent.filter(([, value]) => typeof value !== "string");
+      if (wrong.length) {
+        const named = wrong.slice(0, 5).map(([name, value]) => "“" + clipped(name, 40) + "” was sent as " + kindOf(value) + " (" + shown(value) + ")");
+        const [first, value] = wrong[0];
+        const example = typeof value === "number" || typeof value === "boolean" ? " for example \"" + clipped(first, 40) + "\": \"" + String(value) + "\"" : " written as the tool’s description says";
+        result.refusal = STRINGS_ONLY + " " + named.join("; ") + (wrong.length > 5 ? "; and " + (wrong.length - 5) + " more" : "") + ". Send every argument as a JSON string," + example + ".";
+      }
+    } else if (result.refusal === UNSUPPORTED) {
+      const parameters = schemas.find((schema) => schema.name === call.interface)?.parameters;
+      const unknown = object(parameters) ? sent.filter(([name]) => !Object.hasOwn(parameters, name)) : [];
+      if (unknown.length) {
+        const takes = Object.keys(parameters);
+        result.refusal = UNSUPPORTED + " " + unknown.slice(0, 5).map(([name]) => "“" + clipped(name, 40) + "”").join(", ") + (unknown.length > 5 ? " and " + (unknown.length - 5) + " more" : "")
+          + (unknown.length === 1 ? " is not an argument" : " are not arguments") + " of " + clipped(call.interface, 60) + ", which " + (takes.length ? "takes: " + takes.join(", ") + "." : "takes no arguments.");
+      }
+    }
+    return result;
+  }
+  // Said to the model with the tool list, because a schema that calls a field "a
+  // number" or "true or false" reads as asking for one.
+  const ARGUMENT_NOTE = "\nEvery tool argument value is a JSON string, a number or a flag included: write \"size\": \"25\" and \"reviewed_only\": \"false\", never 25 or false. A call with an argument of any other type is refused and not run.";
+
+  async function chat({ message, history = [], model_config, signal, onProgress, onResult, compute, structures, frameworks, limits: named } = {}) {
     let config;
+    let limits = { ...LIMITS };
     let transcript = { question: "", provider: "", runs_remotely: true, execution: "browser", limits: { ...LIMITS }, tools_offered: [], turns: [], tool_calls_made: 0, stopped_because: "The agent did not complete.", answer: "", caveat: CHAT_CAVEAT, provider_adaptations: [] };
     // A request this provider refused and then accepted is said out loud, with
     // the change it asked for, so a reply never rests on an unexplained retry.
     const adaptationCaveat = () => adaptationNote(transcript.provider_adaptations, "the question and the tools were not changed.");
-    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns) + textCallNote(transcript.turns) + unreadableNote(transcript.format_corrections || 0) + correctionNote(transcript.guard_corrections || 0); };
+    const settleCaveat = () => { transcript.caveat = CHAT_CAVEAT + (computeRan(transcript.turns) ? COMPUTE_CHAT_CAVEAT : "") + (structureRan(transcript.turns) ? STRUCTURE_CAVEAT : "") + adaptationCaveat() + nativeCallNote(transcript.turns) + textCallNote(transcript.turns) + unreadableNote(transcript.format_corrections || 0) + correctionNote(transcript.guard_corrections || 0) + unansweredNote(transcript.wrap_up_refusals || 0) + wrapNote(transcript) + compactNote(transcript); };
     const controller = new AbortController();
     const abort = () => controller.abort(signal?.reason);
     signal?.addEventListener("abort", abort, { once: true });
     let timer;
+    let hard;
+    // Set when max_wall_seconds has passed. It does not end the run: it ends the
+    // running of tools, and the model is asked for its answer.
+    let overtime = false;
     const progress = (text) => { if (typeof onProgress === "function") onProgress(redactString(text, config?.api_key)); };
     const failure = (error) => {
       transcript.answer = "";
@@ -1320,6 +1499,8 @@
     };
     try {
       config = modelConfiguration(model_config);
+      limits = chosenLimits(named);
+      transcript.limits = { ...limits };
       message = chatInput(message, history, config);
       const question = history.length ? "Previous conversation (context only; tool results must still support factual answers, and a message marked " + OPEN_HISTORY_MARK.trim() + " was written with no tool and no evidence, so nothing in it may be cited or treated as established):\n" + JSON.stringify(history) + "\nCurrent user message:\n" + message : message;
       transcript.question = question;
@@ -1328,33 +1509,60 @@
       // the model is. Named only when one was chosen.
       if (config.reasoning_effort) transcript.reasoning_effort = config.reasoning_effort;
       checkSignal(signal);
-      timer = setTimeout(() => controller.abort(new Error("The agent’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached; no completion was verified.")), LIMITS.max_wall_seconds * 1000);
+      timer = setTimeout(() => {
+        overtime = true;
+        hard = setTimeout(() => controller.abort(new Error("The agent’s " + LIMITS.max_wall_seconds + " s wall-clock limit was reached, and the " + WRAP_UP_GRACE_MS / 1000 + " s allowed after it for an answer ran out; no completion was verified.")), WRAP_UP_GRACE_MS);
+      }, LIMITS.max_wall_seconds * 1000);
       progress("Reading the published reference bundle…");
       await prepare({ signal: controller.signal });
       const tools = referenceMetadata(referenceBundle, compute, structures, frameworks).tools;
       transcript.tools_offered = tools.toolNames();
-      const system = tools.systemPrompt + (compute ? "" : "\n" + NO_COMPUTE_NOTE) + "\nAvailable tool interfaces:\n" + JSON.stringify(tools.schemas())
+      const schemas = tools.schemas();
+      const system = tools.systemPrompt + (compute ? "" : "\n" + NO_COMPUTE_NOTE) + "\nAvailable tool interfaces:\n" + JSON.stringify(schemas) + ARGUMENT_NOTE
         + (config.provider === TAO.provider ? '\nReturn just one JSON object per reply. Use "tool_calls" for requests and "reasoning" for the final user-facing answer. No XML tags, function markers, Markdown fences or text outside the JSON.' : "");
-      const messages = [{ role: "user", content: question }];
-      // Replies handed back to the model: refused by the numeric guard, or not
-      // in the agent's format. They share one budget (LIMITS.max_corrections).
+      const messages = [slot("user", question)];
+      // Replies handed back to the model: refused by the numeric guard, not in
+      // the agent's format, or asking for tools after it was told none could run.
+      // They share one budget (LIMITS.max_corrections).
       let corrections = 0;
       let unreadable = 0;
-      const used = () => corrections + unreadable;
+      let unanswered = 0;
+      const used = () => corrections + unreadable + unanswered;
       // What the page says while a reply is being corrected, so that the next
       // request is not mistaken for the first one over again. The line that names the
       // problem is replaced by that request's own line in the same instant, so every
       // line of the request carries this.
       let correcting = "";
       const retried = () => (correcting ? " · correcting the " + correcting + " reply, " + used() + " of " + LIMITS.max_corrections : "");
-      for (let index = 0; index < LIMITS.max_turns; index++) {
+      // Why the agent stopped running tools, once it has. From then on every request
+      // asks the model for its answer, and none runs a tool.
+      let wrap = "";
+      // Turns in a row that asked for nothing new.
+      let stalled = 0;
+      const asked = new Set();
+      const stopReason = (index) => {
+        if (index >= cap(limits.max_turns)) return "the turn limit of " + limits.max_turns + " was reached";
+        if (transcript.tool_calls_made >= cap(limits.max_calls_total)) return "the total limit of " + limits.max_calls_total + " tool calls was reached";
+        if (overtime) return "the run reached its " + LIMITS.max_wall_seconds + " s time limit";
+        if (stalled >= STALL_TURNS) return "the model asked for the same tool calls again, " + stalled + " turns in a row";
+        return "";
+      };
+      const notice = () => wrapUpNotice(wrap, transcript.tool_calls_made);
+      const add = (...entries) => { messages.push(...entries); if (wrap) entries.at(-1).notes.push(notice()); };
+      for (let index = 0; ; index++) {
         checkSignal(controller.signal);
+        if (!wrap) {
+          wrap = stopReason(index);
+          if (wrap) { transcript.wrapped_up = wrap; messages.at(-1).notes.push(notice()); }
+        }
         let turn;
         let reply;
         let raw;
         try {
-          progress("Calling " + providerLabel(config) + " · agent turn " + (index + 1) + retried() + "…");
-          raw = await complete(config, system, messages, controller.signal, {
+          progress(wrap
+            ? "Asking " + providerLabel(config) + " to answer from the evidence gathered so far (" + wrap + ")" + retried() + "…"
+            : "Calling " + providerLabel(config) + " · agent turn " + (index + 1) + retried() + "…");
+          raw = await complete(config, system, sendable(messages, system, transcript), controller.signal, {
             tools: tools.toolNames(),
             onAdapt: (change) => {
               if (!transcript.provider_adaptations.includes(change)) transcript.provider_adaptations.push(change);
@@ -1392,14 +1600,14 @@
           // What the model wrote, when it was not the agent's JSON: the one
           // thing a "malformed JSON" report cannot say for itself.
           const facts = { ...reply, answer_head: raw.slice(0, EXCERPT_CHARS) };
-          if (used() < LIMITS.max_corrections && index + 1 < LIMITS.max_turns) {
+          if (used() < LIMITS.max_corrections) {
             unreadable++;
             correcting = "unreadable";
             transcript.format_corrections = unreadable;
             const feedback = redactString(formatNotice(problem.problem || "it is not in the agent’s format"), config.api_key);
             transcript.turns.push({ turn: index, protocol_error: problem.message, provider_reply: facts, correction: { attempt: used(), sent: feedback } });
             const echoed = raw.length > MAX_ECHOED_REPLY_CHARS ? raw.slice(0, MAX_ECHOED_REPLY_CHARS) + "…" : raw;
-            messages.push({ role: "assistant", content: redactString(echoed.trim(), config.api_key) }, { role: "user", content: feedback });
+            add(slot("assistant", redactString(echoed.trim(), config.api_key)), slot("user", feedback));
             progress("That reply was not in the agent’s format (" + (problem.problem || "unreadable") + "); asking " + providerLabel(config) + " to answer again, " + used() + " of " + LIMITS.max_corrections + "…");
             continue;
           }
@@ -1416,60 +1624,102 @@
         if (guard.clean !== true) {
           entry.guard = { ...guard, refused: true };
           // A refusal is not the end while the model can still be told what was
-          // wrong and a turn is left to do it in. The refused reply is discarded
-          // (its tool calls are not run) but stays in the transcript, the model
-          // is sent the guard's own findings, and whatever it answers is checked
-          // from scratch. Every correction is counted and the caveat says so.
-          if (used() < LIMITS.max_corrections && index + 1 < LIMITS.max_turns) {
+          // wrong. The refused reply is discarded (its tool calls are not run) but
+          // stays in the transcript, the model is sent the guard's own findings,
+          // and whatever it answers is checked from scratch. Every correction is
+          // counted and the caveat says so.
+          if (used() < LIMITS.max_corrections) {
             corrections++;
             correcting = "refused";
             transcript.guard_corrections = corrections;
             const feedback = redactString(correctionNotice(guard), config.api_key);
             entry.correction = { attempt: used(), sent: feedback };
-            messages.push({ role: "assistant", content: JSON.stringify(redact(turn, config.api_key)) }, { role: "user", content: feedback });
+            add(slot("assistant", JSON.stringify(redact(turn, config.api_key))), slot("user", feedback));
             progress("The numeric guard refused that reply (" + guard.summary + "); asking " + providerLabel(config) + " to correct it, " + used() + " of " + LIMITS.max_corrections + "…");
             continue;
           }
           transcript.stopped_because = "The numeric guard refused the model’s output: " + guard.summary
             + (corrections ? "; it was still refused after " + corrections + (corrections === 1 ? " correction" : " corrections")
-              : index + 1 >= LIMITS.max_turns ? "; no turn was left to ask for a correction"
-                : unreadable ? "; no correction was left after " + unreadable + (unreadable === 1 ? " unreadable reply" : " unreadable replies") : "");
+              : unreadable ? "; no correction was left after " + unreadable + (unreadable === 1 ? " unreadable reply" : " unreadable replies")
+                : unanswered ? "; no correction was left after " + unanswered + (unanswered === 1 ? " reply that asked for tools" : " replies that asked for tools") : "");
           throw new Error(transcript.stopped_because);
         }
-        if (!turn.tool_calls.length) {
+        // Asked for its answer, the model asked for tools. None can run. It is told
+        // so and asked again while a correction is left; when none is, what it wrote
+        // beside the calls is its answer, if it wrote any.
+        if (wrap && turn.tool_calls.length) {
+          entry.not_run = turn.tool_calls.map((call) => call.interface);
+          if (used() < LIMITS.max_corrections) {
+            unanswered++;
+            correcting = "tool-calling";
+            transcript.wrap_up_refusals = unanswered;
+            const feedback = redactString(wrapUpRefusal(wrap), config.api_key);
+            entry.correction = { attempt: used(), sent: feedback };
+            add(slot("assistant", JSON.stringify(redact(turn, config.api_key))), slot("user", feedback));
+            progress(providerLabel(config) + " asked for tools after being told none could run; asking it to answer, " + used() + " of " + LIMITS.max_corrections + "…");
+            continue;
+          }
+        }
+        if (!turn.tool_calls.length || wrap) {
           const answer = [turn.reasoning.trim(), turn.questions.map((question) => question.trim()).filter(Boolean).join("\n")].filter(Boolean).join("\n\n");
-          if (!answer) { transcript.stopped_because = "The provider returned no answer or clarification in the agent protocol."; throw new Error(transcript.stopped_because); }
-          transcript.stopped_because = normalStop;
+          if (!answer) {
+            transcript.stopped_because = wrap && turn.tool_calls.length
+              ? "The model asked for tool calls instead of answering, after it was told that none could run (" + wrap + ")."
+              : "The provider returned no answer or clarification in the agent protocol.";
+            throw new Error(transcript.stopped_because);
+          }
+          transcript.stopped_because = wrap ? "the agent stopped running tools (" + wrap + ") and the model answered from the evidence gathered up to then" : normalStop;
           transcript.answer = answer;
           settleCaveat();
           return redact({ answer, transcript, completion_verified: true, model_config: publicMetadata(config) }, config.api_key);
         }
-        if (turn.tool_calls.length > LIMITS.max_calls_per_turn) entry.clipped = "Only the first " + LIMITS.max_calls_per_turn + " tool calls were executed.";
+        // The calls this turn runs. Each is checked just before it starts, so a
+        // limit that is reached in the middle of a turn stops the rest of it.
         entry.results = [];
-        for (const call of turn.tool_calls.slice(0, LIMITS.max_calls_per_turn)) {
+        let why = "";
+        for (const call of turn.tool_calls) {
           checkSignal(controller.signal);
+          if (entry.results.length >= cap(limits.max_calls_per_turn)) why = "the per-turn limit of " + limits.max_calls_per_turn + " tool calls was reached";
+          else if (transcript.tool_calls_made >= cap(limits.max_calls_total)) why = "the total limit of " + limits.max_calls_total + " tool calls was reached";
+          else if (overtime) why = "the run reached its " + LIMITS.max_wall_seconds + " s time limit";
+          if (why) break;
           progress("Running local tool: " + call.interface + "…");
           let result;
-          try { result = boundedResult(await withSignal(tools.execute(call), controller.signal), call); }
+          try { result = describeRefusal(call, boundedResult(await withSignal(tools.execute(call), controller.signal), call), schemas); }
           catch (error) { result = { tool: call.interface, arguments: call.arguments, rationale: call.rationale, ok: false, refusal: error.message || String(error), truncated: false, elapsed_ms: 0 }; }
           entry.results.push(result);
           transcript.tool_calls_made++;
           report(onResult, result, index);
           checkSignal(controller.signal);
-          if (transcript.tool_calls_made >= LIMITS.max_calls_total) {
-            transcript.stopped_because = "The total limit of " + LIMITS.max_calls_total + " tool calls was reached.";
-            throw new Error(transcript.stopped_because);
-          }
         }
-        messages.push({ role: "assistant", content: JSON.stringify(redact(turn, config.api_key)) }, { role: "user", content: "Tool results:\n" + JSON.stringify(redact(entry.results, config.api_key)) });
+        const notes = [];
+        const done = entry.results.length;
+        if (why) {
+          const requested = turn.tool_calls.length;
+          entry.clipped = (done ? "Only the first " + done + " of " + requested + " tool calls were executed" : "None of the " + requested + " tool calls was executed") + ": " + why + ".";
+          notes.push(done ? clipNote(done, requested, why) : "Note: none of your " + requested + " tool calls was run, because " + why + ".");
+        }
+        // A turn whose every call has been made before, with the same arguments,
+        // adds nothing. It still ran, and the model is told it was a repeat.
+        const keys = turn.tool_calls.slice(0, done).map(callKey);
+        const repeated = keys.length > 0 && keys.every((key) => asked.has(key));
+        for (const key of keys) asked.add(key);
+        stalled = repeated ? stalled + 1 : 0;
+        if (repeated) { entry.repeated = true; notes.push(repeatNote(done)); }
+        const said = redact(turn, config.api_key);
+        const results = redact(entry.results, config.api_key);
+        add(
+          slot("assistant", JSON.stringify(said), { tier: "turn", turn: index, record: entry, shorter: () => JSON.stringify({ left_out: LEFT_OUT, asked_for: said.tool_calls.map((call) => call.interface) }) }),
+          slot("user", "Tool results:\n" + JSON.stringify(results), { tier: "results", turn: index, record: entry, count: results.length, shorter: () => "Tool results:\n" + JSON.stringify(results.map((result) => leftOut(result))) }),
+        );
+        messages.at(-1).notes.push(...notes);
       }
-      transcript.stopped_because = "The turn limit of " + LIMITS.max_turns + " was reached.";
-      throw new Error(transcript.stopped_because);
     } catch (error) {
       if (transcript.stopped_because === "The agent did not complete.") transcript.stopped_because = error.message || String(error);
       throw failure(error);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (hard !== undefined) clearTimeout(hard);
       signal?.removeEventListener("abort", abort);
     }
   }

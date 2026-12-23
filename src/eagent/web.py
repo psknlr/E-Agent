@@ -26,7 +26,7 @@ from .harness.llm import (EXCERPT_CHARS, REASONING_EFFORTS, LLMClient, LLMError,
                          UnreadableReply, protocol_problem, tool_names)
 from .harness.providers import PROVIDERS, build_client
 from .harness.request_client import RequestModelClient, RequestModelConfig, redact_credentials
-from .harness.toolloop import LoopLimits, SYSTEM_PROMPT, ToolLoop, reference_tools
+from .harness.toolloop import LoopLimits, SYSTEM_PROMPT, ToolLoop, answered, reference_tools
 
 MAX_BODY_BYTES = 65_536
 MAX_MESSAGE_CHARS = 8_000
@@ -217,7 +217,8 @@ class AgentService:
             self._reason = str(_redact(f"Runtime initialization failed: {exc}", config.token))
 
     def _new_loop(self, client: LLMClient) -> ToolLoop:
-        # LoopLimits' own whole-run budget applies; see its max_wall_seconds.
+        # No count limits: LoopLimits' own time and request-size budgets apply, and
+        # a run that reaches one asks the model for its answer (see ToolLoop.run).
         loop = ToolLoop(_JSONProtocolClient(client), guard=NumericGuard(strict=True),
                         limits=LoopLimits())
         loop.register_all(self._reference_tools)
@@ -284,7 +285,9 @@ class AgentService:
                 # The reason the run stopped also says if it was already asked again.
                 reason = transcript["stopped_because"].removeprefix("the provider call failed: ")
                 return failure(f"The provider request failed: {reason}")
-            if transcript["stopped_because"] != "the model answered without asking for another tool":
+            # The model's own answer, or the one it was asked for when the agent
+            # stopped running tools; the transcript and its caveat say which.
+            if not answered(transcript["stopped_because"]):
                 return failure(transcript["stopped_because"])
             final_turn = transcript["turns"][-1] if transcript["turns"] else {}
             reasoning = final_turn.get("reasoning", "").strip()

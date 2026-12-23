@@ -35,7 +35,7 @@ A model given the CSV would have read `5400` and reported a Michaelis constant.
 | rule | how it is enforced |
 |---|---|
 | read-only | `ToolLoop.register` refuses any tool declaring `writes` or `reaches_network`. The shipped tools are closures over data loaded before the loop starts. |
-| bounded | turns, calls per turn, calls in total, bytes per result, wall-clock. Each is a field of `LoopLimits` and each has a test that stops the loop. |
+| bounded | by time (`max_wall_seconds`, 900 s), by request size (`max_request_bytes`, 256 KiB: the oldest tool results are left out of what is sent, and the record keeps them), by bytes per result, and by a model that only repeats itself. The counts of turns and tool calls are `None` (no limit) unless a caller sets them. A bound that stops the tools does not end the run: the model is asked to answer from what it gathered and no tool runs for that reply. Each is a field of `LoopLimits` and each has a test. See [`WEB_CHAT.md`](WEB_CHAT.md#how-many-turns-and-tool-calls-a-run-may-take). |
 | the model decides nothing | nothing in the module writes to the repository. The output is a transcript. |
 | quantities stay sourced | the same `NumericGuard` the planner uses. With `--strict-citations` a reply containing an uncited or unbacked number is not served: the model is first told what the guard found and asked to answer again (`LoopLimits.max_corrections`, 2 by default, `--max-corrections` on the command; 0 stops at the first refusal), and a model still refused after that ends the run with the findings. Every refusal and correction is in the transcript. Every tool result carries the artifact key, data digest and row, so a model *can* cite properly. |
 | the question leaves the machine | `--allow-network` is required, and the refusal says what is sent. |
@@ -152,8 +152,9 @@ parsed as before. A service that refuses `stream` says so in a 400, and
 `adapt_request` drops the field like any other extra and says what it cost.
 
 The tool loop's own whole-run budget (`LoopLimits.max_wall_seconds`) is 900 s,
-a bound on a runaway loop rather than on a model that takes its time. The
-browser port uses the same two numbers for the same reasons
+a bound on a runaway loop rather than on a model that takes its time. Past it
+the loop stops running tools and asks the model for its answer. The browser port
+uses the same two numbers for the same reasons
 ([`WEB_CHAT.md`](WEB_CHAT.md#how-long-a-request-may-take)).
 
 ### How long a model thinks
@@ -246,17 +247,26 @@ was; the browser port does the same
 - **Reasoning is never the answer**, and an empty reply is **not retried
   silently**: the contract is unchanged, and a second long request is the
   caller's decision.
-- **A native tool call is the agent's own call, when there is no answer.** The
-  system prompt lists the tools as `name`, `description` and `parameters`,
-  which is how a function definition looks, so a model trained to call
-  functions may answer with `tool_calls` (OpenAI wire format, streamed by index
-  or whole) or a `tool_use` block (Anthropic) and an empty `content`. That call
-  becomes the agent's `{"tool_calls": [...]}` turn and runs through the same
-  registry and argument checks, and the transcript says it arrived that way.
-  Text beside the call wins, an unknown tool is refused by the registry,
+- **A native tool call is the agent's own call.** The system prompt lists the
+  tools as `name`, `description` and `parameters`, which is how a function
+  definition looks, so a model trained to call functions may answer with
+  `tool_calls` (OpenAI wire format, streamed by index or whole) or a `tool_use`
+  block (Anthropic), often after a sentence saying what it is about to do. That
+  call becomes the agent's `{"tool_calls": [...]}` turn and runs through the
+  same registry and argument checks, and the transcript says it arrived that
+  way. Text in the agent's own format — its JSON, JSON in a fence, or calls
+  written out as text — is the reply, and a native call beside it is not added.
+  Any other text beside a call is not an answer (the model is waiting for the
+  result), so it is kept, word for word, as that turn's `reasoning`, meets the
+  numeric guard like any reasoning, and is recorded as
+  `provider_reply.text_beside_calls`. This applies whenever the request offered
+  tools (`llm.text_or_calls`); a request that offered none has no call to read,
+  so its text is the reply. An unknown tool is refused by the registry,
   arguments that are not a JSON object or a call with no name stop the run and
   name the tool, and an empty argument string is *no arguments* — nothing is
-  filled in.
+  filled in. `llm.protocol_problem` is the one definition of a reply in the
+  agent's JSON protocol, shared by the web wrapper that refuses a reply that is
+  not one and the clients that tell it from text beside a call.
 - **Other fixes in the same reader.** Content given as an array of typed parts
   is joined (thinking parts are reasoning); a closing whole-message event that
   repeats the deltas is not counted twice; and the stream is split at CRLF, CR

@@ -28,12 +28,12 @@ from typing import Any
 from unittest import mock
 
 from eagent.harness.llm import (EXCERPT_CHARS, AnthropicMessagesClient, CallbackClient, LLMError,
-                                NumericGuard, accumulate_stream, read_reply, reply_facts,
-                                text_tool_calls)
+                                NumericGuard, UnreadableReply, accumulate_stream, protocol_problem,
+                                read_reply, reply_facts, text_tool_calls)
 from eagent.harness.providers import OpenAIChatClient
 from eagent.harness.request_client import RequestModelClient, RequestModelConfig
 from eagent.harness.toolloop import (MAX_ECHOED_REPLY_CHARS, LoopLimits, ReadOnlyTool, ToolLoop,
-                                     format_notice)
+                                     answered, format_notice, wrap_up_notice)
 from eagent.web import _JSONProtocolClient
 
 KEY = "reply-reading-secret-0123456789"
@@ -274,6 +274,241 @@ class ANativeToolCallIsTheModelsOwnTurn(EnvPatched):
         client = minimax(stream)
         self.assertEqual(client.complete("s", []), ANSWER)
         self.assertNotIn("read_as_tool_calls", client.last_reply)
+
+
+# ==========================================================================
+#: A model that is offered tools often says what it is about to do and then
+#: calls them, in the one reply: a sentence of text and the model's own tool
+#: calls, finish_reason tool_calls. The sentence is not the agent's JSON, and it
+#: is not an answer either, because the model is waiting for the results. This
+#: is the reply that arrived as "malformed JSON in the agent protocol" for
+#: 帮我挖掘一下能够选择性实现单端代谢产物的3位羟基糖苷化的糖基转移酶 -- 3,668
+#: characters of reasoning, 94 of text, four calls through the provider's own
+#: channel, finish reason tool_calls and no end-of-stream marker -- because the
+#: text was taken for the reply and the calls were dropped.
+PREFACE = ("我来帮您挖掘能够选择性实现单端代谢产物3位羟基糖苷化的糖基转移酶。先查看参考数据库的概况、"
+           "动力学记录、结构条目和活性构建体，再逐项核对证据，最后列出有依据的候选酶及其局限和下一步实验建议。")
+FOUR = ["reference_summary", "list_kinetic_records", "list_structure_entries", "list_activity_constructs"]
+
+
+def offered(names: list[str]) -> list[dict[str, Any]]:
+    return [{"name": name, "description": "", "parameters": {}} for name in names]
+
+
+def beside_text(text: str, names: list[str] | None = None, *, arguments: str = "{}",
+                done: bool = False) -> bytes:
+    names = FOUR if names is None else names
+    events = [chunk({"reasoning_content": part}) for part in pieces("权衡" * 1834, 400)]
+    events += [chunk({"content": part}) for part in pieces(text, 24)]
+    for index, name in enumerate(names):
+        events.append(chunk({"tool_calls": [{"index": index, "id": f"call_function_x_{index + 1}",
+                                             "type": "function",
+                                             "function": {"name": name, "arguments": ""}}]}))
+        events.append(chunk({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]}))
+    events.append(chunk({}, "tool_calls"))
+    return wire(*events, done=done)
+
+
+class NativeCallsBesideText(EnvPatched):
+    def clients(self, *replies: bytes | dict[str, Any]):
+        return (("providers", minimax(*replies)), ("request_client", request_client(*replies)))
+
+    def test_calls_beside_a_sentence_are_the_turn_and_the_sentence_is_its_reasoning(self) -> None:
+        self.assertEqual(len(PREFACE), 94, "the length the failing report gave")
+        for name, client in self.clients(beside_text(PREFACE)):
+            with self.subTest(client=name):
+                turn = json.loads(client.complete("s", [], tools=offered(FOUR)))
+                self.assertEqual(turn["reasoning"], PREFACE, "the model's own sentence, word for word")
+                self.assertEqual(turn["tool_calls"],
+                                 [{"interface": tool, "arguments": {}, "rationale": ""} for tool in FOUR])
+                facts = client.last_reply
+                self.assertEqual(facts["read_as_tool_calls"], 4)
+                self.assertEqual(facts["text_beside_calls"], 94, "the run says text came with the calls")
+                self.assertEqual(facts["answer_chars"], 94)
+                self.assertEqual(facts["thinking_chars"], 3668)
+                self.assertEqual(facts["finish_reason"], "tool_calls")
+                self.assertFalse(facts["end_marker"])
+
+    def test_a_request_that_offered_no_tools_has_no_call_to_read_beside_text(self) -> None:
+        for name, client in self.clients(beside_text(PREFACE)):
+            with self.subTest(client=name):
+                self.assertEqual(client.complete("s", []), PREFACE)
+                self.assertNotIn("read_as_tool_calls", client.last_reply)
+
+    def test_text_in_the_agents_own_format_is_the_reply_whatever_comes_beside_it(self) -> None:
+        in_the_agents_format = [
+            ANSWER,
+            "```json\n" + ANSWER + "\n```",
+            json.dumps({"tool_calls": [{"interface": "reference_summary", "arguments": {}, "rationale": ""}]}),
+            'reference_summary\n{}',
+        ]
+        for text in in_the_agents_format:
+            for name, client in self.clients(beside_text(text, ["list_kinetic_records"])):
+                with self.subTest(client=name, text=text[:30]):
+                    self.assertEqual(client.complete("s", [], tools=offered(FOUR)), text)
+                    self.assertNotIn("read_as_tool_calls", client.last_reply)
+                    self.assertNotIn("text_beside_calls", client.last_reply)
+
+    def test_one_json_body_is_read_the_same_way_for_any_length_of_text(self) -> None:
+        def documented(content: str) -> dict[str, Any]:
+            return {**BASE, "object": "chat.completion", "choices": [{
+                "finish_reason": "tool_calls", "index": 0, "message": {
+                    "content": content, "reasoning_content": "The user is asking for the summary.",
+                    "role": "assistant", "name": "MiniMax AI", "audio_content": "",
+                    "tool_calls": [{"id": "call_function_a1_1", "type": "function", "index": 0,
+                                    "function": {"name": "reference_summary", "arguments": "{}"}}]}}]}
+        for text in ("先看摘要。", "Let me start with the summary.\n\nThen I will check the records.", "x" * 5000):
+            for name, client in self.clients(documented(text)):
+                with self.subTest(client=name, length=len(text)):
+                    turn = json.loads(client.complete("s", [], tools=offered(FOUR)))
+                    self.assertEqual(turn["reasoning"], text)
+                    self.assertEqual([c["interface"] for c in turn["tool_calls"]], ["reference_summary"])
+                    self.assertFalse(client.last_reply["streamed"])
+                    self.assertEqual(client.last_reply["text_beside_calls"], len(text))
+
+    def test_whitespace_around_the_sentence_beside_the_calls_is_not_part_of_it(self) -> None:
+        sentence = "先查看摘要。"
+        for name, client in self.clients(beside_text("\n\n  " + sentence + "  \n", ["reference_summary"])):
+            with self.subTest(client=name):
+                turn = json.loads(client.complete("s", [], tools=offered(FOUR)))
+                self.assertEqual(turn["reasoning"], sentence)
+                self.assertEqual(client.last_reply["text_beside_calls"], len(sentence))
+
+    def test_an_anthropic_text_block_beside_tool_use_blocks_is_read_the_same_way(self) -> None:
+        sentence = "I will start with the reference summary."
+        events = [
+            {"type": "message_start", "message": {"content": []}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": sentence}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {
+                "type": "tool_use", "id": "toolu_01", "name": "reference_summary", "input": {}}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{}"}},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            {"type": "message_stop"},
+        ]
+        with mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": KEY}):
+            clients = (("llm", AnthropicMessagesClient("claude-example", opener=sequence(wire(*events)))),
+                       ("request_client", request_client(wire(*events), provider="anthropic",
+                                                         protocol="anthropic_messages",
+                                                         api_url="https://93.184.216.34/v1/messages")))
+            for name, client in clients:
+                with self.subTest(client=name):
+                    turn = json.loads(client.complete("s", [], tools=offered(FOUR)))
+                    self.assertEqual(turn["reasoning"], sentence)
+                    self.assertEqual([c["interface"] for c in turn["tool_calls"]], ["reference_summary"])
+                    self.assertEqual(client.last_reply["read_as_tool_calls"], 1)
+                    self.assertEqual(client.last_reply["text_beside_calls"], len(sentence))
+                    # and with no tools offered, the text is the reply, as before
+                    self.assertEqual(client.complete("s", []), sentence)
+
+    def test_arguments_that_are_not_a_json_object_beside_text_stop_the_run_naming_the_tool(self) -> None:
+        for bad in ('{"enzyme_id": ', "[1, 2]", '"text"'):
+            for name, client in self.clients(beside_text("先查询这条动力学记录。", ["kinetic_record"], arguments=bad)):
+                with self.subTest(client=name, arguments=bad):
+                    with self.assertRaises(LLMError) as caught:
+                        client.complete("s", [], tools=offered(["kinetic_record"]))
+                    self.assertIn("'kinetic_record' through the provider's own channel beside text that "
+                                  "was not in the agent's format, but its arguments are not a JSON "
+                                  "object, so nothing was run", str(caught.exception))
+                    self.assertNotIn("wrote no answer", str(caught.exception))
+
+    def test_a_sentence_with_no_call_is_still_not_a_reply(self) -> None:
+        client = _JSONProtocolClient(minimax(wire(chunk({"content": PREFACE}, "stop"))))
+        with self.assertRaises(UnreadableReply) as caught:
+            client.complete("s", [], tools=offered(FOUR))
+        self.assertEqual(str(caught.exception), "The provider returned malformed JSON in the agent protocol.")
+        self.assertNotIn("read_as_tool_calls", client.last_reply)
+
+
+class TheLoopRunsCallsBesideText(EnvPatched):
+    def loop(self, client: Any, *, strict: bool = False) -> ToolLoop:
+        loop = ToolLoop(_JSONProtocolClient(client), limits=LoopLimits(), guard=NumericGuard(strict=strict))
+        for name in FOUR:
+            loop.register(ReadOnlyTool(name, "A read-only reference tool.", {}, lambda: {"records": 3}))
+        return loop
+
+    def recording(self, *replies: bytes):
+        bodies: list[dict[str, Any]] = []
+        remaining = list(replies)
+
+        def opener(request, timeout=None, **kwargs):                           # noqa: ANN001
+            bodies.append(json.loads(request.data))
+            return Body(remaining.pop(0) if len(remaining) > 1 else remaining[0])
+        return OpenAIChatClient("MiniMax-M4", provider="minimax", opener=opener), bodies
+
+    def test_the_calls_run_the_sentence_is_kept_and_nothing_is_asked_again(self) -> None:
+        client, bodies = self.recording(beside_text(PREFACE), wire(chunk({"content": ANSWER}, "stop")))
+        transcript = self.loop(client).run("帮我挖掘一下能够选择性实现单端代谢产物的3位羟基糖苷化的糖基转移酶")
+        first, second = transcript["turns"][:2]
+        self.assertEqual(first["requested"], FOUR)
+        self.assertEqual([result["ok"] for result in first["results"]], [True] * 4)
+        self.assertEqual(first["reasoning"], PREFACE)
+        self.assertEqual(first["provider_reply"]["read_as_tool_calls"], 4)
+        self.assertEqual(first["provider_reply"]["text_beside_calls"], 94)
+        self.assertNotIn("text_beside_calls", second["provider_reply"])
+        self.assertNotIn("format_corrections", transcript)
+        self.assertEqual(len(bodies), 2, "one request for the calls and one for the answer")
+        self.assertEqual(transcript["tool_calls_made"], 4)
+        self.assertEqual(transcript["answer"], "Ready to inspect the reference evidence.")
+        self.assertIn("called 4 tools through the provider's own tool-call channel", transcript["caveat"])
+        self.assertIn("the text it wrote beside the calls is kept as that turn's reasoning and was "
+                      "not taken for the answer", transcript["caveat"])
+        # What the model sees next is the agent's own format: its sentence and its calls.
+        sent_back = json.loads(bodies[1]["messages"][-2]["content"])
+        self.assertEqual(sent_back["reasoning"], PREFACE)
+        self.assertEqual([call["interface"] for call in sent_back["tool_calls"]], FOUR)
+
+    def test_the_kept_sentence_meets_the_numeric_guard_and_its_calls_wait_until_it_passes(self) -> None:
+        # Reading the calls must not be a way round the guard: the same words in
+        # the agent's own JSON would be refused, and are refused here.
+        claim = "The measured kcat is 30 s-1 for this enzyme, so I will look it up now."
+        client, bodies = self.recording(beside_text(claim, ["reference_summary"]),
+                                        wire(chunk({"content": ANSWER}, "stop")))
+        transcript = self.loop(client, strict=True).run("Summarise the reference set.")
+        first = transcript["turns"][0]
+        self.assertTrue(first["guard"]["refused"])
+        self.assertEqual(transcript["guard_corrections"], 1)
+        self.assertEqual(transcript["tool_calls_made"], 0, "the refused reply's calls were not run")
+        self.assertEqual(first["provider_reply"]["text_beside_calls"], len(claim))
+        self.assertEqual(transcript["answer"], "Ready to inspect the reference evidence.")
+        self.assertEqual(len(bodies), 2)
+
+
+class ProtocolProblemIsOneDefinition(unittest.TestCase):
+    """What the web wrapper refuses and what the clients treat as the agent's own reply are one rule."""
+
+    CASES = [
+        (ANSWER, None),
+        ("```json\n" + ANSWER + "\n```", None),
+        ('{"tool_calls": [{"interface": "reference_summary"}]}', None),
+        ('{"questions": ["Which family?"]}', None),
+        ("reference_summary\n{}", None),
+        (PREFACE, "The provider returned malformed JSON in the agent protocol."),
+        ("not_a_tool\n{}", "The provider returned malformed JSON in the agent protocol."),
+        ("{}", "The provider returned no recognized agent JSON fields."),
+        ('{"answer": "x"}', "The provider returned no recognized agent JSON fields."),
+        ('{"reasoning": "x", "extra": 1}', "The provider returned unsupported agent JSON fields."),
+        ('{"reasoning": 3}', "The provider's agent reasoning must be a string."),
+        ('{"questions": "which?"}', "The provider's agent questions must be an array of strings."),
+        ('{"tool_calls": [{"interface": "x", "arguments": []}]}', "The provider returned an invalid agent tool call."),
+        ("[1, 2]", "The provider returned no recognized agent JSON fields."),
+    ]
+
+    def test_the_shared_check_and_the_web_wrapper_agree_on_every_case(self) -> None:
+        names = ["reference_summary"]
+        for text, message in self.CASES:
+            with self.subTest(text=text[:40]):
+                problem = protocol_problem(text, names)
+                self.assertEqual(problem.message if problem else None, message)
+                wrapped = _JSONProtocolClient(CallbackClient(lambda **kwargs: text))
+                if message is None:
+                    self.assertEqual(wrapped.complete("s", [], tools=offered(names)), text)
+                else:
+                    with self.assertRaises(UnreadableReply) as caught:
+                        wrapped.complete("s", [], tools=offered(names))
+                    self.assertEqual(str(caught.exception), message)
+                    self.assertEqual(caught.exception.problem, problem.problem)
 
 
 # ==========================================================================
@@ -661,13 +896,32 @@ class TheLoopAndRepliesItCannotRead(EnvPatched):
         self.assertIn("could not read the model's reply 2 times", transcript["caveat"])
 
     def test_without_a_correction_to_give_it_stops_at_the_first(self) -> None:
-        for limits in ({"max_corrections": 0}, {"max_turns": 1}):
-            with self.subTest(limits=limits):
-                transcript, seen = self.run_with(["prose"], **limits)
-                self.assertEqual(len(seen), 1)
-                self.assertEqual(transcript["stopped_because"],
-                                 "the provider call failed: The provider returned malformed JSON in the agent protocol.")
-                self.assertNotIn("format_corrections", transcript)
+        transcript, seen = self.run_with(["prose"], max_corrections=0)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(transcript["stopped_because"],
+                         "the provider call failed: The provider returned malformed JSON in the agent protocol.")
+        self.assertNotIn("format_corrections", transcript)
+
+    def test_a_turn_limit_does_not_take_the_corrections_away(self) -> None:
+        # Asking again is a request of its own; the limit only decides that it is also the request for the answer.
+        transcript, seen = self.run_with(["prose", "more prose", "third prose"], max_turns=1)
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(transcript["format_corrections"], 2)
+        self.assertTrue(seen[1][-1]["content"].endswith("and no \"tool_calls\"."))
+        self.assertEqual(transcript["stopped_because"],
+                         "the provider call failed: The provider returned malformed JSON in the agent "
+                         "protocol. It was still unreadable after 2 corrections.")
+
+    def test_a_readable_answer_after_an_unreadable_one_at_the_limit_ends_the_run_with_it(self) -> None:
+        transcript, seen = self.run_with(["prose", {"reasoning": "Readable."}], max_turns=1)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(transcript["format_corrections"], 1)
+        self.assertEqual(transcript["answer"], "Readable.")
+        self.assertEqual(transcript["wrapped_up"], "the turn limit of 1 was reached")
+        self.assertTrue(seen[1][-1]["content"].endswith(
+            wrap_up_notice("the turn limit of 1 was reached", 0)), "the correction is the request for the answer")
+        self.assertTrue(answered(transcript["stopped_because"]))
+        self.assertIn("No tool has run yet", seen[1][-1]["content"])
 
     def test_the_format_and_the_guard_share_one_budget(self) -> None:
         uncited = {"reasoning": "The kcat is 30 s-1."}

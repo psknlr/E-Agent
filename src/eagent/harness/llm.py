@@ -546,7 +546,7 @@ def native_calls(entries: Any) -> list[dict[str, str]]:
     return found
 
 
-def tool_turn(calls: Sequence[Mapping[str, str]]) -> str:
+def tool_turn(calls: Sequence[Mapping[str, str]], reasoning: str = "") -> str:
     """A tool call the model made natively, as the agent's own tool-call turn.
 
     The agent describes its tools in the system prompt as name, description and
@@ -557,13 +557,19 @@ def tool_turn(calls: Sequence[Mapping[str, str]]) -> str:
     checks as any other. Nothing is filled in: an empty argument string is no
     arguments, and arguments that are not a JSON object stop the run, naming
     the tool.
+
+    A model that is offered tools often says what it is about to do and then
+    calls them, in the one reply. That sentence is not an answer, because the
+    model is waiting for the results; it is the turn's own ``reasoning``, word
+    for word, and the numeric guard checks it like any other reasoning.
     """
     turn: list[dict[str, Any]] = []
     for call in calls:
         if not call["name"]:
             raise LLMError("The model called a tool through the provider's own "
-                           "channel without naming it, and wrote no answer, so "
-                           "nothing was run.")
+                           "channel without naming it"
+                           + ("" if reasoning else ", and wrote no answer")
+                           + ", so nothing was run.")
         arguments: Any = {}
         if call["arguments"].strip():
             try:
@@ -572,10 +578,14 @@ def tool_turn(calls: Sequence[Mapping[str, str]]) -> str:
                 arguments = None
         if not isinstance(arguments, dict):
             raise LLMError(f"The model called {call['name']!r} through the provider's "
-                           "own channel and wrote no answer, but its arguments are "
-                           "not a JSON object, so nothing was run.")
+                           "own channel"
+                           + (" beside text that was not in the agent's format"
+                              if reasoning else " and wrote no answer")
+                           + ", but its arguments are not a JSON object, so nothing "
+                           "was run.")
         turn.append({"interface": call["name"], "arguments": arguments, "rationale": ""})
-    return json.dumps({"tool_calls": turn}, ensure_ascii=False)
+    return json.dumps({**({"reasoning": reasoning} if reasoning else {}), "tool_calls": turn},
+                      ensure_ascii=False)
 
 
 _FENCED_REPLY = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```")
@@ -614,6 +624,95 @@ def text_tool_calls(raw: str, names: Iterable[str]) -> list[dict[str, Any]] | No
             return None
         calls.append({"interface": head.group(1), "arguments": arguments, "rationale": ""})
     return calls or None
+
+
+@dataclass(frozen=True)
+class ProtocolProblem:
+    """Why a reply is not in the agent's protocol, in the two voices it is told in."""
+
+    #: What the person is told.
+    message: str
+    #: What the model is told if it is asked to answer again.
+    problem: str
+    cause: BaseException | None = None
+
+
+def protocol_problem(raw: str, names: Iterable[str]) -> ProtocolProblem | None:
+    """Why ``raw`` is not a reply in the agent's own protocol, or None if it is one.
+
+    The agent's protocol is one JSON object made only of ``reasoning``,
+    ``questions`` and ``tool_calls`` (fenced or not), or calls written out as
+    text (:func:`text_tool_calls`). The web chat refuses anything else, and the
+    provider clients ask the same question to tell that reply from text that
+    merely came beside the model's own tool calls, so there is one answer to it.
+    The browser's ``parseTurn`` and ``textCalls`` are the same rule.
+    """
+    text = raw.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        turn = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        if text_tool_calls(raw, names) is not None:
+            return None
+        return ProtocolProblem("The provider returned malformed JSON in the agent protocol.",
+                               "it is not valid JSON", exc)
+    fields = {"reasoning", "questions", "tool_calls"}
+    unsupported = ("it is not a JSON object made only of the fields reasoning, "
+                   "questions and tool_calls")
+    if not isinstance(turn, dict) or not set(turn).intersection(fields):
+        return ProtocolProblem("The provider returned no recognized agent JSON fields.", unsupported)
+    if set(turn) - fields:
+        return ProtocolProblem("The provider returned unsupported agent JSON fields.", unsupported)
+    if "reasoning" in turn and not isinstance(turn["reasoning"], str):
+        return ProtocolProblem("The provider's agent reasoning must be a string.",
+                               '"reasoning" must be a string')
+    questions = turn.get("questions", [])
+    if not isinstance(questions, list) or any(not isinstance(q, str) for q in questions):
+        return ProtocolProblem("The provider's agent questions must be an array of strings.",
+                               '"questions" must be an array of strings')
+    calls = turn.get("tool_calls", [])
+    if not isinstance(calls, list) or any(
+            not isinstance(call, dict) or not isinstance(call.get("interface"), str)
+            or not call["interface"] or not isinstance(call.get("arguments", {}), dict)
+            or not isinstance(call.get("rationale", ""), str) for call in calls):
+        return ProtocolProblem("The provider returned an invalid agent tool call.",
+                               'a tool call in it is not {"interface": <tool name>, '
+                               '"arguments": {…}, "rationale": <text>}')
+    return None
+
+
+def tool_names(tools: Sequence[Mapping[str, Any]] | None) -> list[str] | None:
+    """The names of the tools a request offers, or None when it offers none."""
+    names = [tool["name"] for tool in tools or ()
+             if isinstance(tool, Mapping) and isinstance(tool.get("name"), str)]
+    return names or None
+
+
+def text_or_calls(text: str, calls: Sequence[Mapping[str, str]], facts: dict[str, Any],
+                  names: Sequence[str] | None) -> str | None:
+    """A reply that may hold text and the model's own tool calls, as the text the protocol reads.
+
+    Text in the agent's own format is the reply, whatever else came with it: a
+    call beside it is not added to it. Any other text beside the model's own
+    calls is not an answer -- the model is waiting for the results -- so the
+    calls are the reply and the text is kept as the turn's reasoning
+    (:func:`tool_turn`); ``facts`` says so. A request that offered no tools
+    (``names`` is None) has no call to read beside text. None: the reply held
+    neither text nor a call.
+    """
+    written = text.strip()
+    if written and not (calls and names is not None
+                        and protocol_problem(written, names) is not None):
+        return text
+    if calls:
+        turn = tool_turn(calls, written)
+        facts["read_as_tool_calls"] = len(calls)
+        if written:
+            facts["text_beside_calls"] = len(written)
+        return turn
+    return None
 
 
 def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
@@ -869,7 +968,8 @@ def empty_reply_message(head: str, facts: Mapping[str, Any], *, unclosed: bool =
 
 
 def openai_message_text(message: Mapping[str, Any], facts: dict[str, Any], *, head: str,
-                        final_head: str, minimax: bool, advice: str = "") -> str:
+                        final_head: str, minimax: bool, advice: str = "",
+                        names: Sequence[str] | None = None) -> str:
     """The text of an OpenAI-format reply message, or the reason it holds none.
 
     Only final content belongs in the JSON protocol. A legacy or regional
@@ -877,9 +977,10 @@ def openai_message_text(message: Mapping[str, Any], facts: dict[str, Any], *, he
     split request, so complete ``<think>`` blocks are removed first; one that
     is never closed leaves nothing but reasoning. A reply with no text that
     called a tool through the provider's own channel is read as that call (see
-    :func:`tool_turn`) and says so in ``facts``. ``head`` opens the message when
-    the reply held no text to begin with, ``final_head`` when removing thinking
-    left none.
+    :func:`tool_turn`) and says so in ``facts``; so is one whose text is not in
+    the agent's own format, when ``names`` says which tools the request offered
+    (:func:`text_or_calls`). ``head`` opens the message when the reply held no
+    text to begin with, ``final_head`` when removing thinking left none.
     """
     text = content_parts(message.get("content"))[0]
     calls = native_calls(message.get("tool_calls"))
@@ -889,12 +990,9 @@ def openai_message_text(message: Mapping[str, Any], facts: dict[str, Any], *, he
         stripped = True
         if "<think>" in text:
             unclosed, text = True, ""
-    if text.strip():
-        return text
-    if calls:
-        turn = tool_turn(calls)
-        facts["read_as_tool_calls"] = len(calls)
-        return turn
+    read = text_or_calls(text, calls, facts, names)
+    if read is not None:
+        return read
     raise LLMError(empty_reply_message(final_head if stripped else head, facts,
                                        unclosed=unclosed, advice=advice),
                    reply=facts)
@@ -1212,14 +1310,11 @@ class AnthropicMessagesClient(LLMClient):
         self.last_reply = facts
         text = "".join(b.get("text", "") for b in blocks
                        if isinstance(b, dict) and b.get("type") == "text")
-        if not text:
-            calls = native_calls([b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"])
-            if calls:
-                turn = tool_turn(calls)
-                facts["read_as_tool_calls"] = len(calls)
-                return turn
+        calls = native_calls([b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"])
+        read = text_or_calls(text, calls, facts, tool_names(tools))
+        if read is None:
             raise LLMError(empty_reply_message("the reply holds no text block", facts), reply=facts)
-        return text
+        return read
 
 
 def parse_turn(raw: str) -> ModelTurn:

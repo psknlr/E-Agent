@@ -490,6 +490,40 @@ class WebTransportTests(unittest.TestCase):
             self.assertEqual(body["transcript"]["turns"][0]["reasoning"], "")
             self.assertFalse(service.health()["completion_verified"])
 
+    def test_a_run_stopped_by_a_limit_still_answers_when_the_model_does(self):
+        with running_server() as (server, service):
+            self.assertIsNone(service.loop.limits.max_turns)
+            self.assertIsNone(service.loop.limits.max_calls_total)
+            service.loop.limits = LoopLimits(max_turns=1)
+            ask = json.dumps({"tool_calls": [{"interface": "reference_summary", "arguments": {}}]})
+            final = json.dumps({"reasoning": "The reference summary lists the records it holds."})
+            with mock.patch.object(OpenAIChatClient, "complete", side_effect=[ask, final]):
+                status, _, body = request(server, "POST", "/api/chat",
+                                          {"message": "Summarize the data."}, authorized())
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["answer"], "The reference summary lists the records it holds.")
+            self.assertTrue(body["completion_verified"])
+            transcript = body["transcript"]
+            self.assertEqual(transcript["wrapped_up"], "the turn limit of 1 was reached")
+            self.assertEqual(transcript["tool_calls_made"], 1)
+            self.assertIn("the agent stopped running tools (the turn limit of 1 was reached)",
+                          transcript["stopped_because"])
+            self.assertIn("the run was stopped before the model chose to answer", transcript["caveat"])
+
+    def test_a_model_that_keeps_asking_for_tools_after_being_told_none_can_run_is_a_failure(self):
+        with running_server() as (server, service):
+            service.loop.limits = LoopLimits(max_calls_total=1)
+            raw = json.dumps({"tool_calls": [{"interface": "reference_summary", "arguments": {}}]})
+            with mock.patch.object(OpenAIChatClient, "complete", return_value=raw):
+                status, _, body = request(server, "POST", "/api/chat",
+                                          {"message": "Summarize the data."}, authorized())
+            self.assertEqual(status, 502)
+            self.assertIn("instead of answering", body["error"])
+            self.assertIn("the total limit of 1 tool calls was reached", body["error"])
+            self.assertEqual(body["transcript"]["tool_calls_made"], 1)
+            self.assertEqual(body["transcript"]["wrap_up_refusals"], 2)
+            self.assertFalse(body["completion_verified"])
+
     def test_invalid_and_oversized_input_is_rejected_without_completion(self):
         with running_server() as (server, _):
             with mock.patch.object(OpenAIChatClient, "complete") as completion:

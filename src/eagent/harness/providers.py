@@ -75,7 +75,7 @@ from .llm import (MAX_ADAPTED_ATTEMPTS, PROVIDER_SILENCE_SECONDS,
                   AnthropicMessagesClient, LLMClient, LLMError, adapt_request,
                   check_reasoning_effort, effort_note, excerpt_of, interrupted,
                   new_memo, openai_message_text, read_reply, reply_facts,
-                  replay_adaptations, silent)
+                  replay_adaptations, silent, tool_names)
 
 __all__ = [
     "ProviderSpec",
@@ -453,7 +453,8 @@ class OpenAIChatClient(LLMClient):
             return openai_message_text(
                 message, facts, head=f"the {self.provider} reply holds no message content",
                 final_head=f"the {self.provider} reply holds no final message content",
-                minimax=self.provider in MINIMAX_PROVIDERS, advice=self._advice())
+                minimax=self.provider in MINIMAX_PROVIDERS, advice=self._advice(),
+                names=tool_names(tools))
         except LLMError as exc:
             exc.reply = {**facts, **({"excerpt": excerpt_of(
                 raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw),

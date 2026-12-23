@@ -24,8 +24,57 @@
     structureForm: byId("structure-open"), structureId: byId("structure-id"), structureFile: byId("structure-file"),
     structureFileButton: byId("structure-file-button"), structureDownloads: byId("structure-downloads"), structureError: byId("structure-error"),
     structurePicks: byId("structure-picks"), structurePanel: byId("structures-panel"),
+    update: byId("update-notice"), updateText: byId("update-text"), updateReload: byId("update-reload"),
   };
   const state = { execution: "browser", backend: "", token: "", health: null, history: [], verified: false, busy: false, connecting: false, controller: null, generation: 0, computeHint: false };
+  // ---- a tab that is older than the site ----
+  // The page is one long-lived tab: its scripts load once and run until the tab is
+  // closed, so a tab opened before a fix was deployed keeps running the code that had
+  // the bug, and what it reports describes a build that is no longer served. Every
+  // script is loaded with a ?v= token that changes with the build. The page knows its
+  // own, puts it in every transcript it shows, and compares it with the one the site
+  // serves now.
+  const BUILD = (() => {
+    const own = document.currentScript?.src || document.querySelector?.('script[src*="app.js"]')?.src || "";
+    return /[?&]v=([A-Za-z0-9._-]{1,48})(?:&|$)/.exec(own)?.[1] || "";
+  })();
+  const buildCheck = { served: "", at: 0, pending: null };
+  const BUILD_CHECK_EVERY_MS = 5 * 60 * 1000;
+  // The token the site serves now, read from the page itself. Null when it cannot be
+  // read (offline, a copy with no tokens, a blocked request): that says nothing either
+  // way, and nothing waits on it for longer than `waitMs`.
+  function servedBuild({ force = false, waitMs = 3000 } = {}) {
+    const href = window.location?.href;
+    if (!BUILD || typeof href !== "string" || !/^https?:/.test(href)) return Promise.resolve(null);
+    if (!force && buildCheck.at && Date.now() - buildCheck.at < BUILD_CHECK_EVERY_MS) return Promise.resolve(buildCheck.served || null);
+    if (buildCheck.pending) return buildCheck.pending;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), waitMs);
+    buildCheck.pending = (async () => {
+      try {
+        // The same origin and the same page, without its query or fragment.
+        const page = new URL(href);
+        page.search = "";
+        page.hash = "";
+        const response = await fetch(page.href, { cache: "no-store", credentials: "omit", signal: controller.signal });
+        if (!response.ok) return null;
+        buildCheck.served = /\bapp\.js\?v=([A-Za-z0-9._-]{1,48})/.exec(await response.text())?.[1] || "";
+        buildCheck.at = Date.now();
+        return buildCheck.served || null;
+      } catch (_) { return null; } finally { clearTimeout(timer); buildCheck.pending = null; }
+    })();
+    return buildCheck.pending;
+  }
+  // The build the site serves when it is not this tab's, with the banner raised.
+  async function newerBuild(options) {
+    const served = await servedBuild(options);
+    if (!served || served === BUILD) return "";
+    ui.updateText.textContent = "This tab is running build " + BUILD + " of the page, and the site now serves build " + served + ". Reload to use the current one: a problem you hit here may already be fixed in it.";
+    ui.update.hidden = false;
+    return served;
+  }
+  // Which build produced a transcript, put near the top so a pasted one says it.
+  const withBuild = (transcript) => (BUILD && !Object.hasOwn(transcript, "page_build") ? { question: transcript.question, provider: transcript.provider, page_build: BUILD, ...transcript } : transcript);
   const storageKey = "eagent.backend_url";
   const templatesKey = "eagent.model_templates.v1";
   // Only the production HTTPS origin can use the account bridge. Portable
@@ -53,11 +102,14 @@
   // Counts cleared conversations: a browser run started before a reset does not
   // answer into the conversation that follows it.
   let conversation = 0;
-  // Backend mode waits on the server’s own bounded tool loop, which allows a
-  // whole run of 900 s (harness LoopLimits.max_wall_seconds). This only has to
-  // outlast it, so a long run ends with the backend’s own explanation rather
-  // than with this blunt abort. It was 245 s, which cut the loop short.
-  const BACKEND_CHAT_TIMEOUT_MS = 960000;
+  // Backend mode waits on the server’s own tool loop. It runs tools for up to
+  // 900 s (harness LoopLimits.max_wall_seconds), then asks the model for its
+  // answer from what it gathered, which can take a request more. This only has to
+  // outlast all of that, so a long run ends with the backend’s own explanation
+  // rather than with this blunt abort. It was 245 s, which cut the loop short,
+  // and then 960 s, which would have cut that last request short.
+  const BACKEND_CHAT_TIMEOUT_MS = 1500000;
+  const BROWSER_CHAT_TIMEOUT_MS = 1500000;
   const verdictKind = { reachable: "ok", wrong_path: "warn", provider_error: "warn", blocked: "bad", unreachable: "bad", timeout: "bad" };
   const localHost = (hostname) => ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
   const make = (tag, className, text) => {
@@ -741,6 +793,22 @@
     return "What the reply carried: " + facts.join(" · ") + ".";
   }
 
+  // The start of what the model wrote when the agent could not read it: the one thing
+  // a report needs in order to say what the model did. The transcript keeps it on the
+  // failed turn; this puts it where a pasted notice carries it.
+  // A model that is asked again and writes the same thing is quoted once: the later
+  // turns say they began the same way, as the guard's findings do.
+  function replyHead(reply, turn, quoted) {
+    if (typeof reply?.answer_head !== "string") return "";
+    const flat = reply.answer_head.replace(/\s+/g, " ").trim();
+    if (!flat) return "";
+    if (quoted.flat === flat) return "\nThe reply began the same way as on turn " + quoted.turn + ".";
+    quoted.flat = flat;
+    quoted.turn = turn;
+    const more = flat.length > 240 || (Number.isFinite(reply.answer_chars) && reply.answer_chars > reply.answer_head.length);
+    return "\nThe reply began: “" + flat.slice(0, 240) + (more ? "…" : "") + "”";
+  }
+
   function addDetail(container, title, value, open = false) {
     if (value === undefined || value === null || value === "") return;
     const details = make("details");
@@ -764,12 +832,18 @@
     // findings: the list is shown once and the later turns say they repeat it, so a
     // long list of broken citations is not three long lists. The transcript keeps each.
     let previous = null;
+    const quoted = { flat: "", turn: -1 };
     for (const turn of turns) {
-      if (turn.provider_error) notices.push("Provider error on turn " + turn.turn + ": " + (typeof turn.provider_error === "string" ? turn.provider_error : safeJson(turn.provider_error)) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) : ""));
+      if (turn.provider_error) notices.push("Provider error on turn " + turn.turn + ": " + (typeof turn.provider_error === "string" ? turn.provider_error : safeJson(turn.provider_error)) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) + replyHead(turn.provider_reply, turn.turn, quoted) : ""));
       // A reply that was not in the agent's format and was asked for again is shown,
       // so the answer after it is not read as a first try.
-      if (turn.protocol_error) notices.push("Unreadable reply on turn " + turn.turn + ": " + String(turn.protocol_error) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) : "")
+      if (turn.protocol_error) notices.push("Unreadable reply on turn " + turn.turn + ": " + String(turn.protocol_error) + (turn.provider_reply ? "\n" + replyFacts(turn.provider_reply) + replyHead(turn.provider_reply, turn.turn, quoted) : "")
         + (turn.correction ? "\nThe agent discarded that reply and asked the model to answer again in the agent’s format (correction " + turn.correction.attempt + (transcript.limits?.max_corrections ? " of " + transcript.limits.max_corrections : "") + ")." : ""));
+      // Calls the agent did not run, and why. The model was told the same.
+      if (typeof turn.clipped === "string" && turn.clipped) notices.push("Turn " + turn.turn + ": " + turn.clipped);
+      if (turn.repeated) notices.push("Turn " + turn.turn + " asked only for calls the model had already made, with the same arguments. They were run again and the model was told they were repeats.");
+      if (Array.isArray(turn.not_run) && turn.not_run.length) notices.push("On turn " + turn.turn + " the model asked for tools (" + turn.not_run.join(", ") + ") after the agent told it that no more tool calls could run. None was run"
+        + (turn.correction ? "; the agent discarded that reply and asked again (correction " + turn.correction.attempt + (transcript.limits?.max_corrections ? " of " + transcript.limits.max_corrections : "") + ")." : "; what it wrote beside them is its answer."));
       const guard = turn.guard;
       if (guard && (guard.clean === false || guard.refused)) {
         const findings = JSON.stringify([guard.uncited_quantities || [], guard.broken_citations || []]);
@@ -828,16 +902,20 @@
         if (result.refusal) item.append(make("p", "field-error", typeof result.refusal === "string" ? result.refusal : safeJson(result.refusal)));
         if (result.truncated) item.append(make("p", "field-error", "The tool result was truncated. The visible output is incomplete."));
         addDetail(item, "Arguments", result.arguments);
+        // A call refused for its arguments is recorded with none; what the model
+        // sent is kept apart, so the refusal above can be read against it.
+        addDetail(item, "Arguments the model sent (refused, so not run with these)", result.arguments_sent);
         addDetail(item, "Returned evidence", result.value, expanded);
         body.append(item);
       }
     }
     const footer = make("div", "trace-footer");
-    addDetail(footer, "Full transcript", transcript);
+    const shown = withBuild(transcript);
+    addDetail(footer, "Full transcript", shown);
     const download = make("button", "", "Download transcript ↓");
     download.type = "button";
     download.addEventListener("click", () => {
-      const blobUrl = URL.createObjectURL(new Blob([safeJson(transcript)], { type: "application/json" }));
+      const blobUrl = URL.createObjectURL(new Blob([safeJson(shown)], { type: "application/json" }));
       const link = make("a");
       link.href = blobUrl;
       link.download = "eagent-transcript-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
@@ -878,11 +956,12 @@
     state.controller = controller;
     let timedOut = false;
     // A last resort, deliberately longer than the runtime's own wall clock
-    // (LIMITS.max_wall_seconds) so that a run which overruns is ended by the
-    // runtime, with a transcript and a sentence saying what happened, rather
-    // than by this blunt abort. Before streaming this was 245 s and cut off
-    // reasoning models that were still working.
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 960000);
+    // (LIMITS.max_wall_seconds, then the WRAP_UP_GRACE_MS it allows for an answer
+    // after it) so that a run which overruns is ended by the runtime, with a
+    // transcript and a sentence saying what happened, rather than by this blunt
+    // abort. Before streaming this was 245 s and cut off reasoning models that
+    // were still working.
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, BROWSER_CHAT_TIMEOUT_MS);
     try {
       return await window.EAgentBrowserRuntime.chat({
         message, history, model_config: configuration, signal: controller.signal, ...computeArgument(), ...structureArgument(), ...frameworkArgument(), ...(onResult ? { onResult } : {}),
@@ -953,6 +1032,14 @@
       // A bare network error cannot say whether the host is down or CORS blocked the reply; the test can.
       if (state.execution === "browser" && /could not reach|CORS/i.test(error.message)) article.append(make("div", "run-notice neutral", "Not sure which? Press Test connection in Model settings. It tells an unreachable host from a CORS block or a wrong URL."));
       if (error.data?.transcript) addTrace(article, error.data.transcript, error.data);
+      // A failure report from a tab older than the site describes a build that is no
+      // longer served, so the person is told that first, under the message it is about.
+      newerBuild({ force: true }).then((served) => {
+        if (!served) return;
+        const note = make("div", "run-notice", "This tab is running build " + BUILD + " of the page, and the site now serves build " + served + ". What failed above may already be fixed in it: reload the page and send the question again.");
+        const body = article.querySelector?.(".message-body");
+        if (body?.after) body.after(note); else article.append(note);
+      });
       if (state.execution === "browser" && state.health?.runtime_ready === true && typeof window.EAgentBrowserRuntime?.local === "function") {
         const action = make("button", "notice-action", "Run this question in the browser instead");
         action.type = "button";
@@ -966,8 +1053,14 @@
       // Likewise a reply that arrived and was not in the agent's format: the head of
       // it is kept on the failed turn, and only there.
       const notReadable = error.data?.transcript?.turns?.some?.((turn) => turn?.provider_error && typeof turn?.provider_reply?.answer_head === "string") === true;
+      // And a model that kept asking for tools after the agent told it none could run:
+      // it answered, with something the agent could not use, so the connection and the
+      // settings are not the trouble either.
+      const askedForTools = /^The model asked for tool calls instead of answering/.test(error.data?.transcript?.stopped_because || "");
       if (notReadable) {
         status("Reply not readable", error.message + " The model answered, so the connection and settings work. The question can be sent again.", "error");
+      } else if (askedForTools) {
+        status("Reply not accepted", error.message + " The model answered, so the connection and settings work. The agent had stopped running tools and asked for an answer from what was gathered; the notices above list the replies that asked for tools again, and the question can be sent again.", "error");
       } else if (refusedByGuard) {
         status("Reply not accepted", error.message + " The model answered, so the connection and settings work. The message above lists the numbers or citations that could not be checked, and the question can be sent again.", "error");
       } else if (state.execution === "browser") {
@@ -1280,5 +1373,10 @@
     compute.renderAll();
     if (compute.autoStart() && engine.state.status === "idle" && state.execution === "browser") compute.start();
   }
+  ui.updateReload.addEventListener("click", () => window.location.reload());
+  // A tab that comes back to the front is the one most likely to be old.
+  document.addEventListener?.("visibilitychange", () => { if (document.visibilityState === "visible") newerBuild(); });
+  // And once soon after loading: a tab restored from the browser's cache can be old from the start.
+  setTimeout(() => { newerBuild(); }, 4000);
   initialize();
 })();

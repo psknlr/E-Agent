@@ -23,7 +23,7 @@ from .llm import (MAX_ADAPTED_ATTEMPTS, OPENING_OUTPUT_LIMIT,
                   check_reasoning_effort, effort_note, empty_reply_message,
                   excerpt_of, interrupted, native_calls, openai_message_text,
                   read_reply, reply_facts, replay_adaptations, new_memo, silent,
-                  tool_turn)
+                  text_or_calls, tool_names)
 
 PROVIDER_PROTOCOLS = {
     "minimax": "openai_chat", "minimax_cn": "openai_chat", "openai": "openai_chat",
@@ -376,15 +376,12 @@ class RequestModelClient(LLMClient):
                     raise LLMError("The provider returned no text content blocks.")
                 text = "".join(part["text"] for part in content if isinstance(part, dict)
                                and part.get("type") == "text" and isinstance(part.get("text"), str))
-                if not text.strip():
-                    calls = native_calls([part for part in content
-                                          if isinstance(part, dict) and part.get("type") == "tool_use"])
-                    if not calls:
-                        raise LLMError(empty_reply_message(head, facts))
-                    turn = tool_turn(calls)
-                    facts["read_as_tool_calls"] = len(calls)
-                    return turn
-                return text
+                calls = native_calls([part for part in content
+                                      if isinstance(part, dict) and part.get("type") == "tool_use"])
+                read = text_or_calls(text, calls, facts, tool_names(tools))
+                if read is None:
+                    raise LLMError(empty_reply_message(head, facts))
+                return read
             choices = payload.get("choices")
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise LLMError("The provider reply has no choices.")
@@ -394,7 +391,7 @@ class RequestModelClient(LLMClient):
             return openai_message_text(
                 message if isinstance(message, dict) else {}, facts, head=head,
                 final_head=head, minimax=config.provider in MINIMAX_PROVIDERS,
-                advice=self._advice())
+                advice=self._advice(), names=tool_names(tools))
         except LLMError as exc:
             text_seen = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
             exc.reply = {**facts, **({"excerpt": excerpt_of(text_seen, self._redact)} if raw else {})}

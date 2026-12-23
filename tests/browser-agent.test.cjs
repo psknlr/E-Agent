@@ -463,18 +463,25 @@ test("a model that writes the refused reply again is stopped after two correctio
   assert.equal(requests, 3, "the first reply and two corrections, no more");
 });
 
-test("a refusal on the last turn of the run is final, and says that no turn was left", async () => {
-  let count = 0;
-  const { runtime } = harness(() => (++count < 6
-    ? reply({ reasoning: "Reading again.", tool_calls: [{ interface: "reference_summary", arguments: {} }] })
-    : reply({ reasoning: "Its kcat is 30 s-1." })));
-  await assert.rejects(runtime.chat({ message: "What is its kcat?", model_config: config() }), (error) => {
-    assert.match(error.message, /1 uncited, 0 broken citation\(s\); no turn was left to ask for a correction$/);
-    assert.equal(error.data.transcript.guard_corrections, undefined);
-    assert.equal(error.data.transcript.turns.length, 6);
-    return true;
+test("a refusal on the last turn a limit allows is still handed back, and the request for the answer comes with it", async () => {
+  const sent = [];
+  const { runtime } = harness((url, options) => {
+    sent.push(JSON.parse(options.body).messages);
+    return sent.length < 6
+      ? reply({ reasoning: "Reading again.", tool_calls: [{ interface: "calculate", arguments: { expression: "1+" + sent.length } }] })
+      : sent.length === 6 ? reply({ reasoning: "Its kcat is 30 s-1." }) : reply({ reasoning: "The tool results above do not give a kcat." });
   });
-  assert.equal(count, 6);
+  const result = await runtime.chat({ message: "What is its kcat?", model_config: config(), limits: { max_turns: 6 } });
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "The tool results above do not give a kcat.");
+  assert.equal(result.transcript.guard_corrections, 1);
+  assert.equal(result.transcript.wrapped_up, "the turn limit of 6 was reached");
+  assert.equal(sent.length, 7, "five turns of tools, the refused reply, and the corrected answer");
+  const last = sent[6].at(-1).content;
+  assert.match(last, FEEDBACK, "the guard's findings reach the model");
+  assert.match(last, /cannot run any more tool calls in this run: the turn limit of 6 was reached/, "and so does the request for the answer, in the same message");
+  assert.match(result.transcript.caveat, /refused the model’s reply once/);
+  assert.match(result.transcript.caveat, /stopped before the model chose to answer \(the turn limit of 6 was reached\)/);
 });
 
 test("what the model is told about a refusal never carries the API key, and a broken citation is quoted as the guard found it", async () => {
@@ -596,37 +603,67 @@ test("malformed agent output, empty answers and truncated provider responses nev
   }
 });
 
-test("per-turn clipping and total call limits stop the real loop without an intermediate answer", async () => {
-  let requests = 0;
-  const { runtime } = harness(() => { requests++; return reply({ reasoning: "Still reading evidence.", tool_calls: Array.from({ length: 8 }, () => ({ interface: "reference_summary", arguments: {} })) }); });
-  await assert.rejects(runtime.chat({ message: "Inspect evidence.", model_config: config() }), (error) => {
-    assert.match(error.message, /total limit of 20/);
-    assert.equal(requests, 5);
-    assert.equal(error.data.transcript.tool_calls_made, 20);
-    assert.equal(error.data.transcript.turns.length, 5);
-    assert.ok(error.data.transcript.turns.every((turn) => turn.results.length === 4 && turn.clipped));
-    assert.equal(error.data.transcript.answer, "");
-    return true;
+test("explicit per-turn and total call limits stop the tools, and the model is asked to answer from what it gathered", async () => {
+  const bodies = [];
+  let serial = 0;
+  const { runtime } = harness((url, options) => {
+    const body = JSON.parse(options.body);
+    bodies.push(body);
+    if (/cannot run any more tool calls/.test(body.messages.at(-1).content)) return reply({ reasoning: "Twenty sums were run; none of them gives a kcat." });
+    return reply({ reasoning: "Still reading evidence.", tool_calls: Array.from({ length: 8 }, () => ({ interface: "calculate", arguments: { expression: "1+" + serial++ } })) });
   });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20 } });
+  const transcript = result.transcript;
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "Twenty sums were run; none of them gives a kcat.");
+  assert.equal(transcript.tool_calls_made, 20);
+  assert.equal(bodies.length, 6, "five turns of tools, then the request for the answer");
+  assert.deepEqual(plain(transcript.turns.map((turn) => turn.results?.length)), [4, 4, 4, 4, 4, null]);
+  assert.ok(transcript.turns.slice(0, 5).every((turn) => turn.clipped === "Only the first 4 of 8 tool calls were executed: the per-turn limit of 4 tool calls was reached."));
+  assert.equal(transcript.wrapped_up, "the total limit of 20 tool calls was reached");
+  assert.equal(transcript.stopped_because, "the agent stopped running tools (the total limit of 20 tool calls was reached) and the model answered from the evidence gathered up to then");
+  assert.deepEqual(plain(transcript.limits), { max_turns: 6, max_calls_per_turn: 4, max_calls_total: 20, max_result_bytes: 8000, max_wall_seconds: 900, max_corrections: 2 });
+  assert.match(bodies[1].messages.at(-1).content, /only the first 4 of your 8 tool calls were run, because the per-turn limit of 4 tool calls was reached\. The others were not run/, "the model is told which of its calls did not run");
+  assert.match(bodies[5].messages.at(-1).content, /cannot run any more tool calls in this run: the total limit of 20 tool calls was reached\. Do not request tools\. Answer now, from the tool results above/);
+  assert.match(transcript.caveat, /The run was stopped before the model chose to answer \(the total limit of 20 tool calls was reached\), so the answer was written from the 20 tool results gathered up to then, and no further tool call was run for it\./);
 });
 
-test("turn limit stops continued tool use and oversized values are bounded before the next API request", async () => {
+test("a total limit reached in the middle of a turn runs no further call of that turn", async () => {
+  const bodies = [];
+  let serial = 0;
+  const { runtime } = harness((url, options) => {
+    const body = JSON.parse(options.body);
+    bodies.push(body);
+    if (/cannot run any more tool calls/.test(body.messages.at(-1).content)) return reply({ reasoning: "Five sums were run." });
+    return reply({ tool_calls: Array.from({ length: 4 }, () => ({ interface: "calculate", arguments: { expression: "1+" + serial++ } })) });
+  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_calls_total: 5 } });
+  const turns = result.transcript.turns;
+  assert.deepEqual(plain(turns.map((turn) => turn.results?.length)), [4, 1, null]);
+  assert.equal(turns[0].clipped, undefined);
+  assert.equal(turns[1].clipped, "Only the first 1 of 4 tool calls were executed: the total limit of 5 tool calls was reached.");
+  assert.equal(result.transcript.tool_calls_made, 5);
+  const told = bodies[2].messages.at(-1).content;
+  assert.match(told, /only the first 1 of your 4 tool calls was run, because the total limit of 5 tool calls was reached/);
+  assert.match(told, /cannot run any more tool calls in this run: the total limit of 5 tool calls was reached/);
+});
+
+test("an explicit turn limit stops the tools after that many turns, and oversized values are bounded before each request", async () => {
   let requests = 0;
   const { runtime } = harness((url, options) => {
     requests++;
+    const last = JSON.parse(options.body).messages.at(-1).content;
     if (requests > 1) {
-      const result = JSON.parse(JSON.parse(options.body).messages.at(-1).content.slice("Tool results:\n".length))[0];
+      const result = JSON.parse(last.slice("Tool results:\n".length).split("\n\n")[0])[0];
       assert.equal(result.truncated, true);
       assert.ok(new TextEncoder().encode(JSON.stringify(result.value)).length <= 8000);
     }
-    return reply({ tool_calls: [{ interface: "reference_summary", arguments: {} }] });
+    return /cannot run any more tool calls/.test(last) ? reply({ reasoning: "Six results came back, each cut short." }) : reply({ tool_calls: [{ interface: "calculate", arguments: { expression: "1+" + requests } }] });
   }, { changeTools: (tools) => ({ ...tools, execute: async (call) => ({ tool: call.interface, arguments: call.arguments, rationale: "", ok: true, value: "文".repeat(10000), truncated: false, elapsed_ms: 0 }) }) });
-  await assert.rejects(runtime.chat({ message: "Inspect evidence.", model_config: config() }), (error) => {
-    assert.match(error.message, /turn limit of 6/);
-    assert.equal(requests, 6);
-    assert.equal(error.data.transcript.tool_calls_made, 6);
-    return true;
-  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 6 } });
+  assert.equal(requests, 7, "six turns, then the request for the answer");
+  assert.equal(result.transcript.tool_calls_made, 6);
+  assert.equal(result.transcript.wrapped_up, "the turn limit of 6 was reached");
 });
 
 test("cancellation aborts the direct fetch and keeps preceding real tool results", async () => {
@@ -662,17 +699,20 @@ test("cancellation stops waiting for local asynchronous work before another mode
 
 test("a silent provider and the total wall clock both abort, without retries", async (parent) => {
   for (const total of [false, true]) {
-    await parent.test(total ? "total wall clock" : "provider silence", async () => {
+    await parent.test(total ? "total wall clock, and the time allowed for an answer after it" : "provider silence", async () => {
       let requests = 0;
+      // The run's time, then the time allowed for an answer after it, then the
+      // provider's silence: in that order when the whole run is what is tested.
       const { runtime, scheduled } = harness((url, options) => {
         requests++;
         return new Promise((resolve, reject) => options.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
-      }, { timers: (delay) => delay === 900000 ? total ? 10 : 200 : total ? 100 : 10 });
+      }, { timers: (delay) => (delay === 900000 ? (total ? 10 : 400) : delay === 300000 ? (total ? 40 : 400) : total ? 200 : 10) });
       await assert.rejects(runtime.chat({ message: "Inspect evidence.", model_config: config() }),
-        total ? /900 s wall-clock/ : /stopped sending data for 120 s/);
+        total ? /900 s wall-clock limit was reached, and the 300 s allowed after it for an answer ran out/ : /stopped sending data for 120 s/);
       assert.equal(requests, 1);
       assert.ok(scheduled.includes(120000), "the silence ceiling is armed");
       assert.ok(scheduled.includes(900000), "and so is the whole-run ceiling");
+      assert.equal(scheduled.includes(300000), total, "the time for an answer is armed only once the run's own time has passed");
     });
   }
 });
@@ -860,19 +900,67 @@ test("CORS, redirects and oversized API responses produce actionable failures, n
   }
 });
 
-test("provider context cap prevents oversized accumulated requests before fetch", async () => {
-  let requests = 0;
-  const { runtime } = harness(() => {
-    requests++;
-    return reply({ tool_calls: Array.from({ length: 4 }, () => ({ interface: "calculate", arguments: { expression: "x".repeat(7900) } })) });
+test("a long run stays inside the provider's request size limit by leaving older results out of what is sent, and the record keeps them all", async () => {
+  const bodies = [];
+  const { runtime } = harness((url, options) => {
+    bodies.push({ size: new TextEncoder().encode(options.body).length, messages: JSON.parse(options.body).messages });
+    return bodies.length <= 12
+      ? reply({ reasoning: "Reading more.", tool_calls: Array.from({ length: 4 }, (_, at) => ({ interface: "calculate", arguments: { expression: "1+" + bodies.length + at } })) })
+      : reply({ reasoning: "Nothing in the results gives a kcat." });
   }, { changeTools: (tools) => ({ ...tools, execute: async (call) => ({ tool: call.interface, arguments: call.arguments, rationale: "", ok: true, value: "x".repeat(7900), truncated: false, elapsed_ms: 0 }) }) });
-  await assert.rejects(runtime.chat({ message: "x".repeat(8000), history: [{ role: "user", content: "x".repeat(8000) }], model_config: config() }), (error) => {
-    assert.match(error.message, /provider request size limit/);
-    assert.equal(error.data.completion_verified, false);
-    assert.equal(error.data.transcript.tool_calls_made, 12);
-    assert.equal(requests, 3);
-    return true;
-  });
+  const result = await runtime.chat({ message: "x".repeat(8000), history: [{ role: "user", content: "x".repeat(8000) }], model_config: config() });
+  assert.equal(result.completion_verified, true);
+  assert.equal(bodies.length, 13);
+  assert.ok(Math.max(...bodies.map((body) => body.size)) <= 262144, "no request went over the limit");
+  assert.ok(bodies.slice(0, 4).every((body) => !body.messages.some((message) => message.content.includes("left out of the conversation"))), "nothing is left out while it all fits");
+  const last = bodies[12].messages.filter((message) => message.content.startsWith("Tool results:\n"));
+  assert.equal(last.length, 12);
+  const stubbed = last.filter((message) => message.content.includes("left out of the conversation"));
+  assert.ok(stubbed.length > 0 && stubbed.length < 12, "some results were left out, not all");
+  assert.ok(last.slice(0, stubbed.length).every((message) => message.content.includes("left out of the conversation")), "the oldest go first");
+  assert.ok(last.at(-1).content.includes("x".repeat(7900)), "the newest results are sent in full");
+  const stub = JSON.parse(last[0].content.slice("Tool results:\n".length))[0];
+  assert.deepEqual(plain(Object.keys(stub).sort()), ["arguments", "elapsed_ms", "ok", "rationale", "tool", "truncated", "value"]);
+  assert.equal(stub.tool, "calculate");
+  assert.equal(stub.value.bytes, 7902);
+  assert.match(stub.value.left_out, /Call the tool again, with narrower arguments/);
+  const transcript = result.transcript;
+  assert.ok(transcript.context_compacted.results >= stubbed.length * 4);
+  assert.equal(transcript.context_compacted.request_limit_bytes, 262144);
+  assert.deepEqual(plain(transcript.turns[0].left_out), ["results"]);
+  assert.ok(transcript.turns.slice(0, 12).every((turn) => turn.results.every((one) => one.value === "x".repeat(7900))), "the record keeps every value in full");
+  assert.match(transcript.caveat, /To keep each request inside the provider’s size limit \(256 KiB\), the values of \d+ older tool results were left out of what the model was sent on later turns, and it was told so\. The trace keeps every value in full\./);
+});
+
+test("when leaving results out is not enough, the model's own older turns go next and the newest turn last, and the record keeps its words", async () => {
+  const bodies = [];
+  const thinking = "thinking ".repeat(1400);
+  const { runtime } = harness((url, options) => {
+    bodies.push({ size: new TextEncoder().encode(options.body).length, messages: JSON.parse(options.body).messages });
+    return bodies.length <= 24
+      ? reply({ reasoning: thinking + bodies.length, tool_calls: [{ interface: "calculate", arguments: { expression: "1+" + bodies.length } }] })
+      : reply({ reasoning: "Nothing in the results gives a kcat." });
+  }, { changeTools: (tools) => ({ ...tools, execute: async (call) => ({ tool: call.interface, arguments: call.arguments, rationale: "", ok: true, value: "x".repeat(7900), truncated: false, elapsed_ms: 0 }) }) });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "Nothing in the results gives a kcat.");
+  assert.ok(Math.max(...bodies.map((body) => body.size)) <= 262144, "no request went over the limit");
+  const turns = bodies.at(-1).messages.filter((message) => message.role === "assistant");
+  assert.equal(turns.length, 24);
+  const stubs = turns.filter((message) => message.content.includes("left out of the conversation"));
+  assert.ok(stubs.length > 0 && stubs.length < 24, "some turns were left out, not all");
+  assert.ok(turns.slice(0, stubs.length).every((message) => message.content.includes("left out of the conversation")), "the oldest go first");
+  const stub = JSON.parse(turns[0].content);
+  assert.deepEqual(plain(Object.keys(stub).sort()), ["asked_for", "left_out"]);
+  assert.deepEqual(plain(stub.asked_for), ["calculate"], "what it asked for is kept");
+  assert.match(stub.left_out, /Call the tool again, with narrower arguments/);
+  assert.ok(turns.at(-1).content.includes(thinking), "the newest turn is sent in full");
+  const transcript = result.transcript;
+  assert.equal(transcript.context_compacted.turns, stubs.length);
+  assert.deepEqual(plain(transcript.turns[0].left_out), ["results", "turn"], "results go before turns");
+  assert.ok(transcript.turns[0].reasoning.startsWith(thinking), "the record keeps the model's words in full");
+  assert.ok(!transcript.turns.at(-2).left_out, "a turn that was sent in full is not marked");
+  assert.match(transcript.caveat, /older turns of the model’s own were left out of what the model was sent on later turns, and it was told so/);
 });
 
 test("parallel browser chats keep model credentials and calculation state isolated", async () => {
@@ -1422,6 +1510,165 @@ test("text beside a native call is the reply, and the call is not added to it", 
   assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, undefined);
 });
 
+// ---- native calls beside text ---------------------------------------------------
+// A model that is offered tools often says what it is about to do and then
+// calls them, in the one reply: a sentence of text and the model's own tool
+// calls, finish_reason tool_calls. The sentence is not the agent's JSON, and it
+// is not an answer either, because the model is waiting for the results. This
+// is the reply that arrived as "malformed JSON in the agent protocol" for
+// 帮我挖掘一下能够选择性实现单端代谢产物的3位羟基糖苷化的糖基转移酶 -- 3,668
+// characters of reasoning, 94 of text, four calls through the provider's own
+// channel, finish reason tool_calls and no end-of-stream marker -- because the
+// text was taken for the reply and the calls were dropped.
+const PREFACE = "我来帮您挖掘能够选择性实现单端代谢产物3位羟基糖苷化的糖基转移酶。先查看参考数据库的概况、动力学记录、结构条目和活性构建体，再逐项核对证据，最后列出有依据的候选酶及其局限和下一步实验建议。";
+const FOUR = ["reference_summary", "list_kinetic_records", "list_structure_entries", "list_activity_constructs"];
+const besideText = (text, { names = FOUR, done = false, arguments: args = "{}" } = {}) => m4wire([
+  ...slices("权衡".repeat(1834), 400).map((part) => m4({ reasoning_content: part })),
+  ...slices(text, 24).map((part) => m4({ content: part })),
+  ...names.flatMap((name, index) => [
+    m4({ tool_calls: [{ index, id: "call_function_x_" + (index + 1), type: "function", function: { name, arguments: "" } }] }),
+    m4({ tool_calls: [{ index, function: { arguments: args } }] }),
+  ]),
+  m4({}, "tool_calls"),
+], { done });
+
+test("native calls beside a sentence of text are the model's tool calls, and the sentence is that turn's reasoning", async () => {
+  assert.equal(PREFACE.length, 94, "the length the failing report gave");
+  let turn = 0;
+  const { runtime, calls } = harness(() => (turn++ === 0 ? besideText(PREFACE) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(sent(calls).length, 2, "one request for the calls and one for the answer: nothing was asked again");
+  assert.equal(result.transcript.format_corrections, undefined);
+  assert.equal(result.transcript.tool_calls_made, 4);
+  const [first, second] = result.transcript.turns;
+  assert.deepEqual(plain(first.requested), FOUR);
+  assert.deepEqual(plain(first.results.map((entry) => entry.ok)), [true, true, true, true], JSON.stringify(first.results.map((entry) => entry.refusal)));
+  assert.equal(first.reasoning, PREFACE, "the model's own sentence, word for word");
+  assert.equal(first.provider_reply.read_as_tool_calls, 4);
+  assert.equal(first.provider_reply.text_beside_calls, 94, "the run says text came with the calls, and how much");
+  assert.equal(first.provider_reply.answer_chars, 94);
+  assert.equal(first.provider_reply.thinking_chars, 3668);
+  assert.equal(first.provider_reply.finish_reason, "tool_calls");
+  assert.equal(first.provider_reply.end_marker, false);
+  assert.equal(second.provider_reply.read_as_tool_calls, undefined);
+  assert.match(result.transcript.caveat, /called 4 tools through the provider’s own tool-call channel/);
+  assert.match(result.transcript.caveat, /text it wrote beside the calls is kept as that turn’s reasoning and was not taken for the answer/);
+  // What the model sees next is the agent's own format: its sentence and its calls.
+  const next = JSON.parse(sent(calls)[1].messages.at(-2).content);
+  assert.equal(next.reasoning, PREFACE);
+  assert.deepEqual(plain(next.tool_calls.map((call) => call.interface)), FOUR);
+  assert.match(sent(calls)[1].messages.at(-1).content, /^Tool results:/);
+});
+
+test("the calls are the reply whichever way the provider sent them: one JSON body, and the text of any length", async () => {
+  const documented = (content) => ({ ...M4, object: "chat.completion", choices: [{ finish_reason: "tool_calls", index: 0, message: {
+    content, reasoning_content: "The user is asking for the summary.", role: "assistant", name: "MiniMax AI", audio_content: "",
+    tool_calls: [{ id: "call_function_a1_1", type: "function", function: { name: "reference_summary", arguments: "{}" }, index: 0 }] } }] });
+  for (const text of ["先看摘要。", "Let me start with the summary of the reference set.\n\nThen I will check the records.", "x".repeat(5000)]) {
+    let turn = 0;
+    const { runtime } = harness(() => (turn++ === 0 ? json(documented(text), 200) : m4wire([m4({ content: READY }, "stop")])));
+    const result = await ask(runtime);
+    assert.equal(result.transcript.tool_calls_made, 1, text.slice(0, 20));
+    assert.equal(result.transcript.turns[0].reasoning, text);
+    assert.equal(result.transcript.turns[0].provider_reply.streamed, false);
+    assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, text.length);
+  }
+});
+
+test("whitespace around the sentence beside the calls is not part of it", async () => {
+  const sentence = "先查看摘要。";
+  let turn = 0;
+  const { runtime } = harness(() => (turn++ === 0 ? besideText("\n\n  " + sentence + "  \n", { names: ["reference_summary"] }) : m4wire([m4({ content: READY }, "stop")])));
+  // MiniMax's own text is already trimmed where its thinking is cut out of it;
+  // another provider's is not, so this is the one that proves the trim here.
+  for (const provider of ["minimax_cn", "openai"]) {
+    turn = 0;
+    const result = await ask(runtime, { provider });
+    assert.equal(result.transcript.turns[0].reasoning, sentence, provider);
+    assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, sentence.length, provider);
+  }
+});
+
+test("an Anthropic text block beside tool_use blocks is read the same way", async () => {
+  const events = [
+    { type: "message_start", message: { content: [] } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "I will start with the reference summary." } },
+    { type: "content_block_stop", index: 0 },
+    { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_01", name: "reference_summary", input: {} } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{}" } },
+    { type: "message_delta", delta: { stop_reason: "tool_use" } },
+    { type: "message_stop" },
+  ];
+  let turn = 0;
+  const { runtime } = harness(() => (turn++ === 0 ? sse(events) : sse(messageChunks(READY))));
+  const result = await runtime.chat({ message: "Summarise the reference set.", model_config: config({ provider: "anthropic", protocol: "anthropic_messages", api_url: "https://api.anthropic.com/v1/messages" }) });
+  assert.equal(result.transcript.tool_calls_made, 1);
+  assert.equal(result.transcript.turns[0].reasoning, "I will start with the reference summary.");
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, 1);
+  assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, "I will start with the reference summary.".length);
+});
+
+test("text that is the agent's own reply still wins over a call beside it, however it is written", async () => {
+  // The agent's JSON, fenced JSON, and calls written out as text are replies in
+  // the agent's own formats. A native call beside one of them is not added.
+  const written = 'reference_summary\n{}';
+  for (const text of [READY, "```json\n" + READY + "\n```", JSON.stringify({ tool_calls: [{ interface: "reference_summary", arguments: {}, rationale: "" }] }), written]) {
+    let turn = 0;
+    const { runtime, calls } = harness(() => (turn++ === 0 ? besideText(text, { names: ["list_kinetic_records"] }) : m4wire([m4({ content: READY }, "stop")])));
+    const result = await ask(runtime);
+    const first = result.transcript.turns[0];
+    assert.deepEqual(plain(first.requested), text === READY || text.startsWith("```") ? [] : ["reference_summary"], text.slice(0, 30));
+    assert.equal(first.provider_reply.read_as_tool_calls, undefined, "the native call was not read: " + text.slice(0, 30));
+    assert.equal(first.provider_reply.text_beside_calls, undefined);
+    assert.ok(!result.transcript.turns.some((entry) => (entry.requested || []).includes("list_kinetic_records")), "and was not run");
+    assert.ok(sent(calls).length <= 2);
+  }
+});
+
+test("the sentence kept as reasoning meets the numeric guard like any reasoning, and its calls are not run until it passes", async () => {
+  // Reading the calls must not be a way round the guard: the same words in the
+  // agent's own JSON would be refused, and are refused here.
+  const claim = "The measured kcat is 30 s-1 for this enzyme, so I will look it up now.";
+  let turn = 0;
+  const { runtime, calls } = harness(() => (turn++ === 0 ? besideText(claim, { names: ["reference_summary"] }) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.transcript.guard_corrections, 1, "the guard refused it once and the model was told why");
+  assert.equal(result.transcript.tool_calls_made, 0, "the refused reply's calls were not run");
+  assert.equal(result.transcript.turns[0].guard.refused, true);
+  assert.equal(result.transcript.turns[0].provider_reply.text_beside_calls, claim.length);
+  assert.equal(result.answer, "Ready to inspect the reference evidence.");
+  assert.equal(sent(calls).length, 2);
+});
+
+test("calls beside text whose arguments are not a JSON object stop the run by name, without saying the model wrote no answer", async () => {
+  for (const bad of ['{"enzyme_id": ', "[1, 2]", '"text"']) {
+    const { error, turn: failed } = await failureOf(() => besideText("先查询这条动力学记录。", { names: ["kinetic_record"], arguments: bad }));
+    assert.match(error.message, /called “kinetic_record” through the provider’s own channel beside text that was not in the agent’s format, but its arguments are not a JSON object, so nothing was run/, bad);
+    assert.doesNotMatch(error.message, /wrote no answer/);
+    assert.equal(failed.provider_reply.tool_calls, 1);
+  }
+});
+
+test("a sentence of text with no call is still not read as a reply, and is asked for again", async () => {
+  let turn = 0;
+  const { runtime, calls } = harness(() => (turn++ === 0 ? m4wire([m4({ content: PREFACE }, "stop")]) : m4wire([m4({ content: READY }, "stop")])));
+  const result = await ask(runtime);
+  assert.equal(result.transcript.format_corrections, 1);
+  assert.equal(result.transcript.turns[0].protocol_error, "The provider returned malformed JSON in the agent protocol.");
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_tool_calls, undefined);
+  assert.equal(result.transcript.tool_calls_made, 0);
+  assert.equal(sent(calls).length, 2);
+});
+
+test("open mode keeps the text of a reply that also called a tool: it has no tool to run", async () => {
+  const { runtime } = harness(() => besideText("Here is my answer, written as text."));
+  const result = await runtime.openChat({ message: "Where would you start?", model_config: m4config() });
+  assert.match(result.answer, /Here is my answer, written as text\./);
+});
+
 test("open mode runs no tool: a native call there is refused in words, and the reply is still described", async () => {
   const { runtime, calls } = harness(() => m4wire(m4call()));
   const error = await runtime.openChat({ message: "Where would you start?", model_config: m4config() }).then(() => { throw new Error("must fail"); }, (caught) => caught);
@@ -1623,13 +1870,16 @@ test("an unreadable reply is asked for again at most twice, then the run stops a
   assert.match(error.data.transcript.caveat, /could not read the model’s reply 2 times.*unreadable replies were discarded; nothing in them was run/);
 });
 
-test("with no turn left there is no correction, and the run says only what failed", async () => {
+test("an unreadable reply at the turn limit is handed back, with the request for the answer in the same message", async () => {
   const calls = { tool_calls: [{ interface: "reference_summary", arguments: {} }] };
-  const { runtime, requests } = scripted([calls, calls, calls, calls, calls, "prose at the last turn"]);
-  const error = await rejected(runtime);
-  assert.equal(requests.length, 6);
-  assert.equal(error.data.transcript.format_corrections, undefined);
-  assert.equal(error.data.transcript.stopped_because, "The provider call failed: The provider returned malformed JSON in the agent protocol.");
+  const { runtime, requests } = scripted([calls, "prose at the limit", { reasoning: "The one result gives nothing more." }]);
+  const result = await runtime.chat({ message: "Summarise the reference set.", model_config: m4config(), limits: { max_turns: 1 } });
+  assert.equal(requests.length, 3);
+  assert.equal(result.transcript.format_corrections, 1);
+  assert.equal(result.transcript.wrapped_up, "the turn limit of 1 was reached");
+  const told = requests[2].at(-1).content;
+  assert.match(told, /could not read your last reply/);
+  assert.match(told, /cannot run any more tool calls in this run: the turn limit of 1 was reached/);
 });
 
 test("the format and the numeric guard share one budget of corrections", async (parent) => {
@@ -2099,4 +2349,375 @@ test("the runtime publishes the levels, the default and the documented models on
   for (const name of ["MiniMax-M3", "MiniMax-M4-Flash", "model-example", "", "gpt-5"]) assert.equal(documented(name), false, JSON.stringify(name));
   assert.ok(Object.isFrozen(levels) && Object.isFrozen(models) && Object.isFrozen(runtime.reasoningEffort));
   assert.throws(() => levels.push("none"), /not extensible/);
+});
+
+// ---------------------------------------------------------------------------
+// No count limits, and an answer at the end of every run. The number of turns,
+// of calls in a turn and of calls in all used to be 6, 4 and 20, and a question
+// that needed a twenty-first call ended with no answer. Nothing counts them now
+// unless a caller names a limit; what ends a run is its time, the size of what is
+// sent, a model that only repeats itself and the person's Stop -- and each of
+// those that ends a run first asks the model for its answer from what it gathered.
+// ---------------------------------------------------------------------------
+const WRAP_UP = /cannot run any more tool calls in this run/;
+const sum = (expression) => ({ interface: "calculate", arguments: { expression } });
+
+test("no count limits: thirty turns of three calls each run, and the model's own answer ends the run", async () => {
+  let requests = 0;
+  let serial = 0;
+  const { runtime } = harness(() => (++requests <= 30
+    ? reply({ reasoning: "More.", tool_calls: Array.from({ length: 3 }, () => sum("1+" + serial++)) })
+    : reply({ reasoning: "Ninety sums were run; none of them concerns a kcat." })));
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  const transcript = result.transcript;
+  assert.equal(requests, 31);
+  assert.equal(transcript.tool_calls_made, 90);
+  assert.equal(transcript.turns.length, 31);
+  assert.ok(transcript.turns.slice(0, 30).every((turn) => turn.results.length === 3 && turn.clipped === undefined && turn.repeated === undefined));
+  assert.equal(transcript.stopped_because, "the model answered without asking for another tool");
+  assert.equal(transcript.wrapped_up, undefined);
+  assert.equal(transcript.context_compacted, undefined, "nothing was left out while it all fitted");
+  assert.deepEqual(plain(transcript.limits), { max_turns: null, max_calls_per_turn: null, max_calls_total: null, max_result_bytes: 8000, max_wall_seconds: 900, max_corrections: 2 });
+  assert.doesNotMatch(transcript.caveat, /stopped before the model chose/);
+});
+
+test("a limit a caller names is a positive whole number or null, and anything else is refused before a request", async (parent) => {
+  for (const limits of [{ max_turns: 0 }, { max_turns: -1 }, { max_calls_total: 2.5 }, { max_calls_per_turn: "4" }, { max_wall_seconds: 5 }, { max_corrections: 9 }, { turns: 3 }, "6", [], 6]) {
+    await parent.test(JSON.stringify(limits), async () => {
+      const { runtime, calls } = harness(() => reply({ reasoning: "unused" }));
+      await assert.rejects(runtime.chat({ message: "Inspect evidence.", model_config: config(), limits }), (error) => {
+        assert.match(error.message, /limit|must be/);
+        assert.equal(error.data.completion_verified, false);
+        return true;
+      });
+      assert.equal(calls.length, 0, "no request was made");
+    });
+  }
+  for (const limits of [undefined, null, {}, { max_turns: null, max_calls_total: null }]) {
+    const { runtime } = harness(() => reply({ reasoning: "Nothing was needed." }));
+    const result = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits });
+    assert.equal(result.transcript.limits.max_turns, null, JSON.stringify(limits));
+  }
+});
+
+test("asked for its answer, a model that asks for tools is told none can run, and then asked again", async () => {
+  const requests = [];
+  const { runtime } = harness((url, options) => {
+    requests.push(JSON.parse(options.body).messages);
+    return requests.length === 1 || requests.length === 2 ? reply({ tool_calls: [sum("1+" + requests.length)] }) : reply({ reasoning: "One sum was run; it settles nothing about a kcat." });
+  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 1 } });
+  assert.equal(requests.length, 3);
+  assert.equal(result.answer, "One sum was run; it settles nothing about a kcat.");
+  assert.equal(result.transcript.tool_calls_made, 1, "the calls it asked for after being told were not run");
+  assert.equal(result.transcript.wrap_up_refusals, 1);
+  assert.deepEqual(plain(result.transcript.turns.map((turn) => turn.not_run)), [null, ["calculate"], null]);
+  assert.equal(result.transcript.turns[1].correction.attempt, 1);
+  const told = requests[2].at(-1).content;
+  assert.match(told, /^No tool call can run in this run: the turn limit of 1 was reached\. Your last reply asked for tools and held no answer, so it was discarded: nothing in it was run\./);
+  assert.match(told, WRAP_UP, "and the request for the answer is repeated beside it");
+  assert.match(result.transcript.caveat, /the model asked for tools once instead of answering; the agent told it again and discarded that reply, and nothing in it was run\./);
+});
+
+test("a model that asks for tools every time it is asked to answer ends with a reason, and no call was run for it", async () => {
+  const requests = [];
+  const { runtime } = harness((url, options) => { requests.push(JSON.parse(options.body).messages); return reply({ tool_calls: [sum("1+" + requests.length)] }); });
+  const error = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 1 } }).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.equal(requests.length, 4, "one turn of tools, the request for the answer, and two corrections");
+  assert.equal(error.message, "The model asked for tool calls instead of answering, after it was told that none could run (the turn limit of 1 was reached).");
+  assert.equal(error.data.completion_verified, false);
+  assert.equal(error.data.transcript.answer, "");
+  assert.equal(error.data.transcript.tool_calls_made, 1);
+  assert.equal(error.data.transcript.wrap_up_refusals, 2);
+  assert.match(error.data.transcript.caveat, /asked for tools 2 times instead of answering/);
+  assert.match(error.data.transcript.caveat, /did not produce one/);
+});
+
+test("when no correction is left, what a model wrote beside the calls it was told not to make is its answer, and the calls are not run", async () => {
+  const requests = [];
+  const { runtime } = harness((url, options) => {
+    requests.push(JSON.parse(options.body).messages);
+    return reply({ reasoning: requests.length === 1 ? "Looking." : "The one sum gives nothing more.", tool_calls: [sum("1+" + requests.length)] });
+  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 1 } });
+  assert.equal(requests.length, 4);
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "The one sum gives nothing more.");
+  assert.equal(result.transcript.tool_calls_made, 1);
+  assert.equal(result.transcript.wrap_up_refusals, 2);
+  assert.deepEqual(plain(result.transcript.turns.at(-1).not_run), ["calculate"]);
+});
+
+test("the numeric guard still checks the answer a wrapped-up run asks for", async () => {
+  const requests = [];
+  const { runtime } = harness((url, options) => {
+    requests.push(JSON.parse(options.body).messages);
+    return requests.length === 1 ? reply({ tool_calls: [sum("1+1")] }) : requests.length === 2 ? reply({ reasoning: "Its kcat is 30 s-1." }) : reply({ reasoning: "The sum gives no kcat." });
+  });
+  const result = await runtime.chat({ message: "What is its kcat?", model_config: config(), limits: { max_turns: 1 } });
+  assert.equal(requests.length, 3);
+  assert.equal(result.answer, "The sum gives no kcat.");
+  assert.equal(result.transcript.guard_corrections, 1);
+  assert.equal(result.transcript.turns[1].guard.refused, true);
+  const told = requests[2].at(-1).content;
+  assert.match(told, FEEDBACK);
+  assert.match(told, WRAP_UP, "a correction made after the tools stopped says so again");
+});
+
+test("when the run's time passes it stops running tools and asks for its answer instead of ending", async () => {
+  const bodies = [];
+  const { runtime, scheduled } = harness(async (url, options) => {
+    bodies.push(JSON.parse(options.body));
+    if (bodies.length === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return reply({ reasoning: "Looking.", tool_calls: [sum("1+1"), sum("2+2")] });
+    }
+    return reply({ reasoning: "No evidence was gathered before the time ran out." });
+  }, { timers: (delay) => (delay === 900000 ? 30 : delay) });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.equal(bodies.length, 2);
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.answer, "No evidence was gathered before the time ran out.");
+  assert.equal(result.transcript.tool_calls_made, 0, "the calls that arrived after the time had passed were not run");
+  assert.equal(result.transcript.turns[0].clipped, "None of the 2 tool calls was executed: the run reached its 900 s time limit.");
+  assert.equal(result.transcript.wrapped_up, "the run reached its 900 s time limit");
+  assert.ok(scheduled.includes(300000), "the time allowed for the answer was armed");
+  const told = bodies[1].messages.at(-1).content;
+  assert.match(told, /none of your 2 tool calls was run, because the run reached its 900 s time limit/);
+  assert.match(told, /No tool has run yet, so there are no results: answer only what needs none, say plainly that no evidence was gathered/);
+  assert.match(result.transcript.caveat, /written from what had been gathered up to then \(no tool result\)/);
+});
+
+// The words the agent says to the model are the Python backend's, character for character
+// (tests/test_toolloop.py, TheWordsTheAgentSaysToTheModel holds the same strings).
+const SAID = {
+  withResults: (reason) => "The agent cannot run any more tool calls in this run: " + reason + ". Do not request tools. Answer now, from the tool results above and nothing else: say what they establish, what they do not, and what would settle the rest. Reply with one JSON object with \"reasoning\" (your answer, citing the rows it rests on) and, only if the data cannot settle something you need, \"questions\", and no \"tool_calls\".",
+  noResults: "The agent cannot run any more tool calls in this run: the run reached its 900 s time limit. Do not request tools. No tool has run yet, so there are no results: answer only what needs none, say plainly that no evidence was gathered, and say what would have to be looked up. Reply with one JSON object with \"reasoning\" (your answer, citing the rows it rests on) and, only if the data cannot settle something you need, \"questions\", and no \"tool_calls\".",
+  refusal: "No tool call can run in this run: the turn limit of 1 was reached. Your last reply asked for tools and held no answer, so it was discarded: nothing in it was run. Answer now from the tool results already above, in one JSON object with \"reasoning\" and no \"tool_calls\".",
+  repeatThree: "Note: all 3 calls in your last turn repeated calls you had already made, with the same arguments, so they returned what they returned before. Asking again will not give more: use the results you have, make a different call, or answer.",
+  repeatOne: "Note: the call in your last turn repeated a call you had already made, with the same arguments, so it returned what it returned before. Asking again will not give more: use the results you have, make a different call, or answer.",
+  clipped: "Note: only the first 2 of your 3 tool calls were run, because the total limit of 2 tool calls was reached. The others were not run and are not in the results above; ask for them again if you still need them.",
+  noneRun: "Note: none of your 1 tool calls was run, because the run reached its 900 s time limit.",
+};
+
+test("the words the agent says to the model are the Python backend's, character for character", async () => {
+  const three = () => [sum("1+1"), sum("2+2"), sum("3+3")];
+  // A repeated turn, then the turn limit.
+  let bodies = [];
+  let { runtime } = harness((url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return bodies.length <= 2 ? reply({ reasoning: "Again.", tool_calls: three() }) : reply({ reasoning: "From the results." });
+  });
+  await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 2 } });
+  assert.ok(bodies[2].messages.at(-1).content.endsWith(SAID.repeatThree + "\n\n" + SAID.withResults("the turn limit of 2 was reached")));
+  assert.ok(!bodies[1].messages.at(-1).content.includes("repeated"), "the first time is not a repeat");
+  // A single repeated call.
+  bodies = [];
+  ({ runtime } = harness((url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return bodies.length <= 2 ? reply({ reasoning: "Again.", tool_calls: [sum("1+1")] }) : reply({ reasoning: "From the results." });
+  }));
+  await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.ok(bodies[2].messages.at(-1).content.endsWith(SAID.repeatOne), "no request for the answer when nothing stopped the tools");
+  // A total limit in the middle of a turn.
+  bodies = [];
+  ({ runtime } = harness((url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return bodies.length === 1 ? reply({ reasoning: "Reading.", tool_calls: three() }) : reply({ reasoning: "From the results." });
+  }));
+  await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_calls_total: 2 } });
+  assert.ok(bodies[1].messages.at(-1).content.endsWith(SAID.clipped + "\n\n" + SAID.withResults("the total limit of 2 tool calls was reached")));
+  // A reply that asks for tools when it was to be the answer.
+  bodies = [];
+  ({ runtime } = harness((url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return bodies.length <= 2 ? reply({ reasoning: "Reading.", tool_calls: [sum("1+" + bodies.length)] }) : reply({ reasoning: "Answer." });
+  }));
+  await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 1 } });
+  assert.equal(bodies[2].messages.at(-1).content, SAID.refusal + "\n\n" + SAID.withResults("the turn limit of 1 was reached"));
+  // The time limit before any call could start.
+  bodies = [];
+  ({ runtime } = harness(async (url, options) => {
+    bodies.push(JSON.parse(options.body));
+    if (bodies.length === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return reply({ reasoning: "Looking.", tool_calls: [sum("1+1")] });
+    }
+    return reply({ reasoning: "Nothing was gathered." });
+  }, { timers: (delay) => (delay === 900000 ? 30 : delay) }));
+  await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.equal(bodies[1].messages.at(-1).content.split("\n\n").slice(-2).join("\n\n"), SAID.noneRun + "\n\n" + SAID.noResults);
+});
+
+test("the corrections are one budget, whatever they were for", async () => {
+  // One reply refused by the numeric guard, then two that ask for tools after being told none can run:
+  // the second of those finds the budget of two spent, so it is the last request.
+  const bodies = [];
+  const { runtime } = harness((url, options) => {
+    bodies.push(JSON.parse(options.body));
+    if (bodies.length === 1) return reply({ reasoning: "Reading.", tool_calls: [sum("1+1")] });
+    if (bodies.length === 2) return reply({ reasoning: "The kcat is 30 s-1, clearly." });
+    return reply({ tool_calls: [sum("2+" + bodies.length)] });
+  });
+  const failure = await runtime.chat({ message: "Inspect evidence.", model_config: config(), limits: { max_turns: 1 } }).catch((error) => error);
+  assert.ok(failure?.data?.transcript, "the run failed, and the failure carries its record");
+  assert.equal(failure.data.completion_verified, false);
+  assert.equal(bodies.length, 4, "the turn, the answer that was refused, and one correction each way");
+  const transcript = failure.data.transcript;
+  assert.equal(transcript.guard_corrections, 1);
+  assert.equal(transcript.wrap_up_refusals, 1);
+  assert.deepEqual(plain(transcript.turns.map((turn) => turn.correction?.attempt ?? null)), [null, 1, 2, null]);
+  assert.match(transcript.stopped_because, /no correction was left after 1 reply that asked for tools|asked for tool calls instead of answering/);
+});
+
+test("a turn with one new call among calls already made is not a repeat", async () => {
+  const bodies = [];
+  const { runtime } = harness((url, options) => {
+    bodies.push(JSON.parse(options.body));
+    if (bodies.length === 1) return reply({ reasoning: "One.", tool_calls: [sum("1+1")] });
+    if (bodies.length === 2) return reply({ reasoning: "Two.", tool_calls: [sum("1+1"), sum("2+2")] });
+    return reply({ reasoning: "Done." });
+  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.deepEqual(plain(result.transcript.turns.map((turn) => turn.repeated === true)), [false, false, false]);
+  assert.ok(!bodies[2].messages.at(-1).content.includes("repeated"), "the model is not told that it repeated itself");
+});
+
+test("the time allowed for the answer after the run's time is itself bounded", async () => {
+  let requests = 0;
+  const { runtime } = harness((url, options) => {
+    requests++;
+    if (requests === 1) return new Promise((resolve) => setTimeout(() => resolve(reply({ tool_calls: [sum("1+1")] })), 40));
+    return new Promise((resolve, reject) => options.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
+  }, { timers: (delay) => (delay === 900000 ? 10 : delay === 300000 ? 80 : 5000) });
+  const error = await runtime.chat({ message: "Inspect evidence.", model_config: config() }).then(() => { throw new Error("must fail"); }, (caught) => caught);
+  assert.equal(requests, 2, "the request for the answer was made, and then ended");
+  assert.match(error.message, /900 s wall-clock limit was reached, and the 300 s allowed after it for an answer ran out/);
+  assert.equal(error.data.completion_verified, false);
+  assert.equal(error.data.transcript.answer, "");
+  assert.equal(error.data.transcript.wrapped_up, "the run reached its 900 s time limit");
+  assert.match(error.data.transcript.caveat, /did not produce one/);
+});
+
+test("a model that asks for the same calls again and again is told so, and then asked for its answer", async () => {
+  const bodies = [];
+  const { runtime } = harness((url, options) => {
+    const body = JSON.parse(options.body);
+    bodies.push(body);
+    return WRAP_UP.test(body.messages.at(-1).content)
+      ? reply({ reasoning: "The same sum kept coming back; it settles nothing about a kcat." })
+      : reply({ reasoning: "Again.", tool_calls: [sum("1+1")] });
+  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.equal(bodies.length, 5);
+  assert.deepEqual(plain(result.transcript.turns.map((turn) => turn.repeated ?? false)), [false, true, true, true, false]);
+  assert.equal(result.transcript.tool_calls_made, 4, "a repeated call is still run");
+  assert.equal(result.transcript.wrapped_up, "the model asked for the same tool calls again, 3 turns in a row");
+  assert.doesNotMatch(bodies[1].messages.at(-1).content, /repeated/, "the first turn is not a repeat");
+  assert.match(bodies[2].messages.at(-1).content, /Note: the call in your last turn repeated a call you had already made, with the same arguments, so it returned what it returned before\. Asking again will not give more/);
+  assert.match(bodies[4].messages.at(-1).content, WRAP_UP);
+});
+
+test("a repeat is the same tool with the same arguments, whatever order they were written in", async () => {
+  let requests = 0;
+  const { runtime } = harness(() => (++requests === 1
+    ? reply({ tool_calls: [{ interface: "calculate", arguments: { a: "1", b: "2" } }] })
+    : requests === 2 ? reply({ tool_calls: [{ interface: "calculate", arguments: { b: "2", a: "1" } }] })
+      : requests === 3 ? reply({ tool_calls: [{ interface: "calculate", arguments: { a: "1", b: "3" } }] }) : reply({ reasoning: "Done." })),
+  { changeTools: (tools) => ({ ...tools, execute: async (call) => ({ tool: call.interface, arguments: call.arguments, rationale: "", ok: true, value: 1, truncated: false, elapsed_ms: 0 }) }) });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.deepEqual(plain(result.transcript.turns.map((turn) => turn.repeated ?? false)), [false, true, false, false]);
+});
+
+test("a new call ends a streak of repeats, so a run that keeps finding something new is not stopped", async () => {
+  const asked = ["1+1", "1+1", "9+9", "9+9", "1+1"];
+  let requests = 0;
+  const { runtime } = harness(() => (requests < asked.length ? reply({ tool_calls: [sum(asked[requests++])] }) : reply({ reasoning: "Done." })));
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  // new, repeat, new, repeat, a call seen two turns before (a repeat), then the answer
+  assert.deepEqual(plain(result.transcript.turns.map((turn) => turn.repeated ?? false)), [false, true, false, true, true, false]);
+  assert.equal(result.transcript.wrapped_up, undefined, "two repeats in a row are not three");
+  assert.equal(result.transcript.stopped_because, "the model answered without asking for another tool");
+});
+
+// ---------------------------------------------------------------------------
+// A call refused for its arguments. The tools record such a call with no
+// arguments and say only that "Tool arguments must be strings", so the model
+// could not tell which of its calls was refused or why, and wrote the same
+// numbers again. The record keeps what it sent, and the refusal names the
+// argument. Nothing is converted: a number is still refused, not read as a string.
+// ---------------------------------------------------------------------------
+test("a call refused for its arguments keeps what the model sent, and says which argument was wrong and how to write it", async () => {
+  const bodies = [];
+  const { runtime } = harness((url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return bodies.length === 1
+      ? reply({ tool_calls: [
+        { interface: "calculate", arguments: { expression: 5 } },
+        { interface: "reference_summary", arguments: { limit: "5" } },
+        { interface: "calculate", arguments: { expression: "2+2", size: true, reviewed_only: false } },
+        { interface: "calculate", arguments: { expression: "2+2" } },
+        { interface: "calculate", arguments: { expression: "x".repeat(900), extra: [1, 2] } },
+        { interface: "activity_endpoint", arguments: { enzyme_id: 5, substrate_id: true } },
+        { interface: "calculate", arguments: { expression: null } },
+      ] })
+      : reply({ reasoning: "Six calls were refused." });
+  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  const [number, unknown, flags, fine, long, two, empty] = result.transcript.turns[0].results;
+  assert.equal(number.ok, false);
+  assert.deepEqual(plain(number.arguments), {});
+  assert.deepEqual(plain(number.arguments_sent), { expression: 5 });
+  assert.equal(number.refusal, "Tool arguments must be strings. “expression” was sent as a number (5). Send every argument as a JSON string, for example \"expression\": \"5\".");
+  assert.deepEqual(plain(unknown.arguments_sent), { limit: "5" });
+  assert.equal(unknown.refusal, "The tool received an unsupported argument. “limit” is not an argument of reference_summary, which takes no arguments.");
+  assert.deepEqual(plain(flags.arguments_sent), { expression: "2+2", size: true, reviewed_only: false });
+  assert.equal(flags.refusal, "The tool received an unsupported argument. “size”, “reviewed_only” are not arguments of calculate, which takes: expression.");
+  assert.equal(fine.ok, true);
+  assert.equal(Object.hasOwn(fine, "arguments_sent"), false, "a call that ran has its arguments recorded as they always were");
+  assert.deepEqual(plain(fine.arguments), { expression: "2+2" });
+  assert.equal(long.arguments_sent.expression.length, 512);
+  assert.ok(long.arguments_sent.expression.endsWith("…"));
+  assert.equal(long.arguments_sent.extra, "[1,2]");
+  assert.equal(two.refusal, "Tool arguments must be strings. “enzyme_id” was sent as a number (5); “substrate_id” was sent as a boolean (true). Send every argument as a JSON string, for example \"enzyme_id\": \"5\".");
+  assert.equal(empty.refusal, "Tool arguments must be strings. “expression” was sent as null (null). Send every argument as a JSON string, written as the tool’s description says.");
+  // What the model reads on its next turn is the same record, so it can correct itself.
+  const told = bodies[1].messages.at(-1).content;
+  assert.match(told, /“expression” was sent as a number \(5\)/);
+  assert.match(told, /"arguments_sent":\{"expression":5\}/);
+  assert.equal(result.transcript.tool_calls_made, 7);
+});
+
+test("the model is told, with the tools, that every argument is a JSON string", async () => {
+  const bodies = [];
+  const { runtime } = harness((url, options) => { bodies.push(JSON.parse(options.body)); return reply({ reasoning: "Nothing was needed." }); });
+  await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.match(bodies[0].messages[0].content, /Every tool argument value is a JSON string, a number or a flag included: write "size": "25" and "reviewed_only": "false", never 25 or false\./);
+});
+
+test("a refused call's arguments are kept without the credential, in the record and in what the model is sent", async () => {
+  const bodies = [];
+  const { runtime } = harness((url, options) => {
+    bodies.push(options.body);
+    return bodies.length === 1 ? reply({ tool_calls: [{ interface: "calculate", arguments: { expression: key, extra: key } }] }) : reply({ reasoning: "Refused." });
+  });
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  assert.equal(result.transcript.turns[0].results[0].ok, false);
+  assert.ok(result.transcript.turns[0].results[0].arguments_sent.expression.includes("credential redacted"));
+  assert.ok(!JSON.stringify(result).includes(key));
+  assert.ok(!bodies[1].includes(key));
+});
+
+test("a refusal that is not about arguments is left as the tool wrote it", async () => {
+  let requests = 0;
+  const { runtime } = harness(() => (++requests === 1
+    ? reply({ tool_calls: [{ interface: "list_constructs", arguments: { tier: "core" } }, { interface: "calculate", arguments: { expression: "1/" } }, { interface: "kinetic_record", arguments: {} }] })
+    : reply({ reasoning: "Refused." })));
+  const result = await runtime.chat({ message: "Inspect evidence.", model_config: config() });
+  const [missing, malformed, empty] = result.transcript.turns[0].results;
+  assert.equal(missing.refusal, "No such browser tool is registered.");
+  assert.equal(missing.arguments_sent.tier, "core", "what was sent is kept for any refusal that recorded none");
+  assert.equal(malformed.ok, false);
+  assert.notEqual(malformed.refusal, "");
+  assert.equal(Object.hasOwn(empty, "arguments_sent"), false, "a call with no arguments sent nothing to keep");
 });

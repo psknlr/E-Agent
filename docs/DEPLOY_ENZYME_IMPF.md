@@ -45,7 +45,9 @@ workflow**), the workflow:
 4. **if the two secrets below are set and the branch is `main`**: installs wrangler from
    `cloud/site/package-lock.json` (exact versions, install scripts off, and no
    secret in that step), deploys the Worker, then asks `https://enzyme.impf.ai` for
-   what was exported with `scripts/check_live_site.py`.
+   what was exported with `scripts/check_live_site.py`. For a short while after a
+   deployment an edge can still answer with the previous version, so the check keeps
+   asking for up to ten minutes before it calls a difference a failure.
 
 It never runs for a pull request, because it holds the Cloudflare credentials, and
 every action in it is pinned to a commit. Started by hand on another branch, it

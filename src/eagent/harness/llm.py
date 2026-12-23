@@ -578,6 +578,44 @@ def tool_turn(calls: Sequence[Mapping[str, str]]) -> str:
     return json.dumps({"tool_calls": turn}, ensure_ascii=False)
 
 
+_FENCED_REPLY = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```")
+_WRITTEN_CALL_HEAD = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?=\{)")
+
+
+def _not_json(constant: str) -> None:
+    raise ValueError(f"{constant} is not JSON")
+
+
+def text_tool_calls(raw: str, names: Iterable[str]) -> list[dict[str, Any]] | None:
+    """The tool calls a reply writes out as text, or None if it is not only that.
+
+    A model that is offered no provider-native tools may still write a call out
+    itself: the tool's name, then its arguments as a JSON object, once or
+    several times and nothing else. It is read only when the whole reply is
+    such calls and every name is one of ``names``; anything else is not read as
+    a call and is not guessed at. The browser reads the same form
+    (``web/browser-agent.js``, ``textCalls``).
+    """
+    text = raw.strip()
+    fence = _FENCED_REPLY.fullmatch(text)
+    if fence:
+        text = fence.group(1)
+    offered = set(names)
+    decoder = json.JSONDecoder(parse_constant=_not_json)
+    calls: list[dict[str, Any]] = []
+    at = 0
+    while at < len(text):
+        head = _WRITTEN_CALL_HEAD.match(text, at)
+        if head is None or head.group(1) not in offered:
+            return None
+        try:
+            arguments, at = decoder.raw_decode(text, head.end())
+        except (ValueError, RecursionError):
+            return None
+        calls.append({"interface": head.group(1), "arguments": arguments, "rationale": ""})
+    return calls or None
+
+
 def accumulate_stream(raw: str, protocol: str) -> dict[str, Any] | None:
     """Rebuild a streamed reply as the one response object the parsers know.
 
@@ -1058,6 +1096,20 @@ class LLMError(EAgentError):
     def __init__(self, *args: object, reply: Mapping[str, Any] | None = None) -> None:
         super().__init__(*args)
         self.reply: dict[str, Any] | None = dict(reply) if reply else None
+
+
+class UnreadableReply(LLMError):
+    """A reply arrived and is not in the agent's format.
+
+    ``problem`` is what the model is told when it is asked to answer again, and
+    ``text`` is what it wrote, which it is shown back.
+    """
+
+    def __init__(self, message: str, *, problem: str, text: str,
+                 reply: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message, reply=reply)
+        self.problem = problem
+        self.text = text
 
 
 class AnthropicMessagesClient(LLMClient):

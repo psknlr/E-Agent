@@ -23,7 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Iterable, Sequence
 from urllib.parse import unquote, urlsplit
 
-from .harness.llm import EXCERPT_CHARS, REASONING_EFFORTS, LLMClient, LLMError, NumericGuard
+from .harness.llm import (EXCERPT_CHARS, REASONING_EFFORTS, LLMClient, LLMError, NumericGuard,
+                         UnreadableReply, text_tool_calls)
 from .harness.providers import PROVIDERS, build_client
 from .harness.request_client import RequestModelClient, RequestModelConfig, redact_credentials
 from .harness.toolloop import LoopLimits, SYSTEM_PROMPT, ToolLoop, reference_tools
@@ -104,6 +105,15 @@ class WebConfig:
                    reasoning_effort=os.environ.get("EAGENT_REASONING_EFFORT", "").strip())
 
 
+#: This backend offers the stored-reference tools alone, so a question that
+#: needs an aligner is answered by saying so rather than by the model's own count.
+NO_ALIGNER_NOTE = (
+    "No tool here can align or compare sequences, check substitutions against a "
+    "parent sequence or run the pipeline. If the question needs one of those, say "
+    "that this backend cannot do it (the page's own browser mode can, with its "
+    "compute engine running). Do not count, align or estimate the result yourself.")
+
+
 class _JSONProtocolClient(LLMClient):
     """Validate provider turns before the core parser's plain-text fallback.
 
@@ -133,14 +143,17 @@ class _JSONProtocolClient(LLMClient):
         """The level the wrapped client asks the model to think at, if one was chosen."""
         return getattr(self.client, "reasoning_effort", "") or ""
 
-    def _unreadable(self, message: str, raw: str, cause: BaseException | None = None) -> LLMError:
+    def _unreadable(self, message: str, problem: str, raw: str,
+                    cause: BaseException | None = None) -> UnreadableReply:
         """A reply the protocol cannot read, with the head of what it said.
 
         "Malformed JSON" cannot say what the model wrote instead; the first
         stretch of it can, and goes into the transcript beside the message.
+        ``problem`` is what the loop tells the model if it asks again.
         """
-        error = LLMError(message, reply={**(self.last_reply or {}),
-                                         "answer_head": raw[:EXCERPT_CHARS]})
+        error = UnreadableReply(message, problem=problem, text=raw,
+                                reply={**(self.last_reply or {}),
+                                       "answer_head": raw[:EXCERPT_CHARS]})
         error.__cause__ = cause
         return error
 
@@ -165,23 +178,35 @@ class _JSONProtocolClient(LLMClient):
         try:
             turn = json.loads(text)
         except (ValueError, RecursionError) as exc:
-            raise self._unreadable("The provider returned malformed JSON in the agent protocol.", raw, exc) from exc
+            # Calls written out as text are the loop's to read (text_tool_calls).
+            if text_tool_calls(raw, [tool["name"] for tool in tools or ()]) is not None:
+                return raw
+            raise self._unreadable("The provider returned malformed JSON in the agent protocol.",
+                                   "it is not valid JSON", raw, exc) from exc
         fields = {"reasoning", "questions", "tool_calls"}
+        unsupported = ("it is not a JSON object made only of the fields reasoning, "
+                       "questions and tool_calls")
         if not isinstance(turn, dict) or not set(turn).intersection(fields):
-            raise self._unreadable("The provider returned no recognized agent JSON fields.", raw)
+            raise self._unreadable("The provider returned no recognized agent JSON fields.",
+                                   unsupported, raw)
         if set(turn) - fields:
-            raise self._unreadable("The provider returned unsupported agent JSON fields.", raw)
+            raise self._unreadable("The provider returned unsupported agent JSON fields.",
+                                   unsupported, raw)
         if "reasoning" in turn and not isinstance(turn["reasoning"], str):
-            raise self._unreadable("The provider's agent reasoning must be a string.", raw)
+            raise self._unreadable("The provider's agent reasoning must be a string.",
+                                   '"reasoning" must be a string', raw)
         questions = turn.get("questions", [])
         if not isinstance(questions, list) or any(not isinstance(q, str) for q in questions):
-            raise self._unreadable("The provider's agent questions must be an array of strings.", raw)
+            raise self._unreadable("The provider's agent questions must be an array of strings.",
+                                   '"questions" must be an array of strings', raw)
         calls = turn.get("tool_calls", [])
         if not isinstance(calls, list) or any(
                 not isinstance(call, dict) or not isinstance(call.get("interface"), str)
                 or not call["interface"] or not isinstance(call.get("arguments", {}), dict)
                 or not isinstance(call.get("rationale", ""), str) for call in calls):
-            raise self._unreadable("The provider returned an invalid agent tool call.", raw)
+            raise self._unreadable("The provider returned an invalid agent tool call.",
+                                   'a tool call in it is not {"interface": <tool name>, '
+                                   '"arguments": {…}, "rationale": <text>}', raw)
         return raw
 
 
@@ -229,8 +254,8 @@ class AgentService:
                         limits=LoopLimits())
         loop.register_all(self._reference_tools)
         # The harness uses its JSON protocol rather than native function calls.
-        loop.system = SYSTEM_PROMPT + "\nAvailable tool interfaces:\n" + json.dumps(
-            loop.schemas(), ensure_ascii=False)
+        loop.system = (SYSTEM_PROMPT + "\n" + NO_ALIGNER_NOTE + "\nAvailable tool interfaces:\n"
+                       + json.dumps(loop.schemas(), ensure_ascii=False))
         return loop
 
     def health(self) -> dict[str, Any]:
@@ -288,7 +313,9 @@ class AgentService:
             provider_error = next((turn["provider_error"] for turn in
                                    transcript["turns"] if "provider_error" in turn), None)
             if provider_error:
-                return failure(f"The provider request failed: {provider_error}")
+                # The reason the run stopped also says if it was already asked again.
+                reason = transcript["stopped_because"].removeprefix("the provider call failed: ")
+                return failure(f"The provider request failed: {reason}")
             if transcript["stopped_because"] != "the model answered without asking for another tool":
                 return failure(transcript["stopped_because"])
             final_turn = transcript["turns"][-1] if transcript["turns"] else {}

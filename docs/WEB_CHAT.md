@@ -107,6 +107,13 @@ build computed natively. When it reads **RUNNING**:
 - Answers show each citation as a chip naming its field; press a chip to see the
   whole citation.
 
+**Start the engine before asking a question that needs it.** While it is not
+running, no tool can align or compare sequences, check substitutions or run the
+pipeline, and the model is told so: it should say the engine is off rather than
+count or align by hand (`calculate` only does arithmetic). The example cards
+under *Compute on this device* fill in such a question; they do not start the
+engine for you.
+
 If the site has no engine, the browser has no WebAssembly or workers, or the
 engine does not match the page, the card says so and the page works as before.
 
@@ -472,6 +479,8 @@ reads what the reply carried and says so.
 | `answer_chars`, `thinking_chars` | characters of answer and of reasoning, counted separately |
 | `finish_reason`, `end_marker` | how the model said it finished, and whether the `[DONE]` / `message_stop` marker arrived |
 | `tool_calls`, `read_as_tool_calls` | native tool calls the reply carried, and how many were read as the agent's own |
+| `read_as_text_calls` | calls the reply wrote out as text, read as the agent's own |
+| `answer_head` | for a reply that is not the agent's JSON, its first 400 characters |
 | `unreadable_events` | stream events that were not JSON, when there were any |
 | `excerpt` | the first (and, for a long reply, last) 400 characters of what arrived, with the key redacted |
 
@@ -533,6 +542,34 @@ turn and runs it through the same registry with the same argument checks:
 Both wire formats are read: OpenAI-style `tool_calls` (streamed in pieces by
 index, or whole in a JSON body) and Anthropic `tool_use` blocks.
 
+**A tool call written out as text.** A model offered no provider tools may
+also write a call out itself, a tool's name and then its arguments:
+
+```
+calculate
+{"expression":"20/22*100"}
+calculate
+{"expression":"22/22*100"}
+```
+
+It is read as the agent's own tool-call turn, through the same registry and the
+same argument checks, only when the whole reply (a code fence around it aside)
+is such calls, every name is a tool that was offered and every set of arguments
+is a JSON object. The run's notice says that the calls were read this way.
+Anything else is not guessed at, and is a reply the agent cannot read.
+
+**A reply the agent cannot read** is one that is not the agent's JSON, such as
+prose, a truncated object or unknown fields. While a turn is left, it is
+discarded (nothing in it is run or shown) and the model is told what was wrong,
+shown its own reply (the first 4,000 characters) and asked to answer again.
+This shares one budget of two corrections per run with the numeric guard (next
+section). Each correction is one more request to the model, so it counts against
+your 道乃久 or API quota. The transcript keeps the failed turn (`turns[].protocol_error`, with
+`provider_reply.answer_head` and what was sent in `turns[].correction`), counts
+them in `format_corrections`, and the caveat says so. A run that ends this way
+is reported as *Reply not readable*, not as a problem with the settings: the
+model did answer. The Python backend does the same, with the same wording.
+
 **What else the reader does.** It reads the last line of a stream even when the
 service sends no trailing newline; it does not count a closing whole-message
 summary on top of the deltas it repeats; and it reads `content` given as an
@@ -577,12 +614,13 @@ the rows an artifact has. A suggestion is only ever words in a message. The
 agent never rewrites an answer on a guess about what was meant.
 
 **A refused reply is handed back, twice at most.** While a turn is left, the
-agent does not stop at a refusal. It discards the reply (a tool call in it is
+agent does not stop at a refusal (replies it cannot read share this budget, see
+above). It discards the reply (a tool call in it is
 not run, and nothing in it is shown or kept as the answer), sends the model the
 guard's own findings (at most twelve, each at most 400 characters, with a count
 of the rest) and asks it to answer again. The new reply is checked from
 scratch. A correction uses one of the run's six turns, so it never lengthens the
-run, and there are at most two. A model still refused after that ends the run
+run, and there are at most two per run. A model still refused after that ends the run
 with the guard's findings and the number of corrections made; the refused
 reply is never served as the answer. Your API key is never part of what is
 sent back.

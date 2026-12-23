@@ -123,8 +123,38 @@ test("Tao-R1 never executes tool examples, partial packets, multiple packets or 
     const h = runtime(p => streamAnswer(p, text), true);
     await assert.rejects(h.api.chat({ model_config: h.api.tao, message: "Hello" }),
       e => /malformed JSON/.test(e.message) && e.data.transcript.tool_calls_made === 0);
-    assert.equal(h.calls.length, 1);
+    // The model is asked to answer again twice, under the same turn, and nothing
+    // in any of those replies is run.
+    assert.equal(h.calls.length, 3);
+    assert.equal(new Set(h.calls.map(call => call.turn)).size, 1);
   }
   const h = runtime(p => streamAnswer(p, wrapped));
   assert.equal((await h.ask()).transcript.tool_calls_made, 0);
+});
+
+test("Tao-R1 runs calls it writes as text, the reply from the alignment report", async () => {
+  const written = 'calculate\n{"expression":"20/22*100"}\ncalculate\n{"expression":"22/22*100"}';
+  const h = runtime((p) => streamAnswer(p, h.calls.length === 1 ? written : '{"reasoning":"The compute engine is not running here."}'), true);
+  const result = await h.api.chat({ model_config: h.api.tao, message: "Align MKTAYIAKQR with MKTAYLAKQR" });
+  assert.equal(result.completion_verified, true);
+  assert.equal(result.transcript.tool_calls_made, 2);
+  assert.equal(result.transcript.turns[0].provider_reply.read_as_text_calls, 2);
+  assert.match(result.transcript.caveat, /wrote 2 tool calls as plain text/);
+  assert.equal(h.calls.length, 2);
+  assert.match(JSON.parse(h.calls[0].body).messages[0].content, /compute engine is not running[\s\S]*Return just one JSON object/);
+});
+
+test("Tao-R1 is asked again for a reply that cannot be read, with no key and under the same turn", async () => {
+  const progress = [];
+  const h = runtime((p) => streamAnswer(p, h.calls.length === 1 ? "I will work it out by hand." : '{"reasoning":"Ready."}'), true);
+  const result = await h.api.chat({ model_config: h.api.tao, message: "Hello", onProgress: line => progress.push(line) });
+  assert.equal(result.answer, "Ready.");
+  assert.equal(result.transcript.format_corrections, 1);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[0].turn, h.calls[1].turn);
+  const sent = JSON.parse(h.calls[1].body).messages.slice(-2);
+  assert.deepEqual([sent[0].role, sent[0].content, sent[1].role], ["assistant", "I will work it out by hand.", "user"]);
+  assert.match(sent[1].content, /^The agent could not read your last reply: it is not valid JSON/);
+  assert.doesNotMatch(JSON.stringify(h.calls), /authorization|api_key/i);
+  assert.ok(progress.some(line => /asking Tao-R1 to answer again, 1 of 2/.test(line)), progress.join("\n"));
 });

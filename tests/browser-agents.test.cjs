@@ -536,6 +536,7 @@ test("the model routes the question to a compute agent, the browser computes it,
   assert.match(system, /COMPUTE AGENTS/);
   assert.match(system, /"name":"align_sequences"/);
   assert.match(system, /WebAssembly/);
+  assert.doesNotMatch(system, /The compute engine is not running/);
 });
 
 test("without the compute option the model is offered the reference tools alone", async () => {
@@ -545,6 +546,10 @@ test("without the compute option the model is offered the reference tools alone"
   assert.equal(result.completion_verified, true);
   assert.equal(result.transcript.tools_offered.includes("align_sequences"), false);
   assert.doesNotMatch(requests[0].messages[0].content, /COMPUTE AGENTS|align_sequences/);
+  // With no aligner the model is told so, rather than left to count columns itself.
+  assert.match(requests[0].messages[0].content, /The compute engine is not running in this browser, so no tool here can align or compare sequences/);
+  assert.match(requests[0].messages[0].content, /calculate only does arithmetic[^.]*; it aligns nothing/);
+  assert.match(requests[0].messages[0].content, /Do not count, align or estimate the result yourself/);
   assert.doesNotMatch(result.transcript.caveat, /Compute agents/);
   assert.equal(engine.calls.length, 0);
   const asked = await runtime.chat({ message: question, model_config: modelConfig, compute: { engine, catalog } }).catch(() => null);

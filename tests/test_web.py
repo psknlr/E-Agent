@@ -247,6 +247,7 @@ class WebTransportTests(unittest.TestCase):
         def completion(client, system, messages, **kwargs):
             self.assertEqual(client.provider, "minimax")
             self.assertIn("Available tool interfaces:", system)
+            self.assertIn("No tool here can align or compare sequences", system)
             self.assertIn("kinetic_record", system)
             seen_messages.append(messages[0]["content"])
             if len(messages) == 1:
@@ -446,8 +447,29 @@ class WebTransportTests(unittest.TestCase):
                         status, _, body = request(server, "POST", "/api/chat",
                                                   {"message": "Can you help?"}, authorized())
                     self.assertEqual(status, 502)
-                    self.assertIn("provider_error", body["transcript"]["turns"][0])
+                    # Asked for again twice, then the run fails; no turn of it is
+                    # read as a question or an answer.
+                    turns = body["transcript"]["turns"]
+                    self.assertEqual([("protocol_error" in turn, "provider_error" in turn)
+                                      for turn in turns],
+                                     [(True, False), (True, False), (False, True)])
+                    self.assertFalse(any("questions" in turn or "reasoning" in turn
+                                         for turn in turns))
+                    self.assertEqual(body["transcript"]["answer"], "")
+                    self.assertTrue(body["error"].startswith("The provider request failed: The provider"), body["error"])
+                    self.assertTrue(body["error"].endswith(" It was still unreadable after 2 corrections."), body["error"])
                     self.assertFalse(service.health()["completion_verified"])
+
+    def test_an_unreadable_reply_that_is_corrected_is_still_an_answer(self):
+        replies = ["Sure, here is prose.", json.dumps({"reasoning": "Ready."})]
+        with running_server() as (server, service):
+            with mock.patch.object(OpenAIChatClient, "complete", side_effect=replies):
+                status, _, body = request(server, "POST", "/api/chat",
+                                          {"message": "Can you help?"}, authorized())
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["answer"], "Ready.")
+            self.assertEqual(body["transcript"]["format_corrections"], 1)
+            self.assertIn("protocol_error", body["transcript"]["turns"][0])
 
     def test_limit_and_empty_answer_failures_keep_full_actual_trace(self):
         with running_server() as (server, service):

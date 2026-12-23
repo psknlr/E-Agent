@@ -491,6 +491,32 @@ test("a provider error shows what the failed reply carried, so 'no answer' is no
   assert.equal(/What the reply carried/.test(withClass(old.ui("messages"), "run-notice").map((node) => node.textContent).join("\n")), false);
 });
 
+test("a reply that was asked for again is shown, and one that stays unreadable is not blamed on the settings", async () => {
+  const failed = "The provider returned malformed JSON in the agent protocol.";
+  const h = await harness({ chat: async () => {
+    const error = new Error(failed);
+    error.data = { transcript: { limits: { max_corrections: 2 }, tool_calls_made: 0,
+      stopped_because: "The provider call failed: " + failed + " It was still unreadable after 1 correction.",
+      turns: [
+        { turn: 0, protocol_error: "The provider returned no supported agent JSON fields.", provider_reply: { streamed: true, events: 3, answer_head: "{\"answer\":1}", end_marker: true }, correction: { attempt: 1, sent: "The agent could not read your last reply." } },
+        { turn: 1, provider_error: failed, provider_reply: { streamed: true, events: 4, answer_head: "prose", end_marker: true } },
+      ] } };
+    throw error;
+  } });
+  h.input("provider-key", "test-provider-key");
+  await h.send("Anything");
+  const shown = withClass(h.ui("messages"), "run-notice").map((node) => node.textContent).join("\n");
+  assert.match(shown, /Unreadable reply on turn 0: The provider returned no supported agent JSON fields\.\nWhat the reply carried: 3 stream events/);
+  assert.match(shown, /asked the model to answer again in the agent’s format \(correction 1 of 2\)\./);
+  assert.match(shown, /Provider error on turn 1: The provider returned malformed JSON/);
+  assert.match(shown, /Run ended: The provider call failed: .*still unreadable after 1 correction\./);
+  assert.equal(h.ui("status-label").textContent, "Reply not readable");
+  assert.match(h.ui("status-detail").textContent, /The model answered, so the connection and settings work\. The question can be sent again\./);
+  assert.doesNotMatch(h.ui("status-detail").textContent, /Check Model settings/);
+  assert.equal(h.ui("send-button").disabled, false);
+  assert.equal(h.ui("message").value, "Anything");
+});
+
 test("a failure that is not about reaching the API gets no connection hint, and a different stop reason still shows", async () => {
   const h = await harness({ chat: async () => {
     const error = new Error("The provider returned malformed JSON in the agent protocol.");

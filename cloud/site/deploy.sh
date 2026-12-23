@@ -51,7 +51,8 @@ if [ "$status" != 0 ]; then
 fi
 
 # ---------------------------------------------------------------- check what it serves, over HTTPS
-# the first time, the DNS record and the certificate take a few minutes (until then the name does not answer)
+# the first time, the DNS record and the certificate take a few minutes (until then the name does not answer), and for
+# a short while after any deployment an edge can still serve the previous version: --wait covers both
 status=0
 python3 "$root/scripts/check_live_site.py" "$SITE_URL/" --site "$site" --https --cloudflare --wait 600 || status=$?
 case "$status" in

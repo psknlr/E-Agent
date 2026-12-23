@@ -357,6 +357,104 @@ class TestWaitingAndGivingUp:
         assert status == 1 and "export the site first" in lines[0]
 
 
+def settling(table, before: dict, *, times: int = 1):
+    """A host just after a deployment: each address in ``before`` answers that for its first ``times`` requests."""
+    asked: list[str] = []
+
+    def request(url, *, method="GET", follow=True, timeout=60):
+        asked.append(url)
+        if url in before and asked.count(url) <= times:
+            if isinstance(before[url], Exception):
+                raise before[url]
+            return before[url]
+        return table.get(url, (404, {"server": "cloudflare"}, b"Not found"))
+
+    return request, asked
+
+
+def previous(table, url):
+    """The previous version of what ``url`` serves: the same answer, other bytes (and an older cache-buster)."""
+    status, headers, body = table[url]
+    return status, headers, body.replace(TOKEN.encode(), b"20250101-old1") if url == BASE else b"previous " + body
+
+
+def check_settling(monkeypatch, site, request, **options):
+    monkeypatch.setattr(live, "request", request)
+    clock = Clock()
+    status, lines = live.check(BASE, site, sleep=clock.sleep, clock=clock, **options)
+    return status, "\n".join(lines), clock
+
+
+class TestRightAfterADeployment:
+    """An edge can still answer with the previous version for a short while: that is waited out, not reported."""
+
+    @pytest.mark.parametrize("name", ["app.js", "engine/eagent-project.zip"])
+    def test_a_file_still_of_the_previous_version_is_asked_for_again(self, monkeypatch, site, name):
+        table = routes_for(site)
+        request, asked = settling(table, {BASE + name: previous(table, BASE + name)})
+        status, report, clock = check_settling(monkeypatch, site, request, https=True, cloudflare=True, wait=600)
+        assert status == 0, report
+        assert "FAIL" not in report
+        assert clock.slept == [15] and asked.count(BASE + name) == 2
+        assert asked.count(BASE + "styles.css") == 1, "a file that is right is asked for once"
+
+    def test_without_a_wait_a_previous_version_fails_at_once(self, monkeypatch, site):
+        table = routes_for(site)
+        request, asked = settling(table, {BASE + "app.js": previous(table, BASE + "app.js")})
+        status, report, clock = check_settling(monkeypatch, site, request)
+        assert status == 1 and "FAIL  app.js: not what was exported" in report
+        assert clock.slept == [] and asked.count(BASE + "app.js") == 1
+
+    def test_a_page_still_of_the_previous_build_is_waited_for(self, monkeypatch, site):
+        table = routes_for(site)
+        request, asked = settling(table, {BASE: previous(table, BASE)})
+        status, report, clock = check_settling(monkeypatch, site, request, https=True, cloudflare=True, wait=600)
+        assert status == 0, report
+        assert clock.slept == [15] and asked.count(BASE) == 2
+
+    def test_a_page_that_stays_another_build_is_reported_as_one_when_the_wait_is_over(self, monkeypatch, site):
+        table = routes_for(site)
+        request, _ = settling(table, {BASE: previous(table, BASE)}, times=99)
+        status, report, clock = check_settling(monkeypatch, site, request, wait=40)
+        assert status == 1, "it answered, so this is a wrong build and not an address that did not answer"
+        assert "it is another build" in report
+        assert clock.slept == [15, 15, 15]
+
+    def test_a_page_that_was_another_build_and_then_stops_answering_is_still_reported_as_one(self, monkeypatch, site):
+        table = routes_for(site)
+        answers = iter([previous(table, BASE)])
+
+        def request(url, **kwargs):
+            if url != BASE:
+                return table.get(url, (404, {}, b""))
+            try:
+                return next(answers)
+            except StopIteration:
+                raise OSError("Connection reset by peer") from None
+
+        status, report, _ = check_settling(monkeypatch, site, request, wait=20)
+        assert status == 1 and "it is another build" in report
+
+    def test_the_wait_is_one_budget_for_everything_and_what_stays_different_is_named(self, monkeypatch, site):
+        table = routes_for(site)
+        stale = {BASE + name: previous(table, BASE + name) for name in ("app.js", "styles.css")}
+        request, _ = settling(table, stale, times=99)
+        status, report, clock = check_settling(monkeypatch, site, request, wait=40)
+        assert status == 1
+        assert clock.slept == [15, 15, 15], "one wait in all, not one for each file"
+        served, exported = stale[BASE + "app.js"][2], (site / "app.js").read_bytes()
+        assert f"FAIL  app.js: not what was exported (served {sha(served)[:12]}, exported {sha(exported)[:12]})" in report
+        assert "FAIL  styles.css: not what was exported" in report
+        assert "2 compute engine files match" in report, "the check goes on to the end"
+
+    def test_a_request_that_fails_outright_is_made_again(self, monkeypatch, site):
+        table = routes_for(site)
+        request, asked = settling(table, {BASE + "app.js": OSError("Connection reset by peer")})
+        status, report, clock = check_settling(monkeypatch, site, request, wait=600)
+        assert status == 0, report
+        assert clock.slept == [15] and asked.count(BASE + "app.js") == 2
+
+
 @contextmanager
 def serve(routes: dict[str, tuple[int, dict, bytes]]):
     class Handler(BaseHTTPRequestHandler):
